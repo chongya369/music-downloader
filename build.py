@@ -232,8 +232,15 @@ def run_pyinstaller(py: str) -> None:
     for e in excludes:
         cmd.append(f"--exclude-module={e}")
 
-    # 收集 webapp 包的子模块（代码模块；数据文件已由 --add-data 处理）
-    cmd.append("--collect-submodules=webapp")
+    # 刻意不使用 --collect-submodules=webapp：
+    # 全仓无任何 `import webapp.*` / `from webapp.*`，app.py 与各模块一律按
+    # 顶层名导入（from models import ... / from task_manager import ...），
+    # 依靠上面的 --paths webapp 解析。若同时 collect-submodules，同一批文件
+    # 会被再收集一份成 webapp.models 等，PYZ 中出现「同一文件两个模块名」的
+    # 双身份；Windows 恰好按顶层名命中，而 Linux 上遍历顺序不同会让
+    # webapp.models 抢先注册，导致启动报 ModuleNotFoundError: No module
+    # named 'models'（飞牛实测）。入口脚本自身会被静态分析递归收集，
+    # 无需 collect-submodules。
 
     # 入口脚本
     cmd.append(str(ENTRY))
