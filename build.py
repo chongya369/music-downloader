@@ -22,6 +22,7 @@ qqmusic-api-linux-x64、kugou_api_win.exe / kugou_api_linux）
 缺失的二进制打包时会告警并生成占位提示文件。
 """
 
+import os
 import shutil
 import subprocess
 import sys
@@ -182,11 +183,30 @@ def run_pyinstaller(py: str) -> None:
     ]
 
     # PyInstaller 静态分析难以发现的动态导入
+    # ------------------------------------------------------------------
+    # 除 APScheduler 动态触发器外，**必须显式声明 webapp/ 下的顶层模块**。
+    # 原因（飞牛 Linux 实测踩坑）：app.py 位于 webapp/ 内，却用顶层名导入
+    # 兄弟模块（from models import ... / from task_manager import ...），
+    # 完全依赖 --paths 把 webapp/ 加进搜索路径。--paths 在 Linux 上曾出现
+    # 失效（构建成功但 PYZ 里没有 models），产物启动即
+    # ModuleNotFoundError: No module named 'models'。
+    # 显式 --hidden-import 让收集不再依赖路径解析，是单点保障；
+    # 同时下方仍设置 PYTHONPATH 双保险。
     hidden_imports = [
         "apscheduler.triggers.cron",
         "apscheduler.schedulers.background",
         "apscheduler.executors.pool",
         "apscheduler.jobstores.memory",
+        # webapp/ 下的顶层模块（与 app.py 同目录，按顶层名互相导入）
+        "models",
+        "task_manager",
+        "auth",
+        "version",
+        "db_migrate",
+        "routes",
+        "routes.api",
+        "routes.views",
+        "core",
     ]
 
     # 排除无关大库，减小产物体积
@@ -201,6 +221,12 @@ def run_pyinstaller(py: str) -> None:
 
     # 注意：--name 两平台都保持 APP_NAME，PyInstaller 在 Windows 会自动补 .exe，
     # 此处绝不能拼 exe_suffix()，否则产物会变成 xxx.exe.exe
+    #
+    # --paths 用**单次传入、os.pathsep 分隔**的形式：文档明确支持 "多次使用"
+    # 与 "';' 分隔" 两种写法，但重复传参在部分 PyInstaller 版本/平台上曾被
+    # 解析成只保留最后一项（Linux 上 webapp 生效、code 丢失或反之，取决于
+    # 版本）。单次传入没有歧义，且 os.pathsep 自动适配（Windows ';' / POSIX ':'）。
+    path_sep = os.pathsep
     cmd = [
         py, "-m", "PyInstaller",
         "--onefile",
@@ -210,8 +236,7 @@ def run_pyinstaller(py: str) -> None:
         f"--distpath={DIST_APP_DIR}",
         f"--workpath={BUILD_DIR}",
         f"--specpath={SOURCE_DIR}",
-        "--paths", str(SOURCE_DIR),
-        "--paths", str(SOURCE_DIR / "webapp"),
+        "--paths", path_sep.join([str(SOURCE_DIR), str(SOURCE_DIR / "webapp")]),
     ]
 
     # 图标：仅 Windows 有效（.ico 对 Linux ELF 无作用，避免告警）
@@ -248,7 +273,17 @@ def run_pyinstaller(py: str) -> None:
     print("[INFO] 执行 PyInstaller 命令:")
     print(" ".join(cmd))
     print("-" * 60)
-    rc = subprocess.call(cmd, cwd=str(SOURCE_DIR))
+    # PYTHONPATH 双保险：即使 --paths 在某个 PyInstaller 版本/平台上失效，
+    # 子进程的模块搜索路径仍包含 code/ 与 code/webapp/，保证 webapp/ 下的
+    # 顶层模块（models/task_manager/...）能被解析。追加而非覆盖，保留原值。
+    env = dict(os.environ)
+    extra_paths = [str(SOURCE_DIR), str(SOURCE_DIR / "webapp")]
+    old_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        ([old_pp] if old_pp else []) + extra_paths
+    )
+    print(f"[INFO] PYTHONPATH={env['PYTHONPATH']}")
+    rc = subprocess.call(cmd, cwd=str(SOURCE_DIR), env=env)
     if rc != 0:
         print("[ERROR] PyInstaller 打包失败")
         sys.exit(1)
