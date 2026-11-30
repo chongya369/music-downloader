@@ -10,7 +10,8 @@ from datetime import datetime
 from flask import Blueprint, render_template, redirect, url_for, request, session
 
 from auth import login_required, admin_required, current_user
-from models import User, db, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD
+import models
+from models import db_conn, get_user_by_username, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD
 
 views_bp = Blueprint("views", __name__)
 
@@ -119,7 +120,7 @@ def login():
         key = _login_key(username)
         if _login_blocked(key):
             return render_template("login.html", error="失败次数过多，请 10 分钟后再试")
-        user = User.query.filter_by(username=username).first()
+        user = get_user_by_username(username)
         if user and user.enabled and user.check_password(password):
             _clear_login_failures(key)
             session["uid"] = user.id
@@ -130,17 +131,25 @@ def login():
             session.pop("sso_optout", None)
             session.pop("fnos_uid", None)
             session.pop("fnos_username", None)
-            user.last_login_at = datetime.now()
+            last_login_at = datetime.now()
             # F4 存量默认口令补置：仅 admin 账号——口令仍为公开默认值时补置
             # 首登强制改密（覆盖升级前从未改密的存量管理员）。置位一次后靠
             # flag 短路。判断用明文比较而非 check_password(DEFAULT)：上一行
             # check_password(password) 已通过 ⇒ hash 对应明文即 password，
             # password != 默认值时二次校验恒 False（冗余 scrypt），两者等价。
             # 普通用户不在检测范围（零额外开销）。
-            if user.is_admin and not user.must_change_password \
+            must_change = user.must_change_password
+            if user.is_admin and not must_change \
                     and password == DEFAULT_ADMIN_PASSWORD:
-                user.must_change_password = True
-            db.session.commit()
+                must_change = True
+            # 两列必须落在同一条 UPDATE：只写 must_change_password 会漏掉
+            # last_login_at（原实现由一次 commit 同时落库）
+            with db_conn(write=True) as conn:
+                models.update_user(conn, user.id,
+                                   last_login_at=last_login_at,
+                                   must_change_password=must_change)
+            user.last_login_at = last_login_at
+            user.must_change_password = must_change
             # 支持 next 参数跳回原页面（urlsplit 校验 scheme/netloc 为空，
             # 覆盖协议相对与反斜杠/控制字符变体，防开放重定向 #8）
             next_url = request.args.get("next")
@@ -176,7 +185,11 @@ def change_password():
             return render_template("change_password.html", error="新密码不能与旧密码相同", user=user)
         user.set_password(new_pwd)
         user.must_change_password = False
-        db.session.commit()
+        # 密码哈希与强制改密标记必须同一条 UPDATE 落库
+        with db_conn(write=True) as conn:
+            models.update_user(conn, user.id,
+                               password_hash=user.password_hash,
+                               must_change_password=False)
         # 身份已验证（旧密码校验通过）即清登录限速计数：避免此前同用户名+IP
         # 累积的失败记录在改密后立即登录时误伤（「失败次数过多」）
         _clear_login_failures(_login_key(user.username))

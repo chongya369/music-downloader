@@ -39,12 +39,37 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import json as _json
 
+import sqlite3
+
 from flask import Blueprint, current_app, jsonify, request, Response, session
-from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
 
 from auth import current_user
-from models import Account, Playlist, Setting, Song, DownloadTask, User, db, get_api_base_url, PLATFORMS, PLATFORM_NAMES, vip_text_for, ACTIVE_TASK_STATUSES
+import models
+from models import (
+    ACTIVE_TASK_STATUSES,
+    PLATFORMS,
+    PLATFORM_NAMES,
+    Account,
+    Playlist,
+    Setting,
+    Song,
+    DownloadTask,
+    User,
+    db_conn,
+    get_account,
+    get_api_base_url,
+    get_first_enabled_account,
+    get_playlist,
+    get_playlist_by_platform,
+    get_song,
+    get_user,
+    get_user_by_username,
+    get_user_by_fnos_uid_excluding,
+    get_user_by_username_excluding,
+    list_accounts,
+    list_playlists,
+    vip_text_for,
+)
 from routes.views import _clear_login_failures, _login_key
 from core.providers.base import MusicProvider
 from core.providers.netease.parse_links import parse_playlist_id
@@ -98,7 +123,7 @@ def _api_require_login():
     uid = session.get("uid")
     if not uid:
         return jsonify({"code": 401, "msg": "未登录或登录已过期"}), 401
-    user = User.query.get(uid)
+    user = get_user(uid)
     if not user or not user.enabled:
         session.clear()
         return jsonify({"code": 401, "msg": "用户已被禁用或不存在"}), 401
@@ -118,34 +143,37 @@ def _month_start() -> datetime:
 
 def _monthly_downloaded(account_id: int) -> int:
     """统计账号本月成功下载数"""
-    return db.session.query(func.count(Song.id)).filter(
-        Song.account_id == account_id,
-        Song.status == "success",
-        Song.downloaded_at >= _month_start(),
-    ).scalar() or 0
+    return models.count_monthly_success(account_id, _month_start())
 
 
-def _refresh_account_info(acc: Account, cookie: str | None = None) -> str:
+def _refresh_account_info(acc: Account, cookie: str | None = None) -> tuple[dict, str]:
     """刷新账号信息：昵称、会员类型、会员到期时间
 
     netease / qq 平台支持自动刷新；酷狗等平台跳过。
 
+    ⚠️ 返回字段字典而非原地改写对象：直连 SQLite 后普通对象赋值只留在内存，
+    数据库不会有任何变化且不抛异常（原 ORM 靠 session 脏跟踪自动落库）。
+    调用方必须用 update_account(conn, acc.id, **fields) 落库，并把 fields
+    同步回实例后再 to_dict()/拼提示文案。
+
     Args:
-        acc: 账号对象（会被原地修改，但不 commit）
+        acc: 账号对象（只读，用于取 name/platform/cookie）
         cookie: 用指定 cookie 测试；None 时用 acc.cookie
 
     Returns:
-        提示信息：空串=正常；非空=部分成功提示（如 QQ 昵称未取到）
+        (待落库字段字典, 提示信息)。字段字典只含本次确实刷新到的列；
+        提示信息空串=正常，非空=部分成功提示（如 QQ 昵称未取到）
     """
     if acc.platform == "qq":
         return _refresh_qq_account_info(acc, cookie)
     if acc.platform == "kugou":
         return _refresh_kugou_account_info(acc, cookie)
     if acc.platform != "netease":
-        return ""
+        return {}, ""
     use_cookie = cookie if cookie is not None else (acc.cookie or "")
     if not use_cookie:
-        return ""
+        return {}, ""
+    fields: dict = {}
     try:
         client = _create_client(cookie=use_cookie)
         info = client.get_account_info()
@@ -156,101 +184,106 @@ def _refresh_account_info(acc: Account, cookie: str | None = None) -> str:
             # 不覆盖账号原有信息，返回错误提示让用户重新扫码/检查 cookie
             if not p:
                 logger.warning("网易云 Cookie 未生效(profile=null): %s", acc.name)
-                return "Cookie 未生效，请重新扫码获取"
+                return {}, "Cookie 未生效，请重新扫码获取"
             # 昵称权威字段在 profile.nickname（account 无 nickname，userName
             # 是登录名非昵称）。⚠️ account.vipType 不可信：新版黑胶 SVIP 账号
             # 该字段恒返 11（上游老编码已弃用），SVIP 标识仅在 profile.vipType=110
             # 与 /vip/info 的 redplus 包（vipCode=300）中，故此处先按 account.vipType
             # 兜底，再在下方用 vip_package=="redplus" 修正为 12
-            acc.nickname = (p.get("nickname") or "").strip() or (a.get("userName") or "")
-            acc.vip_type = int(a.get("vipType") or 0)
-            acc.last_check_at = datetime.now()
+            fields["nickname"] = (p.get("nickname") or "").strip() or (a.get("userName") or "")
+            fields["vip_type"] = int(a.get("vipType") or 0)
+            fields["last_check_at"] = datetime.now()
         # 获取会员到期时间（接口失败则不更新该字段）
         vip_info = client.get_vip_info()
         if vip_info:
             # SVIP 修正：redplus = 黑胶SVIP（vipCode=300）。account.vipType 对
             # SVIP 账号恒返 11，若不修正会错误显示为「黑胶VIP」
             if vip_info.get("vip_package") == "redplus":
-                acc.vip_type = 12
+                fields["vip_type"] = 12
             expire_ms = vip_info.get("expire_time")
             if expire_ms:
                 try:
-                    acc.vip_expire_at = datetime.fromtimestamp(int(expire_ms) / 1000)
+                    fields["vip_expire_at"] = datetime.fromtimestamp(int(expire_ms) / 1000)
                 except (TypeError, ValueError, OSError, OverflowError):
                     pass
     except Exception as e:
         logger.warning("刷新账号信息失败 (%s): %s", acc.name, e)
-    return ""
+    return fields, ""
 
 
-def _refresh_qq_account_info(acc: Account, cookie: str | None = None) -> str:
+def _refresh_qq_account_info(acc: Account, cookie: str | None = None) -> tuple[dict, str]:
     """刷新QQ音乐账号信息（会员等级、到期时间）
 
     调 QQ API /user/get_vip_info。cookie 无效（HTTP 401）时保留账号原有
-    信息不覆盖（避免误清空），记日志返回空提示。新服务端无昵称接口，
+    信息不覆盖（避免误清空），记日志返回空字段。新服务端无昵称接口，
     昵称保留存量值。
 
     Returns:
-        提示信息：空串=完全正常
+        (待落库字段字典, 提示信息)：空字典=未刷新；提示信息空串=完全正常
     """
     use_cookie = cookie if cookie is not None else (acc.cookie or "")
     if not use_cookie:
-        return ""
+        return {}, ""
     try:
         client = _create_client(cookie=use_cookie, platform="qq")
         info = client.get_user_info()
         if not info.get("ok"):
             logger.warning("刷新QQ音乐账号信息失败 (%s): %s", acc.name, info.get("msg"))
-            return ""
-        acc.vip_type = info.get("vip_type") or 0
+            return {}, ""
+        fields: dict = {"vip_type": info.get("vip_type") or 0}
         # 新服务端无昵称接口（返回空串），仅在取到时覆盖，避免误清空存量昵称
         if info.get("nickname"):
-            acc.nickname = info.get("nickname")
+            fields["nickname"] = info.get("nickname")
         expire_ts = info.get("vip_expire_ts") or 0
         if expire_ts > 0:
             try:
-                acc.vip_expire_at = datetime.fromtimestamp(expire_ts)
+                fields["vip_expire_at"] = datetime.fromtimestamp(expire_ts)
             except (TypeError, ValueError, OSError, OverflowError):
-                acc.vip_expire_at = None
+                fields["vip_expire_at"] = None
         else:
-            acc.vip_expire_at = None
-        acc.last_check_at = datetime.now()
-        return info.get("msg") or ""
+            fields["vip_expire_at"] = None
+        fields["last_check_at"] = datetime.now()
+        return fields, (info.get("msg") or "")
     except Exception as e:
         logger.warning("刷新QQ音乐账号信息失败 (%s): %s", acc.name, e)
-    return ""
+    return {}, ""
 
 
-def _refresh_kugou_account_info(acc: Account, cookie: str | None = None) -> str:
+def _refresh_kugou_account_info(acc: Account, cookie: str | None = None) -> tuple[dict, str]:
     """刷新酷狗音乐账号信息（昵称/VIP 状态）
 
     调 /user/detail，需 token+userid Cookie。失败时保留账号原有信息
-    不覆盖（与 QQ 行为一致），记日志返回空提示。
+    不覆盖（与 QQ 行为一致），记日志返回空字段。
+
+    Returns:
+        (待落库字段字典, 提示信息)：空字典=未刷新
     """
     use_cookie = cookie if cookie is not None else (acc.cookie or "")
     if not use_cookie:
-        return ""
+        return {}, ""
     try:
         client = _create_client(cookie=use_cookie, platform="kugou")
         info = client.get_user_info()
         if not info.get("ok"):
             logger.warning("刷新酷狗音乐账号信息失败 (%s): %s", acc.name, info.get("msg"))
-            return ""
-        acc.nickname = info.get("nickname") or ""
-        acc.vip_type = info.get("vip_type") or 0
+            return {}, ""
+        fields: dict = {
+            "nickname": info.get("nickname") or "",
+            "vip_type": info.get("vip_type") or 0,
+        }
         expire_ts = info.get("vip_expire_ts") or 0
         if expire_ts > 0:
             try:
-                acc.vip_expire_at = datetime.fromtimestamp(expire_ts)
+                fields["vip_expire_at"] = datetime.fromtimestamp(expire_ts)
             except (TypeError, ValueError, OSError, OverflowError):
-                acc.vip_expire_at = None
+                fields["vip_expire_at"] = None
         else:
-            acc.vip_expire_at = None
-        acc.last_check_at = datetime.now()
-        return info.get("msg") or ""
+            fields["vip_expire_at"] = None
+        fields["last_check_at"] = datetime.now()
+        return fields, (info.get("msg") or "")
     except Exception as e:
         logger.warning("刷新酷狗音乐账号信息失败 (%s): %s", acc.name, e)
-    return ""
+    return {}, ""
 
 
 def _get_task_manager():
@@ -277,7 +310,7 @@ def _get_client(platform: str = "netease") -> MusicProvider:
 
     无启用账号时用空 cookie。
     """
-    acc = Account.query.filter_by(platform=platform, enabled=True).order_by(Account.sort_order, Account.id).first()
+    acc = get_first_enabled_account(platform)
     cookie = acc.cookie if acc else ""
     return _create_client(cookie=cookie or "", platform=platform)
 
@@ -321,7 +354,7 @@ def _json_body() -> dict:
 @api_bp.route("/playlists")
 def get_playlists():
     """获取已关注的歌单列表"""
-    playlists = Playlist.query.order_by(Playlist.created_at).all()
+    playlists = list_playlists()
     return jsonify({"code": 0, "data": [p.to_dict() for p in playlists]})
 
 
@@ -369,7 +402,7 @@ def add_playlist():
 
     # 检查是否已存在（同平台同 ID 视为重复）；按纯主键维度取行，
     # 同 ID 已被另一平台占用时给出明确提示而非 commit 时 IntegrityError 500
-    existing_any = db.session.get(Playlist, pid)
+    existing_any = get_playlist(pid)
     if existing_any:
         if existing_any.platform == platform:
             return jsonify({"code": 1, "msg": f"歌单已存在: {existing_any.name}"})
@@ -417,8 +450,7 @@ def add_playlist():
         limit_count=limit,
         track_count=track_count,
     )
-    db.session.add(pl)
-    db.session.commit()
+    models.create_playlist(pl)
     logger.info("添加歌单: %s (id=%s)", name, pid)
     return jsonify({"code": 0, "data": pl.to_dict(), "msg": f"已添加: {name}"})
 
@@ -433,23 +465,28 @@ def update_playlist(pid: int):
     # Flask 返回 HTML 400 页，前端 resp.json() 抛 SyntaxError
     body = _json_body()
     platform = (body.get("platform") or request.args.get("platform") or "").strip()
-    pl = (Playlist.query.filter_by(id=pid, platform=platform).first()
-          if platform else Playlist.query.get(pid))
+    pl = (get_playlist_by_platform(pid, platform)
+          if platform else get_playlist(pid))
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
 
     # 统一用 body（非 dict 时为空 dict），避免 data 为 list/标量时下标或 .get 崩 500
+    changes: dict = {}
     if "enabled" in body:
-        pl.enabled = bool(body["enabled"])
+        changes["enabled"] = bool(body["enabled"])
     if "limit_count" in body:
-        pl.limit_count = _safe_int(body["limit_count"], pl.limit_count, lo=1, hi=9999)
+        changes["limit_count"] = _safe_int(body["limit_count"], pl.limit_count, lo=1, hi=9999)
     if "name" in body:
         # 拒绝空/None：Playlist.name 是 NOT NULL，None 会抛 IntegrityError 500
         new_name = (body.get("name") or "").strip()
         if not new_name:
             return jsonify({"code": 1, "msg": "歌单名不能为空"})
-        pl.name = new_name
-    db.session.commit()
+        changes["name"] = new_name
+    if changes:
+        with db_conn(write=True) as conn:
+            models.update_playlist(conn, pid, **changes)
+        for k, v in changes.items():
+            setattr(pl, k, v)
     return jsonify({"code": 0, "data": pl.to_dict()})
 
 
@@ -458,13 +495,13 @@ def delete_playlist(pid: int):
     """取消关注歌单（不删除已下载的歌曲记录）"""
     # DELETE 无 body，platform 从 query 取；缺失时回退纯主键查询（向后兼容）
     platform = request.args.get("platform", "").strip()
-    pl = (Playlist.query.filter_by(id=pid, platform=platform).first()
-          if platform else Playlist.query.get(pid))
+    pl = (get_playlist_by_platform(pid, platform)
+          if platform else get_playlist(pid))
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
     name = pl.name
-    db.session.delete(pl)
-    db.session.commit()
+    with db_conn(write=True) as conn:
+        models.delete_playlist(conn, pid)
     logger.info("删除歌单: %s (id=%s)", name, pid)
     return jsonify({"code": 0, "msg": f"已删除: {name}"})
 
@@ -475,7 +512,7 @@ def delete_playlist(pid: int):
 @api_bp.route("/sync/<int:pid>", methods=["POST"])
 def sync_playlist(pid: int):
     """立即同步某个歌单"""
-    pl = Playlist.query.get(pid)
+    pl = get_playlist(pid)
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
     tm = _get_task_manager()
@@ -527,38 +564,28 @@ def get_songs():
     # 注意：无筛选时不按状态过滤，因此在途任务（pending/downloading/paused）
     # 也会出现在下载历史「全部」视图，display_status 原样为 paused
     # JOIN 补 platform 条件：两平台并存后防止跨平台 song_id 撞号导致文件信息张冠李戴
-    query = db.session.query(
-        DownloadTask, Song
-    ).outerjoin(
-        Song, db.and_(DownloadTask.song_id == Song.id, DownloadTask.platform == Song.platform)
-    )
-
     # 白名单映射：未列出的值显式 400，避免 "?status=pending" 这类未知值
     # 静默不进入任何分支 → 返回全部记录，与调用方语义正好相反
     status_map = {"success": "done", "skipped": "skipped", "failed": "failed"}
+    mapped_status = None
     if status:
-        mapped = status_map.get(status)
-        if mapped is None:
+        mapped_status = status_map.get(status)
+        if mapped_status is None:
             return jsonify({"code": 1,
                             "msg": f"无效的 status 参数: {status}"
                                    f"（可选: success/skipped/failed）"}), 400
-        query = query.filter(DownloadTask.status == mapped)
 
-    if keyword:
-        like = f"%{keyword}%"
-        query = query.filter(
-            db.or_(DownloadTask.song_name.like(like), DownloadTask.artists.like(like))
-        )
+    # COUNT 与 SELECT 在同一 db_conn() 内 BEGIN DEFERRED，保证同一读快照
+    total, rows = models.query_history_page(mapped_status, keyword, page, per_page)
 
-    query = query.order_by(DownloadTask.updated_at.desc())
-
-    pagination = query.paginate(page=page, per_page=per_page, error_out=False)
     data = []
-    for task, song in pagination.items:
+    for row in rows:
+        task = models._row_to(DownloadTask, row)
         # 状态映射回前端：done → success
         display_status = "success" if task.status == "done" else task.status
-        # 获取平台信息：优先从 task 获取，其次从 song 获取，最后默认为 netease
-        platform = task.platform or (song.platform if song else "netease") or "netease"
+        # 获取平台信息：JOIN 条件已含 t.platform = s.platform，故 song 侧平台与
+        # task 侧恒等；task.platform 为空串时同样回落 netease（与原逻辑等价）
+        platform = task.platform or "netease"
         data.append({
             "id": task.song_id,
             "pk": task.pk,
@@ -566,11 +593,11 @@ def get_songs():
             "platform_name": PLATFORM_NAMES.get(platform, platform),
             "name": task.song_name,
             "artists": task.artists,
-            "album": song.album if song else "",
-            "duration_ms": song.duration_ms if song else 0,
-            "quality": song.quality if song else "",
-            "file_path": song.file_path if song else "",
-            "file_size": song.file_size if song else 0,
+            "album": row["s_album"] or "",
+            "duration_ms": row["s_duration_ms"] if row["s_duration_ms"] is not None else 0,
+            "quality": row["s_quality"] or "",
+            "file_path": row["s_file_path"] or "",
+            "file_size": row["s_file_size"] if row["s_file_size"] is not None else 0,
             "playlist_id": task.playlist_id,
             "playlist_name": task.playlist_name,
             "downloaded_at": task.updated_at.strftime("%Y-%m-%d %H:%M:%S") if task.updated_at else None,
@@ -579,11 +606,13 @@ def get_songs():
             "account_id": task.account_id,
         })
 
+    # total==0 时 pages=0（与原 paginate().pages 一致）
+    pages = (total + per_page - 1) // per_page if total else 0
     return jsonify({
         "code": 0,
         "data": data,
-        "total": pagination.total,
-        "pages": pagination.pages,
+        "total": total,
+        "pages": pages,
         "page": page,
     })
 
@@ -596,9 +625,10 @@ def delete_all_failed_songs():
     失败记录无本地音乐文件，无需处理文件删除。
     清除后该歌曲可重新下载（songs 表 failed 去重记录已删）。
     """
-    task_count = DownloadTask.query.filter_by(status="failed").delete(synchronize_session=False)
-    song_count = Song.query.filter_by(status="failed").delete(synchronize_session=False)
-    db.session.commit()
+    # 同一事务内两条 DELETE：用 cur.rowcount 分别取数量（返回文案不变）
+    with db_conn(write=True) as conn:
+        task_count = models.delete_failed_tasks(conn)
+        song_count = models.delete_failed_songs(conn)
     logger.info("批量清除失败记录: tasks=%d, songs=%d", task_count, song_count)
     return jsonify({
         "code": 0,
@@ -625,18 +655,14 @@ def delete_song(pk: int):
     - 两种模式均要求该歌曲无未结束任务（pending/downloading/paused），避免与
       下载中的 worker 竞态（任务行/Song 行被删后 worker 状态更新落空）。
     """
-    task = DownloadTask.query.get(pk)
+    task = models.get_task(pk)
     if not task:
         return jsonify({"code": 1, "msg": "记录不存在"})
 
     # 前置阻断：该歌曲存在未结束的任务（含本记录自身）时禁止删除，
     # 两种模式共用——级联删除会删掉进行中的任务行，仅删记录则本行
     # 就是进行中的任务，均会与 worker 竞态导致状态更新落空
-    active = DownloadTask.query.filter(
-        DownloadTask.song_id == task.song_id,
-        DownloadTask.platform == task.platform,
-        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-    ).first()
+    active = models.find_active_task(task.song_id, task.platform)
     if active:
         # 按实际状态区分提示：paused 任务并非"正在下载"，
         # 笼统说"正在下载中"会让用户困惑该去哪里处理
@@ -646,7 +672,7 @@ def delete_song(pk: int):
 
     delete_file = request.args.get("delete_file") in ("1", "true", "True")
 
-    song = Song.query.filter_by(id=task.song_id, platform=task.platform).first()
+    song = get_song(task.song_id, task.platform)
 
     if delete_file:
 
@@ -660,15 +686,12 @@ def delete_song(pk: int):
                 return jsonify({"code": 1, "msg": f"删除音乐文件失败：{err}，记录未删除"})
             file_msg = "和音乐文件" if ok else "（音乐文件已不存在）"
 
-        # 级联删除：该歌曲在所有歌单的关联任务记录 + songs 表记录
+        # 级联删除：该歌曲在所有歌单的关联任务记录 + songs 表记录（同一事务）
         log_ctx = (task.artists, task.song_name, task.song_id, task.platform)
-        deleted_rows = DownloadTask.query.filter(
-            DownloadTask.song_id == task.song_id,
-            DownloadTask.platform == task.platform,
-        ).delete(synchronize_session=False)
-        if song:
-            db.session.delete(song)
-        db.session.commit()
+        with db_conn(write=True) as conn:
+            deleted_rows = models.delete_tasks_by_song(conn, task.song_id, task.platform)
+            if song:
+                models.delete_song(conn, task.song_id, task.platform)
 
         logger.info("级联删除下载记录: pk=%s %s - %s (song_id=%s, platform=%s, 共%d条, 删文件=%s)",
                     pk, *log_ctx, deleted_rows, delete_file)
@@ -677,24 +700,25 @@ def delete_song(pk: int):
     # ---- 仅删除记录：单条删除 ----
 
     # 是否还有其他 done 任务引用同一首歌（多歌单场景）
-    other_done = DownloadTask.query.filter(
-        DownloadTask.pk != pk,
-        DownloadTask.song_id == task.song_id,
-        DownloadTask.platform == task.platform,
-        DownloadTask.status == "done",
-    ).first()
+    with db_conn() as conn:
+        other_done = conn.execute(
+            "SELECT 1 FROM download_tasks WHERE pk != ? AND song_id = ? "
+            "AND platform = ? AND status = 'done' LIMIT 1",
+            (pk, task.song_id, task.platform),
+        ).fetchone() is not None
 
-    db.session.delete(task)
     # 清理 songs 记录：
     # - 无其他 done 任务引用：success/failed 记录一并删除（方案 A 核心，
     #   删除后 download_single_song 等去重查询不再命中，可重新下载）
     # - 仍有其他 done 任务引用：保留 success 记录（其他历史行的
     #   file_path/quality 靠它 JOIN 补充），仅清理 failed 记录
-    if song and (not other_done or song.status != "success"):
-        db.session.delete(song)
-    # commit 后对象过期，日志字段需提前取出
+    drop_song = bool(song) and (not other_done or song.status != "success")
+    # 日志字段需在删行前取出（原注释：commit 后对象过期）
     log_ctx = (task.artists, task.song_name, task.song_id, task.platform)
-    db.session.commit()
+    with db_conn(write=True) as conn:
+        models.delete_task(conn, pk)
+        if drop_song:
+            models.delete_song(conn, task.song_id, task.platform)
 
     logger.info("删除下载记录: pk=%s %s - %s (song_id=%s, platform=%s)",
                 pk, *log_ctx)
@@ -840,20 +864,17 @@ def resume_all_tasks():
 @api_bp.route("/stats")
 def get_stats():
     """总览页统计数据"""
-    total = Song.query.count()
-    success = Song.query.filter_by(status="success").count()
-    failed = Song.query.filter_by(status="failed").count()
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    today_count = Song.query.filter(
-        Song.downloaded_at >= today,
-        Song.status == "success",
-    ).count()
-    active_playlists = Playlist.query.filter_by(enabled=True).count()
-    total_playlists = Playlist.query.count()
+    total = models.count_songs()
+    success = models.count_songs(status="success")
+    failed = models.count_songs(status="failed")
+    today_count = models.count_songs(status="success", since=today)
+    active_playlists = models.count_playlists(only_enabled=True)
+    total_playlists = models.count_playlists()
 
     # 当前队列数
-    pending = DownloadTask.query.filter_by(status="pending").count()
-    downloading = DownloadTask.query.filter_by(status="downloading").count()
+    pending = models.count_tasks("pending")
+    downloading = models.count_tasks("downloading")
 
     return jsonify({
         "code": 0,
@@ -1239,9 +1260,9 @@ def get_accounts():
     """
     platform = request.args.get("platform", "").strip()
     if platform and platform in PLATFORMS:
-        accounts = Account.query.filter_by(platform=platform).order_by(Account.sort_order, Account.id).all()
+        accounts = list_accounts(platform=platform)
     else:
-        accounts = Account.query.order_by(Account.platform, Account.sort_order, Account.id).all()
+        accounts = list_accounts(order_by_platform=True)
     data = []
     for acc in accounts:
         d = acc.to_dict(monthly_downloaded=_monthly_downloaded(acc.id))
@@ -1282,9 +1303,7 @@ def add_account():
             return jsonify({"code": 1, "msg": "Cookie 必须包含 token（酷狗登录态核心字段）"})
 
     # 新账号的 sort_order = 当前平台内最大值 + 1
-    max_order = db.session.query(db.func.max(Account.sort_order)).filter(
-        Account.platform == platform
-    ).scalar() or 0
+    max_order = models.max_account_sort_order(platform)
     acc = Account(
         platform=platform,
         name=name,
@@ -1294,12 +1313,15 @@ def add_account():
         enabled=True,
         last_check_at=datetime.now() if platform in ("netease", "qq", "kugou") else None,
     )
-    # 网易云/QQ/酷狗自动刷新账号信息
+    # 网易云/QQ/酷狗自动刷新账号信息：返回字段字典，与 INSERT 合并落库
+    # （直连后原地赋值不会落库，见 _refresh_account_info docstring）
+    refresh_fields: dict = {}
     refresh_hint = ""
     if platform in ("netease", "qq", "kugou"):
-        refresh_hint = _refresh_account_info(acc, cookie=cookie)
-    db.session.add(acc)
-    db.session.commit()
+        refresh_fields, refresh_hint = _refresh_account_info(acc, cookie=cookie)
+        for k, v in refresh_fields.items():
+            setattr(acc, k, v)
+    acc.id = models.create_account(acc)
     platform_name = PLATFORM_NAMES.get(platform, platform)
     extra = f" ({acc.nickname})" if acc.nickname else ""
     logger.info("添加账号: [%s] %s (nickname=%s, vip=%s, sort_order=%d)", platform_name, name, acc.nickname, acc.vip_type, acc.sort_order)
@@ -1320,26 +1342,33 @@ def update_account(aid: int):
     请求体：{"name","cookie","quota_limit","enabled"} 中任意字段
     platform 在添加后不可修改；cookie 非空时重新测试登录（仅网易云）。
     """
-    acc = Account.query.get(aid)
+    acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
 
     data = _json_body()
+    changes: dict = {}
     if "name" in data:
         # 拒绝空/None：Account.name 是 NOT NULL，None 会抛 IntegrityError 500
         new_name = (data.get("name") or "").strip()
         if not new_name:
             return jsonify({"code": 1, "msg": "账号别名不能为空"})
-        acc.name = new_name
+        changes["name"] = new_name
     if "quota_limit" in data:
-        acc.quota_limit = _safe_int(data["quota_limit"], acc.quota_limit, lo=0, hi=1000000)
+        changes["quota_limit"] = _safe_int(data["quota_limit"], acc.quota_limit, lo=0, hi=1000000)
     if "enabled" in data:
-        acc.enabled = bool(data["enabled"])
+        changes["enabled"] = bool(data["enabled"])
     if "cookie" in data and data["cookie"]:
-        acc.cookie = data["cookie"]
-        _refresh_account_info(acc)
+        changes["cookie"] = data["cookie"]
+        # cookie 变更需重新校验登录态：刷新字段并入同一条 UPDATE
+        refresh_fields, _hint = _refresh_account_info(acc, cookie=data["cookie"])
+        changes.update(refresh_fields)
 
-    db.session.commit()
+    if changes:
+        with db_conn(write=True) as conn:
+            models.update_account(conn, aid, **changes)
+        for k, v in changes.items():
+            setattr(acc, k, v)
     return jsonify({
         "code": 0,
         "data": acc.to_dict(monthly_downloaded=_monthly_downloaded(acc.id)),
@@ -1349,21 +1378,17 @@ def update_account(aid: int):
 @api_bp.route("/accounts/<int:aid>", methods=["DELETE"])
 def delete_account(aid: int):
     """删除账号（已下载记录的 account_id 置 NULL，不删歌曲）"""
-    acc = Account.query.get(aid)
+    acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
     name = acc.name
-    # 解除歌曲和任务的关联。
+    # 解除歌曲和任务的关联（同一事务三条语句）。
     # 在途任务（pending/downloading/paused）刻意保留 account_id：worker 完成后
     # 会把 account_id 写回，此刻清空既丢失归属又会产生"已删除账号"的悬空引用；
     # 已完成/失败/跳过任务是终结态，解绑安全
-    Song.query.filter_by(account_id=aid).update({"account_id": None})
-    DownloadTask.query.filter(
-        DownloadTask.account_id == aid,
-        ~DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-    ).update({"account_id": None}, synchronize_session=False)
-    db.session.delete(acc)
-    db.session.commit()
+    with db_conn(write=True) as conn:
+        models.clear_account_refs(conn, aid)
+        models.delete_account(conn, aid)
     logger.info("删除账号: %s (id=%s)", name, aid)
     return jsonify({"code": 0, "msg": f"已删除: {name}"})
 
@@ -1374,7 +1399,7 @@ def move_account(aid: int):
 
     请求体：{"direction": "up"|"down"}
     """
-    acc = Account.query.get(aid)
+    acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
     direction = _json_body().get("direction", "")
@@ -1382,7 +1407,7 @@ def move_account(aid: int):
         return jsonify({"code": 1, "msg": "direction 必须为 up 或 down"})
 
     # 按平台内 sort_order 升序拿到同平台账号
-    all_acc = Account.query.filter_by(platform=acc.platform).order_by(Account.sort_order, Account.id).all()
+    all_acc = list_accounts(platform=acc.platform)
     idx = next((i for i, a in enumerate(all_acc) if a.id == aid), -1)
     if idx < 0:
         return jsonify({"code": 1, "msg": "账号不存在"})
@@ -1396,9 +1421,11 @@ def move_account(aid: int):
             return jsonify({"code": 1, "msg": "已是该平台最后一个账号"})
         target = all_acc[idx + 1]
 
-    # 交换 sort_order
-    acc.sort_order, target.sort_order = target.sort_order, acc.sort_order
-    db.session.commit()
+    # 交换 sort_order：先取两值再写（同一事务两条 UPDATE）
+    new_acc_order, new_target_order = target.sort_order, acc.sort_order
+    with db_conn(write=True) as conn:
+        models.update_account(conn, acc.id, sort_order=new_acc_order)
+        models.update_account(conn, target.id, sort_order=new_target_order)
     logger.info("账号顺序调整: [%s] %s <-> %s", acc.platform, acc.name, target.name)
     return jsonify({"code": 0, "msg": "顺序已更新"})
 
@@ -1419,47 +1446,52 @@ def import_accounts():
 
     imported = 0
     skipped = 0
-    for a in accounts:
-        # 元素类型守卫：list 内混入 str/数字时 a.get(...) 抛 AttributeError → 500
-        if not isinstance(a, dict):
-            skipped += 1
-            continue
-        name = (a.get("name") or "").strip()
-        cookie = (a.get("cookie") or "").strip()
-        if not name or not cookie:
-            skipped += 1
-            continue
-        platform = (a.get("platform") or "netease").strip() or "netease"
-        if platform not in PLATFORMS:
-            platform = "netease"
-        # 跳过同平台+同名已存在的账号（避免重复导入）
-        if Account.query.filter_by(platform=platform, name=name).first():
-            skipped += 1
-            continue
-        # enabled 归一：键存在值为 null 时 .get 默认值不生效（返回 None 写进
-        # Boolean 列），显式把 None 视作默认 True
-        enabled_raw = a.get("enabled")
-        enabled = bool(True if enabled_raw is None else enabled_raw)
-        acc = Account(
-            platform=platform,
-            name=name,
-            cookie=cookie,
-            nickname=(a.get("nickname") or ""),
-            vip_type=_safe_int(a.get("vip_type", 0), 0, lo=0),
-            quota_limit=_safe_int(a.get("quota_limit", 0), 0, lo=0, hi=1000000),
-            sort_order=_safe_int(a.get("sort_order", 0), 0, lo=0),
-            enabled=enabled,
-        )
-        # 解析会员到期时间
-        expire_str = a.get("vip_expire_at")
-        if expire_str:
-            try:
-                acc.vip_expire_at = datetime.strptime(expire_str, "%Y-%m-%d %H:%M:%S")
-            except (ValueError, TypeError):
-                pass
-        db.session.add(acc)
-        imported += 1
-    db.session.commit()
+    # 同一写事务内批量 INSERT：任一失败整体回滚（与原单次 commit 语义一致）
+    with db_conn(write=True) as conn:
+        for a in accounts:
+            # 元素类型守卫：list 内混入 str/数字时 a.get(...) 抛 AttributeError → 500
+            if not isinstance(a, dict):
+                skipped += 1
+                continue
+            name = (a.get("name") or "").strip()
+            cookie = (a.get("cookie") or "").strip()
+            if not name or not cookie:
+                skipped += 1
+                continue
+            platform = (a.get("platform") or "netease").strip() or "netease"
+            if platform not in PLATFORMS:
+                platform = "netease"
+            # 跳过同平台+同名已存在的账号（避免重复导入）
+            dup = conn.execute(
+                "SELECT 1 FROM accounts WHERE platform = ? AND name = ? LIMIT 1",
+                (platform, name),
+            ).fetchone()
+            if dup:
+                skipped += 1
+                continue
+            # enabled 归一：键存在值为 null 时 .get 默认值不生效（返回 None 写进
+            # Boolean 列），显式把 None 视作默认 True
+            enabled_raw = a.get("enabled")
+            enabled = bool(True if enabled_raw is None else enabled_raw)
+            acc = Account(
+                platform=platform,
+                name=name,
+                cookie=cookie,
+                nickname=(a.get("nickname") or ""),
+                vip_type=_safe_int(a.get("vip_type", 0), 0, lo=0),
+                quota_limit=_safe_int(a.get("quota_limit", 0), 0, lo=0, hi=1000000),
+                sort_order=_safe_int(a.get("sort_order", 0), 0, lo=0),
+                enabled=enabled,
+            )
+            # 解析会员到期时间
+            expire_str = a.get("vip_expire_at")
+            if expire_str:
+                try:
+                    acc.vip_expire_at = datetime.strptime(expire_str, "%Y-%m-%d %H:%M:%S")
+                except (ValueError, TypeError):
+                    pass
+            acc.id = models.insert_account(conn, acc)
+            imported += 1
 
     msg = f"共 {len(accounts)} 个：导入 {imported}，跳过(无 cookie/同名) {skipped}"
     logger.info("导入账号: %s", msg)
@@ -1476,7 +1508,7 @@ def export_accounts():
     err = _require_admin()
     if err:
         return err
-    accounts = Account.query.order_by(Account.platform, Account.sort_order, Account.id).all()
+    accounts = list_accounts(order_by_platform=True)
     payload = {
         "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "version": current_app.config.get("APP_VERSION", ""),
@@ -1509,7 +1541,7 @@ def test_account_login(aid: int):
 
     netease / qq / kugou 平台支持登录测试；其他平台返回暂不支持。
     """
-    acc = Account.query.get(aid)
+    acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
 
@@ -1529,9 +1561,13 @@ def test_account_login(aid: int):
         info = client.get_account_info()
         if info.get("code") != 200:
             return jsonify({"code": 1, "msg": f"Cookie 无效: {info.get('msg', '未知错误')}"})
-        # 刷新昵称/会员类型/到期时间
-        _refresh_account_info(acc)
-        db.session.commit()
+        # 刷新昵称/会员类型/到期时间：返回字典统一落库并同步回实例
+        refresh_fields, _hint = _refresh_account_info(acc)
+        if refresh_fields:
+            with db_conn(write=True) as conn:
+                models.update_account(conn, acc.id, **refresh_fields)
+            for k, v in refresh_fields.items():
+                setattr(acc, k, v)
         vip_text = vip_text_for(acc.platform, acc.vip_type)
         return jsonify({
             "code": 0,
@@ -1549,9 +1585,13 @@ def _test_qq_account_login(acc: Account) -> Response:
         info = client.get_user_info()
         if not info.get("ok"):
             return jsonify({"code": 1, "msg": f"Cookie 无效: {info.get('msg', '未知错误')}"})
-        # 刷新昵称/绿钻等级/到期时间
-        hint = _refresh_qq_account_info(acc)
-        db.session.commit()
+        # 刷新昵称/绿钻等级/到期时间：返回字典统一落库并同步回实例
+        refresh_fields, hint = _refresh_qq_account_info(acc)
+        if refresh_fields:
+            with db_conn(write=True) as conn:
+                models.update_account(conn, acc.id, **refresh_fields)
+            for k, v in refresh_fields.items():
+                setattr(acc, k, v)
         vip_text = vip_text_for(acc.platform, acc.vip_type)
         nickname = acc.nickname or "未知"
         msg = f"登录成功: {nickname} ({vip_text})"
@@ -1573,8 +1613,12 @@ def _test_kugou_account_login(acc: Account) -> Response:
         info = client.get_user_info()
         if not info.get("ok"):
             return jsonify({"code": 1, "msg": f"Cookie 无效: {info.get('msg', '未知错误')}"})
-        hint = _refresh_kugou_account_info(acc)
-        db.session.commit()
+        refresh_fields, hint = _refresh_kugou_account_info(acc)
+        if refresh_fields:
+            with db_conn(write=True) as conn:
+                models.update_account(conn, acc.id, **refresh_fields)
+            for k, v in refresh_fields.items():
+                setattr(acc, k, v)
         vip_text = vip_text_for(acc.platform, acc.vip_type)
         nickname = acc.nickname or "未知"
         msg = f"登录成功: {nickname} ({vip_text})"
@@ -1599,7 +1643,7 @@ def _test_kugou_account_login(acc: Account) -> Response:
 @api_bp.route("/accounts/stats")
 def accounts_stats():
     """所有账号的本月下载统计（总览页账号卡片用）"""
-    accounts = Account.query.filter_by(enabled=True).order_by(Account.platform, Account.sort_order, Account.id).all()
+    accounts = list_accounts(only_enabled=True, order_by_platform=True)
     data = []
     for acc in accounts:
         downloaded = _monthly_downloaded(acc.id)
@@ -1678,20 +1722,26 @@ def discover_search():
         return jsonify({"code": 1, "msg": str(e)})
 
     # 标记已下载/进行中（仅歌曲模式需要；song_id 统一 str + platform 维度查询）
-    with db.session.no_autoflush:
-        downloaded_ids = set()
-        if items:
-            ids = [str(t["id"]) for t in items if t.get("id")]
-            rows = db.session.query(Song.id).filter(
-                Song.id.in_(ids), Song.platform == platform, Song.status == "success"
-            ).all()
-            downloaded_ids = {r[0] for r in rows}
-            pending_rows = db.session.query(DownloadTask.song_id).filter(
-                DownloadTask.song_id.in_(ids),
-                DownloadTask.platform == platform,
-                DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-            ).all()
-            downloaded_ids |= {r[0] for r in pending_rows}
+    # 同一只读连接内两条 SELECT；IN 占位符按列表长度动态拼接
+    downloaded_ids = set()
+    if items:
+        ids = [str(t["id"]) for t in items if t.get("id")]
+        if ids:
+            ph = ", ".join("?" * len(ids))
+            with db_conn() as conn:
+                rows = conn.execute(
+                    f"SELECT id FROM songs WHERE id IN ({ph}) "
+                    "AND platform = ? AND status = 'success'",
+                    ids + [platform],
+                ).fetchall()
+                downloaded_ids = {r["id"] for r in rows}
+                pending_rows = conn.execute(
+                    f"SELECT song_id FROM download_tasks WHERE song_id IN ({ph}) "
+                    f"AND platform = ? AND status IN "
+                    f"({', '.join('?' * len(ACTIVE_TASK_STATUSES))})",
+                    ids + [platform, *ACTIVE_TASK_STATUSES],
+                ).fetchall()
+                downloaded_ids |= {r["song_id"] for r in pending_rows}
 
     result_items = []
     for t in items:
@@ -1816,7 +1866,11 @@ def change_my_password():
         return jsonify({"code": 1, "msg": "新密码不能与旧密码相同"})
     user.set_password(new_pwd)
     user.must_change_password = False
-    db.session.commit()
+    # 密码哈希与强制改密标记同一条 UPDATE
+    with db_conn(write=True) as conn:
+        models.update_user(conn, user.id,
+                           password_hash=user.password_hash,
+                           must_change_password=False)
     # 身份已验证即清登录限速计数（与 views.change_password 行为对齐）
     _clear_login_failures(_login_key(user.username))
     logger.info("用户 %s 修改了自己的密码", user.username)
@@ -1829,7 +1883,7 @@ def list_users():
     err = _require_admin()
     if err:
         return err
-    users = User.query.order_by(User.id).all()
+    users = models.list_users()
     return jsonify({"code": 0, "data": [u.to_dict() for u in users]})
 
 
@@ -1850,13 +1904,16 @@ def add_user():
         return jsonify({"code": 1, "msg": "用户名和密码不能为空"})
     if len(password) < 6:
         return jsonify({"code": 1, "msg": "密码长度至少 6 位"})
-    if User.query.filter_by(username=username).first():
+    if get_user_by_username(username):
         return jsonify({"code": 1, "msg": f"用户名 '{username}' 已存在"})
 
     user = User(username=username, is_admin=is_admin, enabled=True)
     user.set_password(password)
-    db.session.add(user)
-    db.session.commit()
+    try:
+        user.id = models.create_user(user)
+    except sqlite3.IntegrityError:
+        # 并发竞态：查重与 INSERT 之间被他人抢占（唯一约束兜底）
+        return jsonify({"code": 1, "msg": f"用户名 '{username}' 已被占用，请重试"})
     logger.info("创建用户: %s (管理员=%s)", username, is_admin)
     return jsonify({"code": 0, "msg": f"用户 '{username}' 已创建", "data": user.to_dict()})
 
@@ -1874,15 +1931,17 @@ def update_user(uid: int):
     err = _require_admin()
     if err:
         return err
-    user = User.query.get(uid)
+    user = get_user(uid)
     if not user:
         return jsonify({"code": 1, "msg": "用户不存在"})
 
     data = _json_body()
     me = current_user()
+    changes: dict = {}
+    renamed_from: str | None = None
 
     # 修改用户名（管理员可改任意用户，含自己）
-    # 唯一约束兜底：先查重再 flush，避免并发改名撞名时 commit 抛 IntegrityError 500
+    # 唯一约束兜底：先查重再 UPDATE，避免并发改名撞名时抛 IntegrityError 500
     if "username" in data:
         new_name = str(data.get("username") or "").strip()
         if not new_name:
@@ -1893,20 +1952,10 @@ def update_user(uid: int):
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in new_name):
             return jsonify({"code": 1, "msg": "用户名含非法字符"})
         if new_name != user.username:
-            if User.query.filter(User.username == new_name, User.id != user.id).first():
+            if get_user_by_username_excluding(new_name, user.id):
                 return jsonify({"code": 1, "msg": f"用户名 '{new_name}' 已存在"})
-            old_name = user.username
-            user.username = new_name
-            try:
-                db.session.flush()
-            except IntegrityError:
-                # 并发竞态：查重与 flush 之间被他人抢占
-                db.session.rollback()
-                return jsonify({"code": 1, "msg": f"用户名 '{new_name}' 已被占用，请重试"})
-            # 旧用户名下的登录失败计数已无意义（10 分钟窗口外本会自失效）
-            _clear_login_failures(_login_key(old_name))
-            logger.info("用户改名: %s -> %s (操作人: %s)",
-                        old_name, new_name, me.username if me else "unknown")
+            renamed_from = user.username
+            changes["username"] = new_name
 
     # 修改密码（管理员重置任意用户密码；重置即视为脱离默认密码态）
     if "password" in data:
@@ -1914,23 +1963,39 @@ def update_user(uid: int):
         if len(new_pwd) < 6:
             return jsonify({"code": 1, "msg": "密码长度至少 6 位"})
         user.set_password(new_pwd)
-        user.must_change_password = False
+        changes["password_hash"] = user.password_hash
+        changes["must_change_password"] = False
 
     # 修改管理员身份（不能取消自己的管理员身份）
     if "is_admin" in data:
         new_is_admin = bool(data["is_admin"])
         if me and me.id == user.id and not new_is_admin:
             return jsonify({"code": 1, "msg": "不能取消自己的管理员身份"})
-        user.is_admin = new_is_admin
+        changes["is_admin"] = new_is_admin
 
     # 修改启用状态（不能禁用自己）
     if "enabled" in data:
         new_enabled = bool(data["enabled"])
         if me and me.id == user.id and not new_enabled:
             return jsonify({"code": 1, "msg": "不能禁用自己的账号"})
-        user.enabled = new_enabled
+        changes["enabled"] = new_enabled
 
-    db.session.commit()
+    if changes:
+        try:
+            with db_conn(write=True) as conn:
+                models.update_user(conn, uid, **changes)
+        except sqlite3.IntegrityError:
+            # 并发竞态：查重与 UPDATE 之间被他人抢占（唯一约束兜底）
+            return jsonify({"code": 1, "msg":
+                            f"用户名 '{changes.get('username')}' 已被占用，请重试"})
+        for k, v in changes.items():
+            setattr(user, k, v)
+        if renamed_from:
+            # 旧用户名下的登录失败计数已无意义（10 分钟窗口外本会自失效）
+            _clear_login_failures(_login_key(renamed_from))
+            logger.info("用户改名: %s -> %s (操作人: %s)",
+                        renamed_from, user.username, me.username if me else "unknown")
+
     logger.info("更新用户: %s", user.username)
     payload = user.to_dict()
     # is_self：前端据此决定是否整页刷新（顶部用户名由 base.html 服务端渲染，
@@ -1948,7 +2013,7 @@ def delete_user(uid: int):
     err = _require_admin()
     if err:
         return err
-    user = User.query.get(uid)
+    user = get_user(uid)
     if not user:
         return jsonify({"code": 1, "msg": "用户不存在"})
 
@@ -1958,12 +2023,12 @@ def delete_user(uid: int):
 
     # 不能删除最后一个管理员
     if user.is_admin:
-        admin_count = User.query.filter_by(is_admin=True, enabled=True).count()
+        admin_count = models.count_enabled_admins()
         if admin_count <= 1:
             return jsonify({"code": 1, "msg": "不能删除最后一个管理员"})
 
-    db.session.delete(user)
-    db.session.commit()
+    with db_conn(write=True) as conn:
+        models.delete_user(conn, uid)
     logger.info("删除用户: %s", user.username)
     return jsonify({"code": 0, "msg": f"用户 '{user.username}' 已删除"})
 
@@ -1985,7 +2050,7 @@ def bind_user_fnos(uid: int):
     ident = _gateway_identity()
     if ident is None:
         return jsonify({"code": 403, "msg": "仅飞牛网关模式下可绑定飞牛账号"}), 403
-    user = User.query.get(uid)
+    user = get_user(uid)
     if not user:
         return jsonify({"code": 1, "msg": "用户不存在"})
 
@@ -1994,17 +2059,17 @@ def bind_user_fnos(uid: int):
     if not fnos_uid:
         return jsonify({"code": 1, "msg": "未取得飞牛 UID，请手工填写"})
 
-    occupied = User.query.filter(User.fnos_uid == fnos_uid, User.id != user.id).first()
+    occupied = get_user_by_fnos_uid_excluding(fnos_uid, user.id)
     if occupied:
         return jsonify({"code": 1,
                         "msg": f"飞牛账号 UID {fnos_uid} 已绑定到用户 '{occupied.username}'"})
 
-    user.fnos_uid = fnos_uid
     try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
+        with db_conn(write=True) as conn:
+            models.update_user(conn, uid, fnos_uid=fnos_uid)
+    except sqlite3.IntegrityError:
         return jsonify({"code": 1, "msg": "绑定关系已被占用，请刷新后重试"})
+    user.fnos_uid = fnos_uid
 
     me = current_user()
     logger.info("绑定飞牛账号: 用户 %s <- UID %s (操作人: %s)",
@@ -2024,15 +2089,16 @@ def unbind_user_fnos(uid: int):
         return err
     if _gateway_identity() is None:
         return jsonify({"code": 403, "msg": "仅飞牛网关模式下可解除飞牛账号绑定"}), 403
-    user = User.query.get(uid)
+    user = get_user(uid)
     if not user:
         return jsonify({"code": 1, "msg": "用户不存在"})
     if not user.fnos_uid:
         return jsonify({"code": 0, "msg": "该用户未绑定飞牛账号", "data": user.to_dict()})
 
     old_uid = user.fnos_uid
+    with db_conn(write=True) as conn:
+        models.update_user(conn, uid, fnos_uid=None)
     user.fnos_uid = None
-    db.session.commit()
     me = current_user()
     logger.info("解除飞牛绑定: 用户 %s 原 UID %s (操作人: %s)",
                 user.username, old_uid, me.username if me else "unknown")

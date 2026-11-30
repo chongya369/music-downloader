@@ -99,7 +99,7 @@ fi
 # Ensure build dependencies are present
 echo "[INFO] Checking Python dependencies..."
 MISSING_DEPS=0
-for lib in flask flask_sqlalchemy apscheduler requests mutagen; do
+for lib in flask apscheduler requests mutagen; do
     if ! .venv/bin/python -c "import $lib" >/dev/null 2>&1; then
         echo "[WARN] Missing dependency: $lib"
         MISSING_DEPS=1

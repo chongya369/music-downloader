@@ -187,8 +187,6 @@ def run_pyinstaller(py: str) -> None:
         "apscheduler.schedulers.background",
         "apscheduler.executors.pool",
         "apscheduler.jobstores.memory",
-        "sqlalchemy.dialects.sqlite",
-        "sqlalchemy.dialects.sqlite.pysqlite",
     ]
 
     # 排除无关大库，减小产物体积

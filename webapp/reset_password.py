@@ -28,8 +28,8 @@ for p in (str(_ROOT), str(_WEBAPP)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from flask import Flask
-from models import init_db, User, db, DEFAULT_ADMIN_PASSWORD
+import models
+from models import init_db, get_user_by_username, db_conn, DEFAULT_ADMIN_PASSWORD
 
 # 数据库位置与主程序同一套规则：--data-dir > APP_DATA_DIR 环境变量 > 缺省(项目根)
 _parser = argparse.ArgumentParser(description="重置 Web 登录密码")
@@ -37,9 +37,6 @@ _parser.add_argument("username", nargs="?", default="admin")
 _parser.add_argument("password", nargs="?", default="admin123")
 _parser.add_argument("--data-dir", help="数据目录（数据库为 <目录>/downloads.db）")
 _args = _parser.parse_args()
-
-app = Flask(__name__)
-app.config["SECRET_KEY"] = "reset-password-script"
 
 if _args.data_dir:
     _db_file = Path(_args.data_dir).expanduser().resolve() / "downloads.db"
@@ -55,7 +52,8 @@ if not _db_file.is_file():
     print("       请检查 --data-dir / APP_DATA_DIR 是否指向真实数据目录")
     sys.exit(1)
 
-init_db(app, str(_db_file))
+# app 传 None：命令行场景无 Flask app，走进程级兜底路径
+init_db(None, str(_db_file))
 
 DEFAULT_USERNAME = "admin"
 # 默认口令引用 models 常量（单一来源）；注：重置为该公开默认值后，admin
@@ -65,16 +63,17 @@ DEFAULT_PASSWORD = DEFAULT_ADMIN_PASSWORD
 
 def reset(username: str, new_password: str) -> None:
     """重置指定用户密码"""
-    with app.app_context():
-        user = User.query.filter_by(username=username).first()
-        if not user:
-            print(f"[错误] 用户 '{username}' 不存在")
-            sys.exit(1)
-        user.set_password(new_password)
-        # 管理员主动重置即视为脱离默认密码态，不触发首登强制改密
-        user.must_change_password = False
-        db.session.commit()
-        print(f"[成功] 用户 '{username}' 密码已重置为 '{new_password}'")
+    user = get_user_by_username(username)
+    if not user:
+        print(f"[错误] 用户 '{username}' 不存在")
+        sys.exit(1)
+    user.set_password(new_password)
+    # 管理员主动重置即视为脱离默认密码态，不触发首登强制改密
+    with db_conn(write=True) as conn:
+        models.update_user(conn, user.id,
+                           password_hash=user.password_hash,
+                           must_change_password=False)
+    print(f"[成功] 用户 '{username}' 密码已重置为 '{new_password}'")
 
 
 def main() -> None:

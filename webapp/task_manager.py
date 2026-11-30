@@ -8,8 +8,10 @@
 5. 进度通过 DownloadTask 表实时更新，前端轮询读取
 
 线程安全说明：
-- Flask 多线程下 SQLAlchemy session 需在子线程内创建/销毁
-- 使用 app.app_context() 确保子线程内可访问数据库
+- 数据库改为 sqlite3 直连：每次操作在同一线程内新建连接并关闭
+  （check_same_thread 默认 True），天然线程安全，无需 session 或 app_context
+- 路径解析：HTTP 请求内取 current_app.config["DB_PATH"]；worker 线程与定时
+  任务回落进程级兜底路径（见 models.get_db_path），因此本模块不再持有 app
 """
 
 import logging
@@ -23,8 +25,8 @@ from datetime import datetime
 from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import func
 
+import models
 from models import (
     ACTIVE_TASK_STATUSES,
     PLATFORMS,
@@ -34,7 +36,7 @@ from models import (
     Playlist,
     Setting,
     Song,
-    db,
+    db_conn,
     get_api_base_url,
 )
 from core.downloader import DownloadAborted, Downloader, build_filename, sanitize_filename
@@ -155,8 +157,7 @@ class AccountSelector:
     - 小时限额已满（hourly_limit>0 且本自然小时成功数已达）
     """
 
-    def __init__(self, app):
-        self.app = app
+    def __init__(self):
         self._lock = threading.Lock()
         # 接力模式：当前账号 ID 指针（None 表示尚未初始化）
         self._fallback_current_id: int | None = None
@@ -165,8 +166,7 @@ class AccountSelector:
 
     def _get_enabled_accounts(self, platform: str = "netease") -> list[Account]:
         """获取指定平台所有启用的账号（按 sort_order 升序排序）"""
-        with self.app.app_context():
-            return Account.query.filter_by(platform=platform, enabled=True).order_by(Account.sort_order, Account.id).all()
+        return models.list_accounts(platform=platform, only_enabled=True)
 
     def _filter_by_vip_preference(self, accounts: list[Account], prefer_non_vip: bool, fee: int) -> list[Account]:
         """按 VIP 偏好过滤账号列表
@@ -188,25 +188,18 @@ class AccountSelector:
 
     def _hourly_limit(self) -> int:
         """读取每小时单账号下载限额配置（0=不限制）"""
-        with self.app.app_context():
-            return _setting_int("hourly_limit_per_account", 50)
+        return _setting_int("hourly_limit_per_account", 50)
 
     def is_quota_exceeded(self, account_id: int) -> bool:
         """检查账号本月是否已达额度
 
         quota_limit == 0 表示不限制，永远不超
         """
-        with self.app.app_context():
-            acc = Account.query.get(account_id)
-            if not acc or acc.quota_limit <= 0:
-                return False
-            month_start = _month_start()
-            count = db.session.query(func.count(Song.id)).filter(
-                Song.account_id == account_id,
-                Song.status == "success",
-                Song.downloaded_at >= month_start,
-            ).scalar() or 0
-            return count >= acc.quota_limit
+        acc = models.get_account(account_id)
+        if not acc or acc.quota_limit <= 0:
+            return False
+        count = models.count_monthly_success(account_id, _month_start())
+        return count >= acc.quota_limit
 
     def is_hourly_exceeded(self, account_id: int) -> bool:
         """检查账号当前自然小时是否已达下载上限
@@ -216,14 +209,8 @@ class AccountSelector:
         limit = self._hourly_limit()
         if limit <= 0:
             return False
-        with self.app.app_context():
-            hour_start = _hour_start()
-            count = db.session.query(func.count(Song.id)).filter(
-                Song.account_id == account_id,
-                Song.status == "success",
-                Song.downloaded_at >= hour_start,
-            ).scalar() or 0
-            return count >= limit
+        count = models.count_hourly_success(account_id, _hour_start())
+        return count >= limit
 
     def _is_available(self, account_id: int) -> bool:
         """账号是否可用（月额度和小时限额均未满）"""
@@ -302,8 +289,7 @@ class AccountSelector:
                 aid = ids[idx]
                 if self._is_available(aid):
                     self._fallback_current_id = aid
-                    with self.app.app_context():
-                        return Account.query.get(aid)
+                    return models.get_account(aid)
             return None
 
     def switch_to_next(self, current_id: int, prefer_non_vip: bool = False, fee: int = 0, platform: str = "netease",
@@ -342,8 +328,7 @@ class AccountSelector:
                 aid = ids[next_idx]
                 if self._is_available(aid):
                     self._fallback_current_id = aid
-                    with self.app.app_context():
-                        return Account.query.get(aid)
+                    return models.get_account(aid)
             return None
 
     def pick_for_round_robin(self, prefer_non_vip: bool = False, fee: int = 0, platform: str = "netease") -> Account | None:
@@ -371,22 +356,20 @@ class AccountSelector:
                 aid = ids[idx]
                 if self._is_available(aid):
                     self._rr_counter = (idx + 1) % n
-                    with self.app.app_context():
-                        return Account.query.get(aid)
+                    return models.get_account(aid)
             return None
 
 
 class TaskManager:
     """下载任务管理器：调度 + 下载工作线程 + 多账号"""
 
-    def __init__(self, app):
-        self.app = app
+    def __init__(self):
         self._task_queue: queue.Queue[int] = queue.Queue()  # 存放 DownloadTask.pk
         self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._scheduler = BackgroundScheduler()
         self._started = False
-        self._account_selector = AccountSelector(app)
+        self._account_selector = AccountSelector()
         # ------------------------------------------------------------------
         # 用户任务控制（暂停 / 继续 / 删除）共享状态
         # ------------------------------------------------------------------
@@ -441,20 +424,9 @@ class TaskManager:
         - paused：**刻意排除**。它是用户的显式状态，重启后应保持暂停，
           等用户在界面上点「继续」（否则用户暂停的任务会被静默跑掉）
         """
-        with self.app.app_context():
-            tasks = DownloadTask.query.filter(
-                DownloadTask.status.in_(RUNNABLE_TASK_STATUSES)
-            ).order_by(DownloadTask.created_at).all()
-            reset = 0
-            pks: list[int] = []
-            for t in tasks:
-                if t.status == "downloading":
-                    t.status = "pending"
-                    t.progress = 0
-                    reset += 1
-                pks.append(t.pk)
-            if reset:
-                db.session.commit()
+        # 批量 UPDATE：downloading 回退为 pending（paused 刻意排除），
+        # 同一写事务内完成，updated_at 由 update_tasks_where 自动补
+        pks, reset = models.recover_runnable_tasks()
         for pk in pks:
             self._task_queue.put(pk)
         if pks:
@@ -477,10 +449,9 @@ class TaskManager:
         - sync_times: "03:00,09:00,21:00" → 每个时间点一个 cron job
         - sync_jitter: 触发后随机延迟 0~N 秒再执行
         """
-        with self.app.app_context():
-            enabled = Setting.get("auto_sync_enabled", "true") == "true"
-            times_raw = Setting.get("sync_times", "03:00,09:00,21:00")
-            jitter = _setting_int("sync_jitter", 600)
+        enabled = Setting.get("auto_sync_enabled", "true") == "true"
+        times_raw = Setting.get("sync_times", "03:00,09:00,21:00")
+        jitter = _setting_int("sync_jitter", 600)
 
         # 清掉旧的同步任务（旧版单 job id=auto_sync + 新版多 job auto_sync_N）
         try:
@@ -548,23 +519,20 @@ class TaskManager:
         """
         p = get_provider(account.platform or "netease")
         p.set_cookie(account.cookie or "")
-        with self.app.app_context():
-            p.set_custom_base_url(get_api_base_url(account.platform or "netease"))
+        p.set_custom_base_url(get_api_base_url(account.platform or "netease"))
         return p
 
     def _get_client_default(self, platform: str = "netease") -> NeteaseProvider:
         """用第一个启用的指定平台账号 cookie 创建 provider
 
         用于同步歌单等公开接口。无启用账号时用空 cookie。
-        此函数被调度线程调用（_sync_all_playlists 等），后台线程无 request
-        context，Account.query 必须包 app_context。
+        后台线程无 request context，路径回落进程级兜底（models.get_db_path）。
         API 地址按平台分流：qq → 自定义URL或内置 qqmusic-api bridge；
         netease → 自定义 API/内置 bridge。
         """
-        with self.app.app_context():
-            acc = Account.query.filter_by(platform=platform, enabled=True).order_by(Account.sort_order, Account.id).first()
-            cookie = acc.cookie if acc else ""
-            custom_url = get_api_base_url(platform)
+        acc = models.get_first_enabled_account(platform)
+        cookie = acc.cookie if acc else ""
+        custom_url = get_api_base_url(platform)
         p = get_provider(platform)
         p.set_cookie(cookie or "")
         p.set_custom_base_url(custom_url)
@@ -575,14 +543,12 @@ class TaskManager:
 
         Returns:
             (Downloader, include_album)。worker 线程无 app context，
-            两个设置必须在唯一的 context 块里一并读出，
-            裸调 Setting.get 会抛 RuntimeError（见 PR #7 评论）
+            Setting.get 走进程级兜底路径（models.get_db_path），可直接调用
         """
-        with self.app.app_context():
-            output_dir = Setting.get("output_dir", "downloads")
-            max_retries = _setting_int("max_retries", 3)
-            overwrite = Setting.get("overwrite_existing", "false") == "true"
-            include_album = Setting.get("filename_include_album", "true") == "true"
+        output_dir = Setting.get("output_dir", "downloads")
+        max_retries = _setting_int("max_retries", 3)
+        overwrite = Setting.get("overwrite_existing", "false") == "true"
+        include_album = Setting.get("filename_include_album", "true") == "true"
         p = Path(output_dir)
         if not p.is_absolute():
             p = _ROOT / output_dir
@@ -593,12 +559,11 @@ class TaskManager:
     # ------------------------------------------------------------------
     def _sync_all_playlists(self) -> None:
         """定时任务：扫描所有已启用的歌单，把新歌加入下载队列"""
-        with self.app.app_context():
-            playlists = Playlist.query.filter_by(enabled=True).all()
-            if not playlists:
-                logger.info("没有已启用的歌单，跳过同步")
-                return
-            pl_list = [(p.id, p.name, p.platform or "netease") for p in playlists]
+        playlists = models.list_playlists(only_enabled=True)
+        if not playlists:
+            logger.info("没有已启用的歌单，跳过同步")
+            return
+        pl_list = [(p.id, p.name, p.platform or "netease") for p in playlists]
 
         # 按平台分组同步，每组用对应平台的默认客户端（不需要鉴权，歌单详情公开）
         groups: dict[str, list[tuple[int, str]]] = {}
@@ -620,12 +585,11 @@ class TaskManager:
             playlist_id: 歌单 ID
             platform: 平台标识，默认 netease
         """
-        with self.app.app_context():
-            pl = Playlist.query.get(playlist_id)
-            if not pl:
-                return 0
-            limit = pl.limit_count
-            pl_name = pl.name
+        pl = models.get_playlist(playlist_id)
+        if not pl:
+            return 0
+        limit = pl.limit_count
+        pl_name = pl.name
 
         try:
             detail = client.get_playlist_detail(playlist_id, limit=limit)
@@ -637,105 +601,90 @@ class TaskManager:
             return 0
         tracks = detail.get("tracks") or []
 
-        with self.app.app_context():
-            pl = Playlist.query.get(playlist_id)
-            if pl:
-                pl.track_count = detail.get("track_count", len(tracks))
-                pl.last_synced_at = datetime.now()
-                db.session.commit()
+        # 歌单同步时间/曲目数必须显式 UPDATE 落库（直连后原地赋值不会落库）
+        with db_conn(write=True) as conn:
+            models.update_playlist(
+                conn, playlist_id,
+                track_count=detail.get("track_count", len(tracks)),
+                last_synced_at=datetime.now(),
+            )
 
-            new_tracks = []
-            excluded_count = 0
-            failed_skipped = 0
-            for t in tracks:
-                # 元素类型守卫（与 search_and_download:797 / download_album:879 对齐）：
-                # 上游返回 str/None 元素时 .get 抛 AttributeError，会被
-                # _sync_all_playlists 的 per-item except 吞掉 → 该歌单本轮
-                # 静默中断、新增 0 首，而自动同步是无人值守路径
-                if not isinstance(t, dict):
-                    continue
-                # 无 id 的占位曲目（上游失效；QQ mid 缺失等）：跳过并入日志，
-                # 避免 str(None) == "None" 进入 Song 主键，把该歌永久卡成"已下载"。
-                # 必须在去重查询之前拦下，否则 "None" 会先进入下面两条 query。
-                sid = str(t.get("id") or "")
-                if not sid:
-                    logger.warning("歌单 %s 存在无 id 曲目，已跳过: name=%r", pl_name, t.get("name"))
-                    continue
-                existing = Song.query.filter_by(id=sid, platform=platform, status="success").first()
-                if existing:
-                    # 已下载：在当前歌单记录一条"已下载"任务（不重复下载）
-                    already = DownloadTask.query.filter_by(
-                        song_id=sid, playlist_id=playlist_id, platform=platform
-                    ).first()
-                    if not already:
-                        task = DownloadTask(
-                            platform=platform,
-                            song_id=sid,
-                            song_name=t.get("name") or "",
-                            artists=t.get("artists") or "",
-                            playlist_id=playlist_id,
-                            playlist_name=pl_name,
-                            status="skipped",
-                            progress=100,
-                        )
-                        db.session.add(task)
-                        db.session.commit()
-                    continue
-                # ① 既有全局在途去重（语义不变：pending/downloading 跨歌单拦截，防止重复下载）
-                pending = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                ).first()
-                if pending:
-                    continue
-                # ② 同歌单内已有 failed 终态 → 自动同步不再重试
-                # （限定本歌单：A 歌单失败过的歌，B 歌单首次同步仍可尝试；手动 /api/retry 不受影响）
-                failed = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.playlist_id == playlist_id,
-                    DownloadTask.status == "failed",
-                ).first()
-                if failed:
-                    failed_skipped += 1
-                    continue
-                # 排除关键字过滤（仅当 scope 包含 playlist 时）
-                _tname = t.get("name") or ""
-                _tartists = t.get("artists") or ""
-                if self._exclude_enabled("playlist") and self._should_exclude(_tname, _tartists):
-                    excluded_count += 1
-                    logger.info("歌单同步跳过(命中排除关键字): %s - %s", _tartists, _tname)
-                    continue
-                new_tracks.append(t)
-
-            for t in new_tracks:
-                # 入队原子性（#17）：锁内重查在途任务（查重与插入之间无并发窗口）
-                with _enqueue_lock:
-                    dup = DownloadTask.query.filter(
-                        DownloadTask.song_id == str(t.get("id") or ""),
-                        DownloadTask.platform == platform,
-                        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                    ).first()
-                    if dup:
-                        continue
+        new_tracks = []
+        excluded_count = 0
+        failed_skipped = 0
+        for t in tracks:
+            # 元素类型守卫（与 search_and_download:797 / download_album:879 对齐）：
+            # 上游返回 str/None 元素时 .get 抛 AttributeError，会被
+            # _sync_all_playlists 的 per-item except 吞掉 → 该歌单本轮
+            # 静默中断、新增 0 首，而自动同步是无人值守路径
+            if not isinstance(t, dict):
+                continue
+            # 无 id 的占位曲目（上游失效；QQ mid 缺失等）：跳过并入日志，
+            # 避免 str(None) == "None" 进入 Song 主键，把该歌永久卡成"已下载"。
+            # 必须在去重查询之前拦下，否则 "None" 会先进入下面两条 query。
+            sid = str(t.get("id") or "")
+            if not sid:
+                logger.warning("歌单 %s 存在无 id 曲目，已跳过: name=%r", pl_name, t.get("name"))
+                continue
+            existing = models.get_success_song(sid, platform)
+            if existing:
+                # 已下载：在当前歌单记录一条"已下载"任务（不重复下载）
+                # 原 filter_by(song_id, playlist_id, platform)：必须带歌单维度
+                already = models.find_task(sid, platform, playlist_id=playlist_id)
+                if not already:
                     task = DownloadTask(
                         platform=platform,
-                        song_id=str(t.get("id") or ""),
+                        song_id=sid,
                         song_name=t.get("name") or "",
                         artists=t.get("artists") or "",
                         playlist_id=playlist_id,
                         playlist_name=pl_name,
-                        status="pending",
-                        fee=t.get("fee", 0),
+                        status="skipped",
+                        progress=100,
                     )
-                    db.session.add(task)
-                    db.session.commit()
-                    self._task_queue.put(task.pk)
+                    models.create_task(task)
+                continue
+            # ① 既有全局在途去重（语义不变：pending/downloading 跨歌单拦截，防止重复下载）
+            if models.find_active_task(sid, platform):
+                continue
+            # ② 同歌单内已有 failed 终态 → 自动同步不再重试
+            # （限定本歌单：A 歌单失败过的歌，B 歌单首次同步仍可尝试；手动 /api/retry 不受影响）
+            if models.find_task(sid, platform, playlist_id=playlist_id, status="failed"):
+                failed_skipped += 1
+                continue
+            # 排除关键字过滤（仅当 scope 包含 playlist 时）
+            _tname = t.get("name") or ""
+            _tartists = t.get("artists") or ""
+            if self._exclude_enabled("playlist") and self._should_exclude(_tname, _tartists):
+                excluded_count += 1
+                logger.info("歌单同步跳过(命中排除关键字): %s - %s", _tartists, _tname)
+                continue
+            new_tracks.append(t)
 
-            logger.info("歌单 [%s] 新增 %d 首到下载队列（排除 %d 首，曾失败跳过 %d 首）",
-                        pl_name, len(new_tracks), excluded_count, failed_skipped)
-            return len(new_tracks)
+        for t in new_tracks:
+            # 入队原子性（#17）：锁内「查重 + 插入」处于同一写事务，
+            # 查重与插入之间无并发窗口；lastrowid 才是真实 pk（否则队列收到 None）
+            with _enqueue_lock:
+                sid_new = str(t.get("id") or "")
+                task = DownloadTask(
+                    platform=platform,
+                    song_id=sid_new,
+                    song_name=t.get("name") or "",
+                    artists=t.get("artists") or "",
+                    playlist_id=playlist_id,
+                    playlist_name=pl_name,
+                    status="pending",
+                    fee=t.get("fee", 0),
+                )
+                with db_conn(write=True) as conn:
+                    if models.find_active_task(sid_new, platform, conn=conn):
+                        continue
+                    new_pk = models.insert_task(conn, task)
+                self._task_queue.put(new_pk)
+
+        logger.info("歌单 [%s] 新增 %d 首到下载队列（排除 %d 首，曾失败跳过 %d 首）",
+                    pl_name, len(new_tracks), excluded_count, failed_skipped)
+        return len(new_tracks)
 
     def sync_playlist(self, playlist_id: int, platform: str = "netease") -> int:
         """同步单个歌单
@@ -748,10 +697,9 @@ class TaskManager:
             新增到下载队列的歌曲数
         """
         # 优先从 Playlist 记录读取平台归属
-        with self.app.app_context():
-            pl = Playlist.query.get(playlist_id)
-            if pl:
-                platform = pl.platform or platform or "netease"
+        pl = models.get_playlist(playlist_id)
+        if pl:
+            platform = pl.platform or platform or "netease"
         client = self._get_client_default(platform=platform)
         return self._sync_playlist(client, playlist_id, platform=platform)
 
@@ -764,9 +712,8 @@ class TaskManager:
         Returns:
             新增到下载队列的歌曲总数
         """
-        with self.app.app_context():
-            playlists = Playlist.query.filter_by(enabled=True).all()
-            pl_list = [(p.id, p.name, p.platform or platform or "netease") for p in playlists]
+        playlists = models.list_playlists(only_enabled=True)
+        pl_list = [(p.id, p.name, p.platform or platform or "netease") for p in playlists]
         if not pl_list:
             return 0
         # 按平台分组，每组用对应平台的默认客户端
@@ -853,68 +800,50 @@ class TaskManager:
         pl_name = f"搜索: {keyword}"
         search_scope_enabled = self._exclude_enabled("search")
 
-        with self.app.app_context():
-            for t in tracks:
-                if not isinstance(t, dict):
-                    continue
-                sid = str(t["id"]) if t.get("id") else ""
-                if not sid:
-                    continue
-                # 排除关键字过滤（仅当 scope 包含 search 时）
-                _tname = t.get("name") or ""
-                _tartists = t.get("artists") or ""
-                if search_scope_enabled and self._should_exclude(_tname, _tartists):
-                    excluded += 1
-                    logger.info("搜索下载跳过(命中排除关键字): %s - %s", _tartists, _tname)
-                    continue
-                # 过滤已下载成功
-                existing = Song.query.filter_by(id=sid, platform=platform, status="success").first()
-                if existing:
-                    skipped += 1
-                    continue
-                # 过滤进行中任务
-                pending = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                ).first()
-                if pending:
-                    skipped += 1
-                    continue
-                # 搜索任务的 playlist_id 恒为 None：同命名空间已有 failed 终态 → 不再自动重试
-                failed = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.playlist_id.is_(None),
-                    DownloadTask.status == "failed",
-                ).first()
-                if failed:
-                    skipped += 1
-                    continue
-                # 入队原子性（#17）：锁内重查在途任务，查重与插入之间无并发窗口
-                with _enqueue_lock:
-                    dup = DownloadTask.query.filter(
-                        DownloadTask.song_id == sid,
-                        DownloadTask.platform == platform,
-                        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                    ).first()
-                    if dup:
+        for t in tracks:
+            if not isinstance(t, dict):
+                continue
+            sid = str(t["id"]) if t.get("id") else ""
+            if not sid:
+                continue
+            # 排除关键字过滤（仅当 scope 包含 search 时）
+            _tname = t.get("name") or ""
+            _tartists = t.get("artists") or ""
+            if search_scope_enabled and self._should_exclude(_tname, _tartists):
+                excluded += 1
+                logger.info("搜索下载跳过(命中排除关键字): %s - %s", _tartists, _tname)
+                continue
+            # 过滤已下载成功
+            if models.get_success_song(sid, platform):
+                skipped += 1
+                continue
+            # 过滤进行中任务
+            if models.find_active_task(sid, platform):
+                skipped += 1
+                continue
+            # 搜索任务的 playlist_id 恒为 None：同命名空间已有 failed 终态 → 不再自动重试
+            if models.find_task(sid, platform, playlist_id=None, status="failed"):
+                skipped += 1
+                continue
+            # 入队原子性（#17）：锁内「查重 + 插入」同一写事务，lastrowid 为真实 pk
+            task = DownloadTask(
+                platform=platform,
+                song_id=sid,
+                song_name=t.get("name") or "",
+                artists=t.get("artists") or "",
+                playlist_id=None,
+                playlist_name=pl_name,
+                status="pending",
+                fee=t.get("fee", 0),
+            )
+            with _enqueue_lock:
+                with db_conn(write=True) as conn:
+                    if models.find_active_task(sid, platform, conn=conn):
                         skipped += 1
                         continue
-                    task = DownloadTask(
-                        platform=platform,
-                        song_id=sid,
-                        song_name=t.get("name") or "",
-                        artists=t.get("artists") or "",
-                        playlist_id=None,
-                        playlist_name=pl_name,
-                        status="pending",
-                        fee=t.get("fee", 0),
-                    )
-                    db.session.add(task)
-                    db.session.commit()
-                    self._task_queue.put(task.pk)
-                enqueued += 1
+                    new_pk = models.insert_task(conn, task)
+                self._task_queue.put(new_pk)
+            enqueued += 1
 
         logger.info(
             "搜索 [%s] 共 %d 首：入队 %d，排除 %d，跳过(已下载/进行中/曾失败) %d",
@@ -945,67 +874,49 @@ class TaskManager:
         pl_name = f"专辑: {album_name}" if album_name else f"专辑ID: {album_id}"
         search_scope_enabled = self._exclude_enabled("search")
 
-        with self.app.app_context():
-            for t in tracks:
-                if not isinstance(t, dict):
-                    continue
-                sid = str(t["id"]) if t.get("id") else ""
-                if not sid:
-                    continue
-                # 排除关键字过滤（与搜索下载一致，受 search 场景配置控制）
-                _tname = t.get("name") or ""
-                _tartists = t.get("artists") or ""
-                if search_scope_enabled and self._should_exclude(_tname, _tartists):
-                    excluded += 1
-                    logger.info("专辑下载跳过(命中排除关键字): %s - %s", _tartists, _tname)
-                    continue
-                existing = Song.query.filter_by(id=sid, platform=platform, status="success").first()
-                if existing:
-                    skipped += 1
-                    continue
-                pending = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                ).first()
-                if pending:
-                    skipped += 1
-                    continue
-                # 专辑任务的 playlist_id 恒为 None：同命名空间已有 failed 终态 → 不再自动重试
-                # （与搜索共享命名空间：搜索失败过的歌在专辑下载里也会被跳过，反之亦然）
-                failed = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.playlist_id.is_(None),
-                    DownloadTask.status == "failed",
-                ).first()
-                if failed:
-                    skipped += 1
-                    continue
-                # 入队原子性（#17）：锁内重查在途任务，查重与插入之间无并发窗口
-                with _enqueue_lock:
-                    dup = DownloadTask.query.filter(
-                        DownloadTask.song_id == sid,
-                        DownloadTask.platform == platform,
-                        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                    ).first()
-                    if dup:
+        for t in tracks:
+            if not isinstance(t, dict):
+                continue
+            sid = str(t["id"]) if t.get("id") else ""
+            if not sid:
+                continue
+            # 排除关键字过滤（与搜索下载一致，受 search 场景配置控制）
+            _tname = t.get("name") or ""
+            _tartists = t.get("artists") or ""
+            if search_scope_enabled and self._should_exclude(_tname, _tartists):
+                excluded += 1
+                logger.info("专辑下载跳过(命中排除关键字): %s - %s", _tartists, _tname)
+                continue
+            if models.get_success_song(sid, platform):
+                skipped += 1
+                continue
+            if models.find_active_task(sid, platform):
+                skipped += 1
+                continue
+            # 专辑任务的 playlist_id 恒为 None：同命名空间已有 failed 终态 → 不再自动重试
+            # （与搜索共享命名空间：搜索失败过的歌在专辑下载里也会被跳过，反之亦然）
+            if models.find_task(sid, platform, playlist_id=None, status="failed"):
+                skipped += 1
+                continue
+            # 入队原子性（#17）：锁内「查重 + 插入」同一写事务，lastrowid 为真实 pk
+            task = DownloadTask(
+                platform=platform,
+                song_id=sid,
+                song_name=t.get("name") or "",
+                artists=t.get("artists") or "",
+                playlist_id=None,
+                playlist_name=pl_name,
+                status="pending",
+                fee=t.get("fee", 0),
+            )
+            with _enqueue_lock:
+                with db_conn(write=True) as conn:
+                    if models.find_active_task(sid, platform, conn=conn):
                         skipped += 1
                         continue
-                    task = DownloadTask(
-                        platform=platform,
-                        song_id=sid,
-                        song_name=t.get("name") or "",
-                        artists=t.get("artists") or "",
-                        playlist_id=None,
-                        playlist_name=pl_name,
-                        status="pending",
-                        fee=t.get("fee", 0),
-                    )
-                    db.session.add(task)
-                    db.session.commit()
-                    self._task_queue.put(task.pk)
-                enqueued += 1
+                    new_pk = models.insert_task(conn, task)
+                self._task_queue.put(new_pk)
+            enqueued += 1
 
         logger.info(
             "专辑 [%s](id=%s) 共 %d 首：入队 %d，排除 %d，跳过(已下载/进行中/曾失败) %d",
@@ -1031,16 +942,10 @@ class TaskManager:
         if platform not in PLATFORMS:
             platform = "netease"
         song_id = str(song_id)
-        with self.app.app_context(), _enqueue_lock:
-            existing = Song.query.filter_by(id=song_id, platform=platform, status="success").first()
-            if existing:
+        with _enqueue_lock:
+            if models.get_success_song(song_id, platform):
                 return False
-            pending = DownloadTask.query.filter(
-                DownloadTask.song_id == song_id,
-                DownloadTask.platform == platform,
-                DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-            ).first()
-            if pending:
+            if models.find_active_task(song_id, platform):
                 return False
             task = DownloadTask(
                 platform=platform,
@@ -1052,9 +957,12 @@ class TaskManager:
                 status="pending",
                 fee=fee,
             )
-            db.session.add(task)
-            db.session.commit()
-            self._task_queue.put(task.pk)
+            # 锁内「查重 + 插入」同一写事务（#17 原子性）；lastrowid 为真实 pk
+            with db_conn(write=True) as conn:
+                if models.find_active_task(song_id, platform, conn=conn):
+                    return False
+                new_pk = models.insert_task(conn, task)
+            self._task_queue.put(new_pk)
         logger.info("单首下载入队: %s - %s (id=%s)", artists, name, song_id)
         return True
 
@@ -1070,64 +978,36 @@ class TaskManager:
                 复合主键，同 id 跨平台是合法状态，不带平台维度过滤会误命中
                 另一平台的同号歌
         """
-        with self.app.app_context():
-            query = Song.query.filter_by(status="failed")
-            if platform:
-                query = query.filter(Song.platform == platform)
-            if song_ids:
-                query = query.filter(Song.id.in_([str(s) for s in song_ids]))
-            failed_songs = query.all()
+        failed_songs = models.list_failed_songs(platform=platform, song_ids=song_ids)
 
-            count = 0
-            for song in failed_songs:
-                platform = song.platform or "netease"
-                # 入队原子性（#17）：单首「查重 → 删旧记录 → 插入 → put」整体互斥
-                with _enqueue_lock:
-                    pending = DownloadTask.query.filter(
-                        DownloadTask.song_id == song.id,
-                        DownloadTask.platform == platform,
-                        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-                    ).first()
-                    if pending:
+        count = 0
+        for song in failed_songs:
+            plat = song.platform or "netease"
+            # 入队原子性（#17）：单首「查重 → 取 fee → 删旧记录 → 插入」同一写事务
+            task = DownloadTask(
+                platform=plat,
+                song_id=song.id,
+                song_name=song.name,
+                artists=song.artists,
+                playlist_id=song.playlist_id,
+                playlist_name=song.source_name or "",
+                status="pending",
+            )
+            with _enqueue_lock:
+                with db_conn(write=True) as conn:
+                    if models.find_active_task(song.id, plat, conn=conn):
                         continue
                     # 删除该(歌曲,平台,歌单)的旧失败/跳过记录，重试后只保留最新一条
                     # （下载历史按 download_tasks 展示，旧失败行不删会与新建任务并存）
                     # 删除前先取原 fee，重试任务保留 VIP 标记（丢 fee 会导致 VIP 歌选错账号）
-                    fee_rows = db.session.query(DownloadTask.fee).filter(
-                        DownloadTask.song_id == song.id,
-                        DownloadTask.platform == platform,
-                        DownloadTask.status.in_(["failed", "skipped"]),
-                        *( [DownloadTask.playlist_id == song.playlist_id] if song.playlist_id is not None
-                           else [DownloadTask.playlist_id.is_(None)] ),
-                    ).all()
-                    fee = next((_safe_int(f[0], 0) for f in fee_rows if f[0] is not None), 0)
-                    deleting = DownloadTask.query.filter(
-                        DownloadTask.song_id == song.id,
-                        DownloadTask.platform == platform,
-                        DownloadTask.status.in_(["failed", "skipped"]),
-                    )
-                    if song.playlist_id is not None:
-                        deleting = deleting.filter(DownloadTask.playlist_id == song.playlist_id)
-                    else:
-                        deleting = deleting.filter(DownloadTask.playlist_id.is_(None))
-                    deleting.delete(synchronize_session=False)
-                    task = DownloadTask(
-                        platform=song.platform or "netease",
-                        song_id=song.id,
-                        song_name=song.name,
-                        artists=song.artists,
-                        playlist_id=song.playlist_id,
-                        playlist_name=song.source_name or "",
-                        status="pending",
-                        fee=fee,
-                    )
-                    db.session.add(task)
-                    db.session.commit()
-                    self._task_queue.put(task.pk)
-                count += 1
+                    task.fee = models.get_task_fee(song.id, plat, song.playlist_id)
+                    models.delete_failed_skipped_tasks(conn, song.id, plat, song.playlist_id)
+                    new_pk = models.insert_task(conn, task)
+                self._task_queue.put(new_pk)
+            count += 1
 
-            logger.info("重试 %d 首失败歌曲", count)
-            return count
+        logger.info("重试 %d 首失败歌曲", count)
+        return count
 
     # ------------------------------------------------------------------
     # 下载工作线程
@@ -1211,72 +1091,64 @@ class TaskManager:
 
     def _process_task(self, task_pk: int) -> None:
         """处理单个下载任务（支持多账号）"""
-        with self.app.app_context():
-            task = DownloadTask.query.get(task_pk)
-            if not task:
-                # 任务行已消失（已被删除）：丢弃本 pk 的残留中止登记。必须清理：
-                # SQLite 会复用已删除行的 rowid，残留的 "delete" 登记会让一个
-                # 恰好复用了同一 pk 的新任务被误中止，并永久卡在 downloading
+        task = models.get_task(task_pk)
+        if not task:
+            # 任务行已消失（已被删除）：丢弃本 pk 的残留中止登记。必须清理：
+            # SQLite 会复用已删除行的 rowid，残留的 "delete" 登记会让一个
+            # 恰好复用了同一 pk 的新任务被误中止，并永久卡在 downloading
+            self._clear_abort(task_pk)
+            return
+        # 状态守门①：非 pending 一律跳过。
+        # 出现非 pending 有三种可能：用户已暂停/删除；本 pk 被重复入队
+        # （「继续」会再次入队，而旧的队列条目可能仍在）而任务已完成；
+        # 全局暂停时被就地转为 paused。三者都应放弃处理。
+        if task.status != "pending":
+            if task.status == "paused":
+                # 顺手清掉暂停时登记的中止标记：该任务未在传输，
+                # 标记不会被下载循环消费，留着会在注册表里泄漏。
+                # 仅对 paused 清理：status=downloading 说明同一 pk 的另一
+                # 个队列条目正在传输，此刻清理会把它的中止标记一并抹掉
                 self._clear_abort(task_pk)
-                return
-            # 状态守门①：非 pending 一律跳过。
-            # 出现非 pending 有三种可能：用户已暂停/删除；本 pk 被重复入队
-            # （「继续」会再次入队，而旧的队列条目可能仍在）而任务已完成；
-            # 全局暂停时被就地转为 paused。三者都应放弃处理。
-            if task.status != "pending":
-                if task.status == "paused":
-                    # 顺手清掉暂停时登记的中止标记：该任务未在传输，
-                    # 标记不会被下载循环消费，留着会在注册表里泄漏。
-                    # 仅对 paused 清理：status=downloading 说明同一 pk 的另一
-                    # 个队列条目正在传输，此刻清理会把它的中止标记一并抹掉
-                    self._clear_abort(task_pk)
-                return
-            # 状态守门②：全局暂停中。就地转为 paused 而不是跳过，
-            # 让任务在界面上明确显示为「已暂停」而非一直「等待中」
-            if self._pause_all:
-                task.status = "paused"
-                db.session.commit()
-                # 「暂停全部」会给本 pk 登记中止标记，而本任务并未进入传输
-                # 循环去消费它；此处一并清理，避免注册表泄漏
+            return
+        # 状态守门②：全局暂停中。就地转为 paused 而不是跳过，
+        # 让任务在界面上明确显示为「已暂停」而非一直「等待中」
+        if self._pause_all:
+            with db_conn(write=True) as conn:
+                models.update_task(conn, task_pk, status="paused")
+            # 「暂停全部」会给本 pk 登记中止标记，而本任务并未进入传输
+            # 循环去消费它；此处一并清理，避免注册表泄漏
+            self._clear_abort(task_pk)
+            return
+
+        # 先把后续要用的字段读出来（普通对象，下面条件 UPDATE 不会让它失效）
+        sid = task.song_id
+        sname = task.song_name
+        artists = task.artists
+        pl_id = task.playlist_id
+        pl_name = task.playlist_name
+        fee = task.fee or 0
+        platform = task.platform or "netease"
+
+        # 读取配置（音质按平台独立设置；未单独设置时回退旧全局 level 兼容迁移）
+        level = Setting.get(f"level_{platform}", "") or Setting.get("level", "exhigh")
+        quality_fallback = Setting.get("enable_quality_fallback", "true") == "true"
+        write_meta = Setting.get("write_metadata", "true") == "true"
+        write_lyric = Setting.get("write_lyric", "true") == "true"
+        mode = Setting.get("download_mode", "fallback")
+        prefer_non_vip = Setting.get("prefer_non_vip", "false") == "true"
+
+        # 原子认领：BEGIN IMMEDIATE + 条件 UPDATE + rowcount，替代原先的
+        # 「读→改→提交」。后者在并发下会把用户刚写入的 paused 覆盖回
+        # downloading，导致「点了暂停但任务照跑」
+        claimed, left = models.claim_task(task_pk)
+        if not claimed:
+            # 认领失败：状态在窗口内被第三方改掉（暂停全部/暂停/删除）。
+            # 若最终状态仍是 downloading，说明是同一 pk 的另一个队列条目
+            # 正在传输，必须保留它的中止标记；否则（paused / 行已被删除）
+            # 清理本 pk 的残留登记，避免注册表随任务数增长而泄漏
+            if left != "downloading":
                 self._clear_abort(task_pk)
-                return
-
-            # 先把后续要用的字段读出来：下面用条件 UPDATE 认领后 session
-            # 会过期，若此时任务行已被删除，惰性刷新会抛 ObjectDeletedError
-            sid = task.song_id
-            sname = task.song_name
-            artists = task.artists
-            pl_id = task.playlist_id
-            pl_name = task.playlist_name
-            fee = task.fee or 0
-            platform = task.platform or "netease"
-
-            # 读取配置（音质按平台独立设置；未单独设置时回退旧全局 level 兼容迁移）
-            level = Setting.get(f"level_{platform}", "") or Setting.get("level", "exhigh")
-            quality_fallback = Setting.get("enable_quality_fallback", "true") == "true"
-            write_meta = Setting.get("write_metadata", "true") == "true"
-            write_lyric = Setting.get("write_lyric", "true") == "true"
-            mode = Setting.get("download_mode", "fallback")
-            prefer_non_vip = Setting.get("prefer_non_vip", "false") == "true"
-
-            # 原子认领：条件 UPDATE + rowcount，替代原先的「读→改→提交」。
-            # 后者在并发下会把用户刚写入的 paused 覆盖回 downloading，
-            # 导致「点了暂停但任务照跑」
-            claimed = db.session.query(DownloadTask).filter(
-                DownloadTask.pk == task_pk,
-                DownloadTask.status == "pending",
-            ).update({"status": "downloading", "progress": 0}, synchronize_session=False)
-            db.session.commit()
-            if not claimed:
-                # 认领失败：状态在窗口内被第三方改掉（暂停全部/暂停/删除）。
-                # 若最终状态仍是 downloading，说明是同一 pk 的另一个队列条目
-                # 正在传输，必须保留它的中止标记；否则（paused / 行已被删除）
-                # 清理本 pk 的残留登记，避免注册表随任务数增长而泄漏
-                left = db.session.query(DownloadTask.status).filter(
-                    DownloadTask.pk == task_pk).scalar()
-                if left != "downloading":
-                    self._clear_abort(task_pk)
-                return
+            return
 
         try:
             # 选择账号（按 VIP 偏好过滤）
@@ -1337,19 +1209,19 @@ class TaskManager:
         )
         # 先把任务状态回退为 pending 并写入提示（前端任务列表可见），
         # 避免前端一直显示 downloading
-        with self.app.app_context():
-            t = DownloadTask.query.get(task_pk)
-            if t is None:
-                # 任务在认领后已被删除：无需等待，直接收尾
-                self._consume_abort(task_pk, default_reason="delete")
-                return
-            if t.status == "downloading":
-                # 仅在仍是"下载中"时回退。若用户此刻已点暂停（状态已是
-                # paused），这里覆盖成 pending 会把暂停状态吃掉
-                t.status = "pending"
-                t.progress = 0
-                t.error_msg = "所有账号小时限额已满，等待恢复后自动继续"
-                db.session.commit()
+        t = models.get_task(task_pk)
+        if t is None:
+            # 任务在认领后已被删除：无需等待，直接收尾
+            self._consume_abort(task_pk, default_reason="delete")
+            return
+        if t.status == "downloading":
+            # 仅在仍是"下载中"时回退。若用户此刻已点暂停（状态已是
+            # paused），这里覆盖成 pending 会把暂停状态吃掉
+            with db_conn(write=True) as conn:
+                models.update_task(
+                    conn, task_pk, status="pending", progress=0,
+                    error_msg="所有账号小时限额已满，等待恢复后自动继续",
+                )
 
         deadline = time.time() + _HOURLY_PAUSE_SECONDS
         next_quota_check = 0.0
@@ -1363,11 +1235,10 @@ class TaskManager:
             # 任务行被删除：删除路径不留中止登记，只能靠回查主键发现。
             # 不查会导致 worker 一直等到 _HOURLY_PAUSE_SECONDS 结束，
             # 单线程 worker 被白占，后续所有任务集体停摆
-            with self.app.app_context():
-                if DownloadTask.query.get(task_pk) is None:
-                    aborted = True
-                    default_reason = "delete"
-                    break
+            if models.get_task(task_pk) is None:
+                aborted = True
+                default_reason = "delete"
+                break
             now = time.time()
             if now >= next_quota_check:
                 next_quota_check = now + 60.0
@@ -1381,15 +1252,14 @@ class TaskManager:
             return
 
         # 重新入队前清掉提示（中止路径不清，保留 paused 任务的原有提示）
-        with self.app.app_context():
-            t = DownloadTask.query.get(task_pk)
-            if t is None:
-                return                                      # 任务已被删除，不入队
-            if t.status != "pending":
-                return                                      # 期间被暂停，交给「继续」处理
-            if t.error_msg:
-                t.error_msg = ""
-                db.session.commit()
+        t = models.get_task(task_pk)
+        if t is None:
+            return                                          # 任务已被删除，不入队
+        if t.status != "pending":
+            return                                          # 期间被暂停，交给「继续」处理
+        if t.error_msg:
+            with db_conn(write=True) as conn:
+                models.update_task(conn, task_pk, error_msg="")
         # 等待结束后把任务重新放回队列
         self._task_queue.put(task_pk)
 
@@ -1549,12 +1419,15 @@ class TaskManager:
             if pct - last["pct"] >= 1 or now - last["ts"] >= 0.5:
                 last["pct"] = pct
                 last["ts"] = now
-                with self.app.app_context():
-                    t = DownloadTask.query.get(task_pk)
-                    if t:
-                        t.progress = min(99, pct)
-                        t.account_id = account.id
-                        db.session.commit()
+                # 进度更新必须显式 UPDATE（含 updated_at，由 update_task 自动补）；
+                # 条件 status='downloading' 保证不覆盖用户刚写入的 paused
+                with db_conn(write=True) as conn:
+                    conn.execute(
+                        "UPDATE download_tasks SET progress = ?, account_id = ?, "
+                        "updated_at = ? WHERE pk = ? AND status = 'downloading'",
+                        (min(99, pct), account.id,
+                         models._dt_to_str(datetime.now()), task_pk),
+                    )
 
         try:
             outcome = downloader.download(
@@ -1626,13 +1499,15 @@ class TaskManager:
             )
 
         # 标记成功（记录 account_id 用于额度统计）
-        with self.app.app_context():
+        # 整段落在一个写事务内：删除竞态终检 → 删失败记录 → upsert → 更新任务行
+        with db_conn(write=True) as conn:
             # 删除竞态终检：上面的 write_tags 含封面下载与标签写入，耗时可达
             # 数秒，期间任务行可能已被 delete_task 删除。此时若照常入库，会产生
             # "幽灵 success 记录"——下载历史（以 download_tasks 为数据源）里
             # 看不到它，却通过歌曲去重阻断该歌重新下载。
             # 放在同一事务内把窗口从"秒级"压到"毫秒级"（残余 TOCTOU 见方案 B11）
-            gone = DownloadTask.query.get(task_pk) is None
+            gone = conn.execute("SELECT 1 FROM download_tasks WHERE pk = ?",
+                                (task_pk,)).fetchone() is None
             if gone or self._abort.get(task_pk) == "delete":
                 # gone=True 说明任务行已消失（删除已提交），此时本次产出的文件
                 # 必然是孤儿，default_reason 传 delete 才能把它清掉
@@ -1640,7 +1515,9 @@ class TaskManager:
                                     default_reason="delete" if gone else "pause")
                 return
 
-            Song.query.filter_by(id=sid, platform=account.platform, status="failed").delete()
+            # 只删失败记录（不碰 success 行）；随后 upsert 的部分更新语义见
+            # models.upsert_song_success：SET 12 列，downloaded_at/error_msg 保留
+            models.delete_failed_song(conn, sid, account.platform)
             song = Song(
                 id=sid,
                 platform=account.platform,
@@ -1655,19 +1532,21 @@ class TaskManager:
                 source_name=pl_name or "",
                 status="success",
                 account_id=account.id,
+                downloaded_at=datetime.now(),
+                error_msg="",
             )
-            db.session.merge(song)
+            models.upsert_song_success(conn, song)
 
-            task = DownloadTask.query.get(task_pk)
-            if task:
-                task.status = "done"
-                task.progress = 100
-                task.account_id = account.id
-                # 同步权威歌名（下载历史显示；歌单任务原名可能是合并串）
-                if task.song_name != sname:
-                    task.song_name = sname
-                db.session.commit()
-            logger.info("任务完成: %s - %s (账号: %s)", artists, sname, account.name)
+            # 任务行已由上方 gone 判定存在；同步权威歌名（下载历史显示；
+            # 歌单任务原名可能是合并串），仅在不等时写，保持原条件
+            task_fields: dict = {"status": "done", "progress": 100,
+                                 "account_id": account.id}
+            cur_name = conn.execute("SELECT song_name FROM download_tasks WHERE pk = ?",
+                                    (task_pk,)).fetchone()["song_name"]
+            if cur_name != sname:
+                task_fields["song_name"] = sname
+            models.update_task(conn, task_pk, **task_fields)
+        logger.info("任务完成: %s - %s (账号: %s)", artists, sname, account.name)
 
     def _mark_failed(
         self,
@@ -1698,53 +1577,49 @@ class TaskManager:
         # task.status="failed"，使任务永久卡在 downloading 且无失败记录
         pl_name = pl_name or ""
         platform = platform or "netease"
-        with self.app.app_context():
+        with db_conn(write=True) as conn:
             # 用户的暂停请求可能恰好落在「本例已注定失败」与「写库」之间：
             # 此时以 paused 为准，songs 失败记录与任务行都不写，保持两者一致。
             # 任务不会被卡死：失败路径已清掉 .part，用户点「继续」即重新下载
-            cur = DownloadTask.query.get(task_pk)
-            if cur is not None and cur.status == "paused":
+            cur = conn.execute("SELECT status FROM download_tasks WHERE pk = ?",
+                               (task_pk,)).fetchone()
+            if cur is not None and cur["status"] == "paused":
                 logger.info("任务 %s 已处于暂停状态，跳过失败标记（%s）", task_pk, reason)
                 return
             # 按 (id, platform) 查询（N1 复合主键后天然防跨平台撞号）：
-            # 已有 success 记录时不覆盖（跳过 delete + merge），只更新任务行
-            existing = Song.query.filter_by(id=sid, platform=platform).first()
-            if existing is None or existing.status != "success":
-                Song.query.filter_by(id=sid, platform=platform).delete()
-                song = Song(
-                    id=sid,
-                    platform=platform,
-                    name=name,
-                    artists=artists,
-                    playlist_id=pl_id,
-                    source_name=pl_name,
-                    status="failed",
-                    error_msg=reason,
-                    account_id=account_id,
-                )
-                db.session.merge(song)
+            # 已有 success 记录时不覆盖（守门在 write_failed_song 内），只更新任务行
+            song = Song(
+                id=sid,
+                platform=platform,
+                name=name,
+                artists=artists,
+                album="",
+                duration_ms=0,
+                quality="",
+                file_path="",
+                file_size=0,
+                playlist_id=pl_id,
+                downloaded_at=datetime.now(),
+                status="failed",
+                error_msg=reason,
+                source_name=pl_name,
+                account_id=account_id,
+            )
+            models.write_failed_song(conn, song)
 
-            task = DownloadTask.query.get(task_pk)
-            if task:
-                task.status = "failed"
-                task.error_msg = reason
-                task.account_id = account_id
-                db.session.commit()
-            logger.warning("任务失败: %s - %s (%s)", artists, name, reason)
+            if cur is not None:
+                models.update_task(conn, task_pk, status="failed",
+                                   error_msg=reason, account_id=account_id)
+        logger.warning("任务失败: %s - %s (%s)", artists, name, reason)
 
     def _mark_failed_by_pk(self, task_pk: int, reason: str) -> None:
-        with self.app.app_context():
-            task = DownloadTask.query.get(task_pk)
-            if not task:
-                return
-            sid = task.song_id
-            sname = task.song_name
-            artists = task.artists
-            pl_id = task.playlist_id
-            pl_name = task.playlist_name
-            account_id = task.account_id
-            platform = task.platform or "netease"
-        self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name, reason, account_id=account_id, platform=platform)
+        task = models.get_task(task_pk)
+        if not task:
+            return
+        self._mark_failed(task_pk, task.song_id, task.song_name, task.artists,
+                          task.playlist_id, task.playlist_name, reason,
+                          account_id=task.account_id,
+                          platform=task.platform or "netease")
 
     # ------------------------------------------------------------------
     # 用户任务控制接口（供 routes/api.py 调用）
@@ -1760,20 +1635,18 @@ class TaskManager:
         # 必须先登记再去改库：worker 并发认领时，若先改库后登记，
         # 认领后的分块循环可能抢在登记之前完成首次判断而漏掉中止
         self._mark_abort(pk, "pause")
-        with self.app.app_context():
-            task = DownloadTask.query.get(pk)
-            if not task:
-                self._clear_abort(pk)
-                return False, "任务不存在"
-            if task.status not in RUNNABLE_TASK_STATUSES:
-                self._clear_abort(pk)
-                return False, f"任务当前状态（{task.status}）不可暂停"
-            # progress 刻意保留：让用户看到任务停在哪里；
-            # error_msg 清空：原提示（如"小时限额已满，等待恢复后自动继续"）
-            # 在暂停后已不成立，留着会误导
-            DownloadTask.query.filter(DownloadTask.pk == pk).update(
-                {"status": "paused", "error_msg": ""}, synchronize_session=False)
-            db.session.commit()
+        task = models.get_task(pk)
+        if not task:
+            self._clear_abort(pk)
+            return False, "任务不存在"
+        if task.status not in RUNNABLE_TASK_STATUSES:
+            self._clear_abort(pk)
+            return False, f"任务当前状态（{task.status}）不可暂停"
+        # progress 刻意保留：让用户看到任务停在哪里；
+        # error_msg 清空：原提示（如"小时限额已满，等待恢复后自动继续"）
+        # 在暂停后已不成立，留着会误导
+        with db_conn(write=True) as conn:
+            models.update_task(conn, pk, status="paused", error_msg="")
         logger.info("任务已暂停: pk=%s", pk)
         return True, "已暂停"
 
@@ -1783,16 +1656,18 @@ class TaskManager:
         会顺带解除全局暂停标记：用户点「继续」就是想让它跑，
         否则会出现"点了继续但任务纹丝不动"的困惑。
         """
-        with self.app.app_context():
-            task = DownloadTask.query.get(pk)
-            if not task:
-                return False, "任务不存在"
-            if task.status != "paused":
-                return False, f"任务当前状态（{task.status}）不可继续"
-            task.status = "pending"
-            task.error_msg = ""
-            task.progress = 0
-            db.session.commit()
+        task = models.get_task(pk)
+        if not task:
+            return False, "任务不存在"
+        if task.status != "paused":
+            return False, f"任务当前状态（{task.status}）不可继续"
+        # 条件 UPDATE 保留原状态判定语义（并发下若已被他人改动则不覆盖）
+        with db_conn(write=True) as conn:
+            conn.execute(
+                "UPDATE download_tasks SET status = 'pending', error_msg = '', "
+                "progress = 0, updated_at = ? WHERE pk = ? AND status = 'paused'",
+                (models._dt_to_str(datetime.now()), pk),
+            )
         # 顺序要求：必须先清中止标记再入队，否则 worker 立即取到任务时
         # 仍会看到残留标记而再次中止
         self._clear_abort(pk)
@@ -1808,21 +1683,20 @@ class TaskManager:
         正在下载的任务会被中止，其残留 .part 由 worker 收尾清理；
         接口本身不等 worker 结束（避免 HTTP 请求被长时间阻塞）。
         """
-        with self.app.app_context():
-            task = DownloadTask.query.get(pk)
-            if not task:
-                return False, "任务不存在"
-            status = task.status
-            if status not in ACTIVE_TASK_STATUSES:
-                return False, f"任务已结束（{status}），无需删除"
-            if status == "downloading":
-                # 登记删除原因：worker 中止后会删掉 .part（暂停则保留）
-                self._mark_abort(pk, "delete")
-            else:
-                # 未在传输：清掉暂停时留下的登记，避免注册表泄漏
-                self._clear_abort(pk)
-            DownloadTask.query.filter(DownloadTask.pk == pk).delete(synchronize_session=False)
-            db.session.commit()
+        task = models.get_task(pk)
+        if not task:
+            return False, "任务不存在"
+        status = task.status
+        if status not in ACTIVE_TASK_STATUSES:
+            return False, f"任务已结束（{status}），无需删除"
+        if status == "downloading":
+            # 登记删除原因：worker 中止后会删掉 .part（暂停则保留）
+            self._mark_abort(pk, "delete")
+        else:
+            # 未在传输：清掉暂停时留下的登记，避免注册表泄漏
+            self._clear_abort(pk)
+        with db_conn(write=True) as conn:
+            models.delete_task(conn, pk)
         logger.info("任务已删除: pk=%s (原状态 %s)", pk, status)
         return True, "已删除任务"
 
@@ -1830,19 +1704,16 @@ class TaskManager:
         """暂停全部在途任务，返回受影响数量"""
         with self._control_lock:
             self._pause_all = True
-        with self.app.app_context():
-            pks = [r[0] for r in db.session.query(DownloadTask.pk).filter(
-                DownloadTask.status.in_(RUNNABLE_TASK_STATUSES)).all()]
-            for p in pks:
-                # 逐一登记而不是只登记"当前正在下载的那个"：与「暂停全部」
-                # 并发的 worker 可能正处于「认领状态 → 进入传输」的窗口内，
-                # 此刻它尚未成为"当前任务"，只登记一个会漏掉它 —— 表现为
-                # 界面显示已暂停、文件却仍在下载
-                self._mark_abort(p, "pause")
-            if pks:
-                DownloadTask.query.filter(DownloadTask.pk.in_(pks)).update(
-                    {"status": "paused"}, synchronize_session=False)
-                db.session.commit()
+        pks = [t.pk for t in models.list_tasks(RUNNABLE_TASK_STATUSES)]
+        for p in pks:
+            # 逐一登记而不是只登记"当前正在下载的那个"：与「暂停全部」
+            # 并发的 worker 可能正处于「认领状态 → 进入传输」的窗口内，
+            # 此刻它尚未成为"当前任务"，只登记一个会漏掉它 —— 表现为
+            # 界面显示已暂停、文件却仍在下载
+            self._mark_abort(p, "pause")
+        if pks:
+            with db_conn(write=True) as conn:
+                models.update_tasks_where(conn, pks, status="paused")
         logger.info("已暂停全部任务：%d 个", len(pks))
         return len(pks)
 
@@ -1850,14 +1721,11 @@ class TaskManager:
         """继续全部已暂停任务，返回受影响数量"""
         with self._control_lock:
             self._pause_all = False
-        with self.app.app_context():
-            pks = [r[0] for r in db.session.query(DownloadTask.pk).filter(
-                DownloadTask.status == "paused").order_by(DownloadTask.created_at).all()]
-            if pks:
-                DownloadTask.query.filter(DownloadTask.pk.in_(pks)).update(
-                    {"status": "pending", "progress": 0, "error_msg": ""},
-                    synchronize_session=False)
-                db.session.commit()
+        pks = [t.pk for t in models.list_tasks(("paused",))]
+        if pks:
+            with db_conn(write=True) as conn:
+                models.update_tasks_where(conn, pks, status="pending",
+                                          progress=0, error_msg="")
         for pk in pks:
             self._clear_abort(pk)
             self._task_queue.put(pk)
@@ -1875,30 +1743,14 @@ class TaskManager:
         全部暂停时返回 False —— 否则导航栏会恒显"下载中..."，
         与用户刚点下的"暂停全部"语义直接冲突
         """
-        with self.app.app_context():
-            return db.session.query(DownloadTask.pk).filter(
-                DownloadTask.status.in_(RUNNABLE_TASK_STATUSES)
-            ).first() is not None
+        return models.has_runnable_task()
 
     # ------------------------------------------------------------------
     # 状态查询
     # ------------------------------------------------------------------
     def get_active_tasks(self) -> list[dict]:
-        with self.app.app_context():
-            tasks = DownloadTask.query.filter(
-                DownloadTask.status.in_(ACTIVE_TASK_STATUSES)
-            ).order_by(DownloadTask.created_at).all()
-            # 关联账号名
-            result = []
-            for t in tasks:
-                d = t.to_dict()
-                if t.account_id:
-                    acc = Account.query.get(t.account_id)
-                    d["account_name"] = acc.name if acc else None
-                else:
-                    d["account_name"] = None
-                result.append(d)
-            return result
+        # 一次 LEFT JOIN accounts 取账号名（原实现循环内 Account.query.get 是 N+1）
+        return models.list_active_tasks_with_account()
 
     def refresh_schedule(self) -> None:
         self._refresh_schedule()

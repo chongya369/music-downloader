@@ -248,7 +248,8 @@ app.register_blueprint(views_bp)
 app.register_blueprint(api_bp, url_prefix="/api")
 
 # 初始化任务管理器
-task_manager = TaskManager(app)
+# TaskManager 不再持有 app（数据库走进程级兜底路径，worker 线程无需 app_context）
+task_manager = TaskManager()
 app.config["TASK_MANAGER"] = task_manager
 
 

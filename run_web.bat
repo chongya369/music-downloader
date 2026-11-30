@@ -111,12 +111,6 @@ if errorlevel 1 (
     set MISSING_DEPS=1
 )
 
-".venv\Scripts\python.exe" -c "import flask_sqlalchemy" >nul 2>nul
-if errorlevel 1 (
-    echo [WARN] Missing dependency: flask_sqlalchemy
-    set MISSING_DEPS=1
-)
-
 ".venv\Scripts\python.exe" -c "import apscheduler" >nul 2>nul
 if errorlevel 1 (
     echo [WARN] Missing dependency: apscheduler
