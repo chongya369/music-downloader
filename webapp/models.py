@@ -1232,7 +1232,11 @@ def query_history_page(mapped_status: str | None, keyword: str,
 
 def list_active_tasks_with_account() -> list[dict]:
     """在途任务 + 账号名（一次 LEFT JOIN，替代原循环内 N+1 查询）"""
-    sql = (f'SELECT {", ".join("t." + f"\"{c}\"" for c in _TASK_COLS)}, '
+    # 列清单先在 f-string 外算好：f-string 表达式内不可用反斜杠、也不可复用外层引号
+    # （Python 3.11 语法限制；飞牛/CI 的 Debian 12 以 python3.11 打包，违反即静默丢失模块）。
+    # 注意须生成 t."col"（带表前缀），不能用 _select_list（它会把整项引成 "t.col"）。
+    _cols = ", ".join('t."' + c + '"' for c in _TASK_COLS)
+    sql = (f'SELECT {_cols}, '
            'a.name AS account_name FROM download_tasks t '
            'LEFT JOIN accounts a ON t.account_id = a.id '
            f"WHERE t.status IN ({_in_clause(len(ACTIVE_TASK_STATUSES))}) "

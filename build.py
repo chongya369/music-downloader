@@ -184,14 +184,13 @@ def run_pyinstaller(py: str) -> None:
 
     # PyInstaller 静态分析难以发现的动态导入
     # ------------------------------------------------------------------
-    # 除 APScheduler 动态触发器外，**必须显式声明 webapp/ 下的顶层模块**。
-    # 原因（飞牛 Linux 实测踩坑）：app.py 位于 webapp/ 内，却用顶层名导入
-    # 兄弟模块（from models import ... / from task_manager import ...），
-    # 完全依赖 --paths 把 webapp/ 加进搜索路径。--paths 在 Linux 上曾出现
-    # 失效（构建成功但 PYZ 里没有 models），产物启动即
-    # ModuleNotFoundError: No module named 'models'。
-    # 显式 --hidden-import 让收集不再依赖路径解析，是单点保障；
-    # 同时下方仍设置 PYTHONPATH 双保险。
+    # 除 APScheduler 动态触发器外，顺带显式声明 webapp/ 下的顶层模块。
+    # 说明：这些模块本来就能经 --paths 解析（Windows/Linux 实测均有效），
+    # 此处声明属冗余保险，不是修复手段。飞牛"No module named 'models'"
+    # 的真实根因是 models.py 含 Python 3.12+ 语法，在 CI 的 Debian 12
+    # python3.11 下编译失败，被 PyInstaller 标为 InvalidSourceModule 静默
+    # 剔除出 PYZ——hidden-import 对此无效，构建期拦截见 post_pack() 的
+    # PYZ 自检与 CI 的 compileall 步骤。
     hidden_imports = [
         "apscheduler.triggers.cron",
         "apscheduler.schedulers.background",
@@ -222,10 +221,8 @@ def run_pyinstaller(py: str) -> None:
     # 注意：--name 两平台都保持 APP_NAME，PyInstaller 在 Windows 会自动补 .exe，
     # 此处绝不能拼 exe_suffix()，否则产物会变成 xxx.exe.exe
     #
-    # --paths 用**单次传入、os.pathsep 分隔**的形式：文档明确支持 "多次使用"
-    # 与 "';' 分隔" 两种写法，但重复传参在部分 PyInstaller 版本/平台上曾被
-    # 解析成只保留最后一项（Linux 上 webapp 生效、code 丢失或反之，取决于
-    # 版本）。单次传入没有歧义，且 os.pathsep 自动适配（Windows ';' / POSIX ':'）。
+    # --paths 单次传入、os.pathsep 分隔（PyInstaller __main__.run_makespec 会按
+    # os.pathsep 拆分；Windows ';' / POSIX ':' 自动适配）。
     path_sep = os.pathsep
     cmd = [
         py, "-m", "PyInstaller",
@@ -257,15 +254,10 @@ def run_pyinstaller(py: str) -> None:
     for e in excludes:
         cmd.append(f"--exclude-module={e}")
 
-    # 刻意不使用 --collect-submodules=webapp：
-    # 全仓无任何 `import webapp.*` / `from webapp.*`，app.py 与各模块一律按
-    # 顶层名导入（from models import ... / from task_manager import ...），
-    # 依靠上面的 --paths webapp 解析。若同时 collect-submodules，同一批文件
-    # 会被再收集一份成 webapp.models 等，PYZ 中出现「同一文件两个模块名」的
-    # 双身份；Windows 恰好按顶层名命中，而 Linux 上遍历顺序不同会让
-    # webapp.models 抢先注册，导致启动报 ModuleNotFoundError: No module
-    # named 'models'（飞牛实测）。入口脚本自身会被静态分析递归收集，
-    # 无需 collect-submodules。
+    # 不使用 --collect-submodules=webapp：全仓无任何 `import webapp.*`，所有
+    # 模块一律按顶层名导入，依靠上面的 --paths webapp 解析；再加 collect 会把
+    # 同一批文件按 webapp.xxx 多收一份，徒增体积。入口脚本自身会被静态分析
+    # 递归收集，无需 collect-submodules。
 
     # 入口脚本
     cmd.append(str(ENTRY))
@@ -273,9 +265,8 @@ def run_pyinstaller(py: str) -> None:
     print("[INFO] 执行 PyInstaller 命令:")
     print(" ".join(cmd))
     print("-" * 60)
-    # PYTHONPATH 双保险：即使 --paths 在某个 PyInstaller 版本/平台上失效，
-    # 子进程的模块搜索路径仍包含 code/ 与 code/webapp/，保证 webapp/ 下的
-    # 顶层模块（models/task_manager/...）能被解析。追加而非覆盖，保留原值。
+    # PYTHONPATH 冗余保险：子进程模块搜索路径同样包含 code/ 与 code/webapp/
+    # （--paths 已足够，见上）。追加而非覆盖，保留原值。
     env = dict(os.environ)
     extra_paths = [str(SOURCE_DIR), str(SOURCE_DIR / "webapp")]
     old_pp = env.get("PYTHONPATH", "")
@@ -296,6 +287,40 @@ def builtin_api_dir() -> Path:
     return SOURCE_DIR / "api"
 
 
+# webapp/ 下按顶层名互相导入的模块，产物 PYZ 中必须齐全
+REQUIRED_PYZ_MODULES = (
+    "models", "task_manager", "auth", "version", "db_migrate",
+    "routes", "routes.api", "routes.views", "core",
+)
+
+
+def verify_pyz_modules(bin_path: Path) -> None:
+    """回读产物内嵌 PYZ 的模块表，必备模块缺失则构建失败。
+
+    PyInstaller 对编译失败的源文件只标记 InvalidSourceModule 并静默剔除出
+    PYZ，构建仍显示成功，到运行期才报 ModuleNotFoundError（飞牛实测：
+    models.py 含 Python 3.12+ 的 f-string 语法，在 CI 的 Debian 12 python3.11
+    下编译失败 → 启动报 No module named 'models'）。此检查把该类问题前移到构建期。
+    """
+    from PyInstaller.archive.readers import CArchiveReader  # 构建环境已装 PyInstaller
+
+    arc = CArchiveReader(str(bin_path))
+    pyz_names = [n for n in arc.toc if n.endswith(".pyz")]
+    if not pyz_names:
+        print("[ERROR] 产物内未找到内嵌 PYZ，无法校验模块表")
+        sys.exit(1)
+    toc = arc.open_embedded_archive(pyz_names[0]).toc
+    missing = [m for m in REQUIRED_PYZ_MODULES if m not in toc]
+    if missing:
+        print(f"[ERROR] 产物 PYZ 缺少必备模块: {', '.join(missing)}")
+        print("       常见原因：该模块源码在当前构建 Python 下编译失败"
+              "（如使用了高于构建版本的语法），被 PyInstaller 静默剔除。"
+              "请用构建所用的解释器执行 compileall 排查。")
+        sys.exit(1)
+    print(f"[INFO] 产物 PYZ 自检通过：{len(REQUIRED_PYZ_MODULES)} 个 webapp 顶层模块齐全"
+          f"（PYZ 共 {len(toc)} 模块）")
+
+
 def post_pack() -> None:
     """打包后处理：检查产物、内置 API 二进制、创建 downloads/ 占位目录
 
@@ -312,6 +337,9 @@ def post_pack() -> None:
     if not bin_path.exists():
         print(f"[ERROR] 未找到产物: {bin_path}")
         sys.exit(1)
+
+    # 回读产物 PYZ，确认 webapp/ 顶层模块齐全（构建期拦截静默丢模块）
+    verify_pyz_modules(bin_path)
 
     # 自动内置 API 二进制：从源码 api/ 复制当前平台文件到产物 api/
     # 文件名按平台参数化，与各 bridge 模块的 _BINARIES 对齐

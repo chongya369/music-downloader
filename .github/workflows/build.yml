@@ -65,6 +65,14 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -r requirements.txt pyinstaller
 
+      # 语法闸：debian:12 的 python3 为 3.11。源码若含 3.12+ 语法（如 f-string
+      # 表达式内的反斜杠），PyInstaller 会把该模块标 InvalidSourceModule 静默剔除
+      # 出 PYZ，构建仍成功、运行期才报 ModuleNotFoundError（0.8.0-dev 实测）。
+      - name: Syntax gate (compile all sources with build interpreter)
+        run: |
+          .venv/bin/python -V
+          .venv/bin/python -m compileall -q webapp core
+
       - name: Build
         run: .venv/bin/python build.py
 
@@ -99,6 +107,14 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -r requirements.txt pyinstaller
+
+      # 语法闸：debian:12 的 python3 为 3.11。源码若含 3.12+ 语法（如 f-string
+      # 表达式内的反斜杠），PyInstaller 会把该模块标 InvalidSourceModule 静默剔除
+      # 出 PYZ，构建仍成功、运行期才报 ModuleNotFoundError（0.8.0-dev 实测）。
+      - name: Syntax gate (compile all sources with build interpreter)
+        run: |
+          .venv/bin/python -V
+          .venv/bin/python -m compileall -q webapp core
 
       - name: Build Linux binary
         run: .venv/bin/python build.py

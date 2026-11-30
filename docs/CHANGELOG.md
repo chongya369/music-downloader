@@ -2,6 +2,19 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.8.1-dev（2026-11-30）
+
+### 修复
+
+- **飞牛/Linux 版启动失败 No module named 'models'**：models.py 用了 f-string 表达式内反斜杠（仅 Python 3.12+），CI 的 python3.11 编译失败被 PyInstaller 静默剔除；已改为复用 _select_list。
+
+### 其他
+
+- **构建防再发**：build.py 打包后回读 PYZ 断言 webapp 顶层模块齐全（缺失即构建失败）；CI Linux/fnOS 构建前增加 compileall 语法闸。
+- **订正文档**：删除 build.py 与交付说明中「Linux 上 --paths 失效」的错误根因描述。
+
+---
+
 ## 0.8.0-dev（2026-11-30）
 
 ### 重大变更
