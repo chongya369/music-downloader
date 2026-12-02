@@ -2,7 +2,6 @@
 
 接口列表（仅列常用主路径；完整路由见本文件 @api_bp.route 定义）：
 - GET    /api/playlists           获取关注的歌单列表
-- GET    /api/toplists            获取网易云所有官方榜单（供添加选择）
 - POST   /api/playlists           添加歌单（支持分享链接自动解析 ID）
 - PUT    /api/playlists/<pid>     更新歌单设置（启用/limit）
 - DELETE /api/playlists/<pid>     取消关注
@@ -34,6 +33,7 @@
 """
 
 import logging
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,12 +41,12 @@ import json as _json
 
 from flask import Blueprint, current_app, jsonify, request, Response, session
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 
 from auth import current_user
 from models import Account, Playlist, Setting, Song, DownloadTask, User, db, get_api_base_url, PLATFORMS, PLATFORM_NAMES, vip_text_for, ACTIVE_TASK_STATUSES
 from routes.views import _clear_login_failures, _login_key
 from core.providers.base import MusicProvider
-from core.providers.netease.client import OFFICIAL_TOPLISTS
 from core.providers.netease.parse_links import parse_playlist_id
 from core.providers.kugou import bridge as kugou_bridge
 from core.providers.kugou.client import register_gcid
@@ -58,6 +58,32 @@ from core.providers.qq import bridge as qq_bridge
 
 api_bp = Blueprint("api", __name__)
 logger = logging.getLogger(__name__)
+
+# 网关模式（Unix Socket）：只有该模式下 X-Trim-* 头才可信。
+# 直接读环境变量而非 import app，避免与 app.py 形成循环导入。
+_GATEWAY_MODE = bool(os.environ.get("FNNAS_GATEWAY_SOCKET"))
+
+
+def _gateway_identity():
+    """当前请求的飞牛身份 {"uid","username"}；TCP 模式返回 None（头可伪造）"""
+    if not _GATEWAY_MODE:
+        return None
+    return {
+        "uid": (request.headers.get("X-Trim-Userid") or "").strip(),
+        "username": (request.headers.get("X-Trim-Username") or "").strip(),
+    }
+
+
+def _clean_fnos_uid(raw) -> str:
+    """飞牛 UID 归一：去空白、限长、拒控制字符（前端 maxlength 只是体验层）"""
+    uid = str(raw or "").strip()
+    if not uid:
+        return ""
+    if len(uid) > 32:
+        return ""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in uid):
+        return ""
+    return uid
 
 
 # ======================================================================
@@ -247,7 +273,7 @@ def _create_client(cookie: str = "", platform: str = "netease") -> MusicProvider
 
 
 def _get_client(platform: str = "netease") -> MusicProvider:
-    """用第一个启用的指定平台账号 cookie 创建 provider（用于发现页/添加歌单等公开接口）
+    """用第一个启用的指定平台账号 cookie 创建 provider（用于歌曲搜索/添加歌单等公开接口）
 
     无启用账号时用空 cookie。
     """
@@ -297,21 +323,6 @@ def get_playlists():
     """获取已关注的歌单列表"""
     playlists = Playlist.query.order_by(Playlist.created_at).all()
     return jsonify({"code": 0, "data": [p.to_dict() for p in playlists]})
-
-
-@api_bp.route("/toplists")
-def get_toplists():
-    """获取网易云所有官方榜单（从 API 实时拉取）"""
-    try:
-        client = _get_client()
-        lists = client.get_all_toplists()
-        if lists:
-            return jsonify({"code": 0, "data": lists})
-    except Exception as e:
-        logger.warning("从 API 获取榜单失败，返回本地常驻列表: %s", e)
-    # 回退到本地常驻列表
-    data = [{"id": k, "name": v, "description": "", "update_frequency": ""} for k, v in OFFICIAL_TOPLISTS.items()]
-    return jsonify({"code": 0, "data": data})
 
 
 @api_bp.route("/playlists", methods=["POST"])
@@ -1609,77 +1620,17 @@ def accounts_stats():
 
 
 # ======================================================================
-# 发现接口（排行榜 / 热门歌单 / 分类）
+# 歌曲搜索（三平台共用；平台由请求体 platform 指定）
 # ======================================================================
-@api_bp.route("/discover/toplists")
-def discover_toplists():
-    """获取官方排行榜列表"""
-    try:
-        client = _get_client(_req_platform())
-        lists = client.get_toplists()
-        return jsonify({"code": 0, "data": lists})
-    except Exception as e:
-        logger.exception("获取排行榜失败: %s", e)
-        return jsonify({"code": 1, "msg": str(e)})
-
-
-@api_bp.route("/discover/playlists")
-def discover_playlists():
-    """获取热门/分类歌单（支持分页）
-
-    参数：
-        cat: 分类名（默认"全部"）
-        limit: 每页数量（默认 20）
-        order: hot / new
-        page: 页码（从 1 开始，默认 1）
-    返回：
-        {data: [...], total, page, limit, pages}
-    """
-    cat = request.args.get("cat", "全部")
-    limit = _safe_int(request.args.get("limit", 20), 20, lo=1, hi=100)
-    order = request.args.get("order", "hot")
-    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=10000)
-    offset = (page - 1) * limit
-    try:
-        client = _get_client(_req_platform())
-        playlists, total = client.get_hot_playlists(cat=cat, limit=limit, order=order, offset=offset)
-        pages = (total + limit - 1) // limit if limit > 0 else 0
-        return jsonify({
-            "code": 0,
-            "data": playlists,
-            "total": total,
-            "page": page,
-            "limit": limit,
-            "pages": pages,
-        })
-    except Exception as e:
-        logger.exception("获取热门歌单失败: %s", e)
-        return jsonify({"code": 1, "msg": str(e)})
-
-
-@api_bp.route("/discover/categories")
-def discover_categories():
-    """获取所有歌单分类"""
-    try:
-        client = _get_client(_req_platform())
-        cats = client.get_playlist_categories()
-        # 只返回分类名列表，前端用
-        names = [c["name"] for c in cats if c.get("name")]
-        return jsonify({"code": 0, "data": names})
-    except Exception as e:
-        logger.exception("获取歌单分类失败: %s", e)
-        # 回退到常用分类
-        fallback = ["全部", "华语", "流行", "摇滚", "民谣", "电子", "说唱", "轻音乐", "爵士", "乡村", "古典"]
-        return jsonify({"code": 0, "data": fallback})
-
-
 @api_bp.route("/discover/search", methods=["POST"])
 def discover_search():
     """搜索歌曲或专辑（展示用，不下载，不应用排除过滤）
 
-    请求体：{"keyword":"周杰伦", "type":"song|artist|album", "limit":50, "offset":0}
+    请求体：{"keyword":"周杰伦", "type":"song|artist|album", "limit":50, "offset":0,
+              "platform":"netease|qq|kugou"}
         - type=song/artist: 搜索单曲（type=1）
         - type=album: 搜索专辑（type=10）
+        - platform 缺省/非法值回落 netease（_req_platform 白名单）
 
     返回歌曲模式：
         {"code":0, "data":{"items":[{"id","name","artists","album","fee","downloaded"}],
@@ -1915,8 +1866,10 @@ def update_user(uid: int):
     """更新用户信息（仅管理员）
 
     请求体（任选字段）：
-        {"is_admin":bool, "enabled":bool, "password":"新密码"}
-    注意：管理员可重置任意用户密码；当前用户不能取消自己的管理员身份
+        {"username":"新用户名", "is_admin":bool, "enabled":bool, "password":"新密码"}
+    注意：管理员可重置任意用户密码、可改任意用户（含自己）的用户名；
+    当前用户不能取消自己的管理员身份。改名不中断会话（会话键为 uid），
+    但网关模式下用户名是免密登录的匹配键，改名后该账号需手动登录。
     """
     err = _require_admin()
     if err:
@@ -1927,6 +1880,33 @@ def update_user(uid: int):
 
     data = _json_body()
     me = current_user()
+
+    # 修改用户名（管理员可改任意用户，含自己）
+    # 唯一约束兜底：先查重再 flush，避免并发改名撞名时 commit 抛 IntegrityError 500
+    if "username" in data:
+        new_name = str(data.get("username") or "").strip()
+        if not new_name:
+            return jsonify({"code": 1, "msg": "用户名不能为空"})
+        # 前端 maxlength 仅体验层；SQLite 不校验 VARCHAR(50)，必须后端拦
+        if len(new_name) > 50:
+            return jsonify({"code": 1, "msg": "用户名长度不能超过 50 个字符"})
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in new_name):
+            return jsonify({"code": 1, "msg": "用户名含非法字符"})
+        if new_name != user.username:
+            if User.query.filter(User.username == new_name, User.id != user.id).first():
+                return jsonify({"code": 1, "msg": f"用户名 '{new_name}' 已存在"})
+            old_name = user.username
+            user.username = new_name
+            try:
+                db.session.flush()
+            except IntegrityError:
+                # 并发竞态：查重与 flush 之间被他人抢占
+                db.session.rollback()
+                return jsonify({"code": 1, "msg": f"用户名 '{new_name}' 已被占用，请重试"})
+            # 旧用户名下的登录失败计数已无意义（10 分钟窗口外本会自失效）
+            _clear_login_failures(_login_key(old_name))
+            logger.info("用户改名: %s -> %s (操作人: %s)",
+                        old_name, new_name, me.username if me else "unknown")
 
     # 修改密码（管理员重置任意用户密码；重置即视为脱离默认密码态）
     if "password" in data:
@@ -1952,7 +1932,11 @@ def update_user(uid: int):
 
     db.session.commit()
     logger.info("更新用户: %s", user.username)
-    return jsonify({"code": 0, "msg": "用户信息已更新", "data": user.to_dict()})
+    payload = user.to_dict()
+    # is_self：前端据此决定是否整页刷新（顶部用户名由 base.html 服务端渲染，
+    # 改自己的名字后必须刷新才能看到新值）
+    payload["is_self"] = bool(me and me.id == user.id)
+    return jsonify({"code": 0, "msg": "用户信息已更新", "data": payload})
 
 
 @api_bp.route("/users/<int:uid>", methods=["DELETE"])
@@ -1982,3 +1966,74 @@ def delete_user(uid: int):
     db.session.commit()
     logger.info("删除用户: %s", user.username)
     return jsonify({"code": 0, "msg": f"用户 '{user.username}' 已删除"})
+
+
+@api_bp.route("/users/<int:uid>/bind-fnos", methods=["POST"])
+def bind_user_fnos(uid: int):
+    """把宿主账号绑定到飞牛用户 UID（仅管理员、仅网关模式）
+
+    请求体（可选）：{"fnos_uid":"1000"}
+    - 缺省取当前请求头 X-Trim-Userid（管理员在飞牛里打开本页即可一键绑定）；
+    - 显式传 fnos_uid 供"用户名与飞牛账号不同"或批量维护时手工绑定。
+
+    安全：TCP 模式下 X-Trim-* 头可被任意客户端伪造，故整体拒绝（403）——
+    否则等于把"冒领免密身份"的入口开放给公网。
+    """
+    err = _require_admin()
+    if err:
+        return err
+    ident = _gateway_identity()
+    if ident is None:
+        return jsonify({"code": 403, "msg": "仅飞牛网关模式下可绑定飞牛账号"}), 403
+    user = User.query.get(uid)
+    if not user:
+        return jsonify({"code": 1, "msg": "用户不存在"})
+
+    data = _json_body()
+    fnos_uid = _clean_fnos_uid(data.get("fnos_uid")) or _clean_fnos_uid(ident["uid"])
+    if not fnos_uid:
+        return jsonify({"code": 1, "msg": "未取得飞牛 UID，请手工填写"})
+
+    occupied = User.query.filter(User.fnos_uid == fnos_uid, User.id != user.id).first()
+    if occupied:
+        return jsonify({"code": 1,
+                        "msg": f"飞牛账号 UID {fnos_uid} 已绑定到用户 '{occupied.username}'"})
+
+    user.fnos_uid = fnos_uid
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"code": 1, "msg": "绑定关系已被占用，请刷新后重试"})
+
+    me = current_user()
+    logger.info("绑定飞牛账号: 用户 %s <- UID %s (操作人: %s)",
+                user.username, fnos_uid, me.username if me else "unknown")
+    return jsonify({"code": 0, "msg": f"已绑定到飞牛 UID {fnos_uid}", "data": user.to_dict()})
+
+
+@api_bp.route("/users/<int:uid>/bind-fnos", methods=["DELETE"])
+def unbind_user_fnos(uid: int):
+    """解除宿主账号与飞牛 UID 的绑定（仅管理员、仅网关模式）
+
+    解绑后该账号回退到"按用户名匹配"的存量逻辑；用户名与飞牛账号不一致时
+    需手动输入密码登录。
+    """
+    err = _require_admin()
+    if err:
+        return err
+    if _gateway_identity() is None:
+        return jsonify({"code": 403, "msg": "仅飞牛网关模式下可解除飞牛账号绑定"}), 403
+    user = User.query.get(uid)
+    if not user:
+        return jsonify({"code": 1, "msg": "用户不存在"})
+    if not user.fnos_uid:
+        return jsonify({"code": 0, "msg": "该用户未绑定飞牛账号", "data": user.to_dict()})
+
+    old_uid = user.fnos_uid
+    user.fnos_uid = None
+    db.session.commit()
+    me = current_user()
+    logger.info("解除飞牛绑定: 用户 %s 原 UID %s (操作人: %s)",
+                user.username, old_uid, me.username if me else "unknown")
+    return jsonify({"code": 0, "msg": "已解除飞牛账号绑定", "data": user.to_dict()})

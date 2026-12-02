@@ -56,7 +56,7 @@ def _parse_data_dir_arg(argv=None):
     return args
 
 
-from flask import Flask
+from flask import Flask, request, session
 
 from models import init_db, Setting
 from task_manager import TaskManager
@@ -84,6 +84,36 @@ if GATEWAY_PREFIX:
     # 网关前缀模式的登录 cookie 绑定到前缀路径，避免被同域其他应用读取
     app.config["SESSION_COOKIE_PATH"] = GATEWAY_PREFIX
 
+# 网关免密登录：飞牛 App 内嵌 WebView 经 fn connect 中转打开时，iframe 中的
+# 业务 cookie 可能被第三方策略丢弃，导致登录后会话无法保持。统一网关已校验
+# fnOS 会话并注入 X-Trim-* 可信头，故在网关模式下据其自动建立宿主会话。
+# 仅在 Unix Socket 网关模式注册；TCP 模式（本地/Windows/Docker）绝不可信任
+# 这些头——客户端可自行伪造，启用即等于提权漏洞（serve() 为 socket/TCP 二选一）。
+if GATEWAY_SOCKET:
+    from auth import gateway_auto_login, gateway_identity_drift
+
+    _gateway_header_probe_done = False
+
+    @app.before_request
+    def _gateway_auto_login_hook():
+        global _gateway_header_probe_done
+        if not _gateway_header_probe_done:
+            # 首请求一次性自检：确认网关确实注入鉴权头（部署后日志可查）
+            _gateway_header_probe_done = True
+            if request.headers.get("X-Trim-Username"):
+                logger.info("网关鉴权头就绪（X-Trim-Username=%s），免密登录启用",
+                            request.headers.get("X-Trim-Username"))
+            else:
+                logger.warning("网关模式未见 X-Trim-* 头：免密登录不可用"
+                               "（请确认请求经统一网关转发）")
+        # P2：先做身份漂移校验——SSO 会话的飞牛身份变化时废弃旧会话，
+        # 否则旧会话会一直沿用前一个飞牛账号的宿主身份。
+        # strict 策略下返回 True 表示已抑制，本次不再自动登录；
+        # rebind 策略下会话已清空，随后的 auto_login 会按新身份重建。
+        if gateway_identity_drift():
+            return None
+        gateway_auto_login()
+
 
 @app.context_processor
 def inject_version():
@@ -100,6 +130,32 @@ def inject_user_flag():
     except Exception:       # 无请求上下文等场景下渲染模板不该炸
         user = None
     return {"is_admin": bool(user and user.is_admin)}
+
+
+@app.context_processor
+def inject_gateway_flag():
+    """注入网关相关模板变量（两个语义必须分开）
+
+    - is_gateway：部署级常量，表示"进程跑在飞牛统一网关（Unix Socket）下"，
+      供用户管理页的改名告警等"部署形态"判断使用；
+    - auth_source：会话级认证来源（"gateway"=本次由可信头免密建立，
+      "password"=用户手动输入账号密码）。模板据此决定显示「飞牛账号免密登录」
+      标记还是「退出登录」入口——旧实现用 is_gateway 判断，导致密码登录
+      的会话也被标成免密登录、且退出入口被隐藏；
+    - gateway_identity：当前请求的飞牛身份（仅网关模式可信），供用户管理页
+      「绑定到当前飞牛账号」使用；TCP 模式一律 None，绝不向模板暴露可伪造值。
+    """
+    identity = None
+    if GATEWAY_SOCKET:
+        identity = {
+            "username": (request.headers.get("X-Trim-Username") or "").strip(),
+            "uid": (request.headers.get("X-Trim-Userid") or "").strip(),
+        }
+    return {
+        "is_gateway": bool(GATEWAY_SOCKET),
+        "auth_source": session.get("auth_source"),
+        "gateway_identity": identity,
+    }
 
 
 @app.context_processor
