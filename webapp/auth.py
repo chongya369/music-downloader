@@ -7,14 +7,15 @@
 
 import logging
 import os
+import sqlite3
 import time
 from functools import wraps
 from typing import Optional
 
 from flask import session, redirect, url_for, request, jsonify
-from sqlalchemy.exc import IntegrityError
 
-from models import User, db
+import models
+from models import User, db_conn, get_user, get_user_by_fnos_uid, get_user_by_username
 
 logger = logging.getLogger("webapp")
 
@@ -118,22 +119,22 @@ def gateway_auto_login() -> bool:
         return False
 
     # 一级：飞牛 UID（稳定匹配键）
-    user = User.query.filter_by(fnos_uid=userid).first()
+    user = get_user_by_fnos_uid(userid)
     matched = "fnos_uid" if user else ""
     if not user:
         # 二级：用户名（存量兼容）——命中即补写 UID，完成一次性绑定
-        user = User.query.filter_by(username=username).first()
+        user = get_user_by_username(username)
         matched = "username" if user else ""
         # 仅为启用账号建立绑定：禁用账号回写 UID 会让"重新启用"瞬间获得免密入口
         if user and user.enabled and not user.fnos_uid:
-            user.fnos_uid = userid
             try:
-                db.session.commit()
+                with db_conn(write=True) as conn:
+                    models.update_user(conn, user.id, fnos_uid=userid)
+                user.fnos_uid = userid
                 logger.info("网关免密登录：自动绑定 fnOS 用户 %s(uid=%s) -> 宿主账号 %s",
                             username, userid, user.username)
-            except IntegrityError:
+            except sqlite3.IntegrityError:
                 # 并发绑定同一 UID：放弃回写即可，不影响本次登录
-                db.session.rollback()
                 logger.warning("网关免密登录：UID %s 绑定冲突，已跳过自动绑定", userid)
 
     if not user or not user.enabled:
@@ -168,7 +169,7 @@ def login_required(allow_api_login: bool = False):
                     return jsonify({"code": 401, "msg": "未登录或登录已过期"}), 401
                 return redirect(url_for("views.login"))
             # 校验用户仍存在且启用
-            user = User.query.get(uid)
+            user = get_user(uid)
             if not user or not user.enabled:
                 session.clear()
                 if request.path.startswith("/api/"):
@@ -195,4 +196,4 @@ def admin_required(fn):
 def current_user() -> Optional[User]:
     """获取当前登录用户，未登录返回 None"""
     uid = session.get("uid")
-    return User.query.get(uid) if uid else None
+    return get_user(uid) if uid else None

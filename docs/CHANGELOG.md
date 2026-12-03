@@ -2,6 +2,37 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.8.1-dev（2026-11-30）
+
+### 修复
+
+- **飞牛/Linux 版启动失败 No module named 'models'**：models.py 用了 f-string 表达式内反斜杠（仅 Python 3.12+），CI 的 python3.11 编译失败被 PyInstaller 静默剔除；已改为复用 _select_list。
+
+### 其他
+
+- **构建防再发**：build.py 打包后回读 PYZ 断言 webapp 顶层模块齐全（缺失即构建失败）；CI Linux/fnOS 构建前增加 compileall 语法闸。
+- **订正文档**：删除 build.py 与交付说明中「Linux 上 --paths 失效」的错误根因描述。
+
+---
+
+## 0.8.0-dev（2026-11-30）
+
+### 重大变更
+
+- **数据库层移除 Flask-SQLAlchemy，改为标准库 sqlite3 直连**：业务代码直接执行参数化 SQL，删除 ORM 依赖与 36 处 app_context 包装；表结构与现库逐列一致，旧库原地可用、无需数据迁移。
+- **依赖精简**：requirements.txt 删除 Flask-SQLAlchemy；run_web / build 脚本的依赖探测与 PyInstaller hidden imports 同步摘除。
+
+### 修复
+
+- **`GET /api/users` 返回 500**：路由函数 list_users 与 models.list_users 同名导致无限递归（RecursionError）；改为 models.list_users() 调用，用户管理页恢复可用。
+
+### 其他
+
+- **账号信息刷新改返回字段字典**：`_refresh_*_account_info` 原原地改写对象，直连后不会落库；改为返回待更新字段，由调用方 update_account 落库并同步回实例。
+- **`download_tasks.updated_at` 全量补齐**：原由 ORM onupdate 代填，直连后所有更新路径（含进度回调、原子认领）显式写入，避免下载历史排序键冻结。
+- **写入语义对齐**：songs 成功路径 upsert 省略 downloaded_at/error_msg（防月额度重计）；失败路径保留「已有 success 记录不覆盖」守门。
+- **测试与探针适配**：8 个测试套件仅替换数据准备方式、断言语义不变；verify_fix_2026_09_20 与两个汽水探针因依赖已移除/已回档，改为弃用并加退出守卫。
+
 ## 0.7.10（2026-11-28）
 
 ### 重大变更

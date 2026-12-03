@@ -101,7 +101,7 @@ fi
 # 检测必需依赖是否已安装
 echo "[信息] 检查 Python 依赖..."
 MISSING_DEPS=0
-for lib in flask flask_sqlalchemy apscheduler requests mutagen; do
+for lib in flask apscheduler requests mutagen; do
     if ! .venv/bin/python -c "import $lib" >/dev/null 2>&1; then
         echo "[警告] 缺少依赖: $lib"
         MISSING_DEPS=1

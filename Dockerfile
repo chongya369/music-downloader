@@ -68,7 +68,7 @@ COPY requirements.txt ./
 RUN PIP_INDEX_URL=${PIP_INDEX_URL} pip install --no-cache-dir -r requirements.txt
 
 # Trim stdlib modules that python:3.11-slim-bookworm ships but we never
-# import (verified for Flask, Flask-SQLAlchemy, APScheduler, requests,
+# import (verified for Flask, APScheduler, requests,
 # mutagen). None are needed at runtime.
 #
 # - test/        : Python test suite
