@@ -10,6 +10,14 @@ function platformName(key) {
     return p ? p.name : key;
 }
 
+// 已关注歌单索引：键为 `platform:id`（跨平台 ID 会重号，必须带平台前缀），
+// 供发现子页标记「已添加」。由 loadPlaylists 每次拉取后重建。
+let _addedMap = new Map();
+
+function _addedKey(platform, id) {
+    return platform + ":" + String(id);
+}
+
 // 加载默认下载数量配置
 async function loadDefaultPlaylistLimit() {
     try {
@@ -56,6 +64,15 @@ async function loadPlaylists() {
         const data = await api("/api/playlists");
         const tbody = document.getElementById("playlist-tbody");
         const list = data.data;
+
+        // 重建「已添加」索引：必须放在空列表早退之前，否则清空歌单后
+        // 发现页仍把旧条目显示成「已添加」（标记永远不会被清）
+        _addedMap = new Map();
+        (list || []).forEach(p => {
+            if (p && p.id !== undefined && p.id !== null) {
+                _addedMap.set(_addedKey(p.platform || "netease", p.id), true);
+            }
+        });
 
         if (!list || list.length === 0) {
             tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">暂无关注的歌单，点击右上角添加</td></tr>';
@@ -247,7 +264,7 @@ function _invalidateSearch() {
     _setSearchBusy(false);
 }
 
-// 切换平台：作废旧请求 → 清空结果 → 有关键词则按新平台重搜
+// 切换平台：作废旧请求 → 清空结果/网格 → 按当前子页用新平台重拉
 document.getElementById("search-platform").addEventListener("change", function() {
     const platform = this.value;
     if (platform === _searchState.platform) return;
@@ -259,6 +276,7 @@ document.getElementById("search-platform").addEventListener("change", function()
     if (_searchState.keyword) {
         loadSearchResults();
     }
+    _onDiscoverPlatformChanged(platform);
 });
 
 // 同步每页数量下拉框到状态
@@ -523,6 +541,323 @@ function bindAlbumDownload(platform) {
         });
     });
 }
+
+// ==================================================================
+// 发现子页（官方排行榜 / 热门歌单）——挂在「歌曲搜索」标签内
+// 与搜索子页共用平台下拉；懒加载按平台隔离，切平台同步清空网格
+// ==================================================================
+
+// 发现页状态：子页、热门页码与筛选条件（不按平台记忆，服从「表单即状态」）
+let _discoverState = {
+    subtab: "search",     // search | toplists | hot
+    hotPage: 1,
+    cat: "全部",
+    order: "hot",
+    limit: 20,
+};
+
+// 发现页请求序号：切平台/切子页/改筛选条件时递增，响应回来若序号已变则丢弃
+// （防跨平台误添加：QQ 响应慢，用户已切酷狗时旧响应覆盖网格会以错平台入库）
+let _discoverSeq = 0;
+// 分类请求独立序号：分类与网格是两个并发请求，若共用 _discoverSeq 会互相
+// 作废（后发者递增后，先发的分类响应被误判为过期而丢弃 → 下拉永远只有「全部」）
+let _catSeq = 0;
+// 热门歌单请求在途标记：仅保护热门子页的查询/翻页按钮
+let _hotBusy = false;
+// 分页数据快照（忙碌态切换后据此重算按钮禁用态）
+let _hotPageState = { curPage: 1, pages: 0, total: 0 };
+// 懒加载标记：按平台隔离，切平台时清除目标平台标记以便重拉
+const _toplistsLoaded = new Set();
+const _hotLoaded = new Set();
+
+function _currentPlatform() {
+    return document.getElementById("search-platform").value || "netease";
+}
+
+// ---------- 子标签切换 ----------
+function _switchSubtabs(subtab) {
+    _discoverState.subtab = subtab;
+    document.querySelectorAll("#search-subtabs .nav-link").forEach(n => {
+        n.classList.toggle("active", n.dataset.subtab === subtab);
+    });
+    ["search", "toplists", "hot"].forEach(name => {
+        const el = document.getElementById("subtab-" + name);
+        if (el) el.classList.toggle("d-none", name !== subtab);
+    });
+    // 首次进入按当前平台懒加载（已加载过的平台直接复用网格）
+    const platform = _currentPlatform();
+    if (subtab === "toplists" && !_toplistsLoaded.has(platform)) {
+        _toplistsLoaded.add(platform);
+        loadToplists();
+    } else if (subtab === "hot" && !_hotLoaded.has(platform)) {
+        _hotLoaded.add(platform);
+        _enterHot();
+    }
+}
+
+// 进入热门子页：先取分类（据此校正 cat），再拉第一页网格。
+// 串行是必要的——并行时网格可能用上一个平台的分类名请求新平台，
+// 分类名在新平台不存在会静默回退「全部」，导致标题与内容不一致。
+async function _enterHot() {
+    await loadCategories();
+    _discoverState.hotPage = 1;
+    loadHotPlaylists();
+}
+
+document.querySelectorAll("#search-subtabs .nav-link").forEach(el => {
+    el.addEventListener("click", function(e) {
+        e.preventDefault();
+        _switchSubtabs(this.dataset.subtab);
+    });
+});
+
+// ---------- 平台切换后的发现页处理 ----------
+function _onDiscoverPlatformChanged(platform) {
+    // ① 作废在途请求（旧平台慢响应到达时 seq 已变，直接丢弃）
+    _discoverSeq++;
+    _catSeq++;
+    _hotBusy = false;
+    // ② 同步清空两块网格（防「下拉已切到 B 平台、网格还是 A 平台卡片」误添加）
+    const toplistGrid = document.getElementById("toplist-grid");
+    const hotGrid = document.getElementById("hot-grid");
+    if (toplistGrid) toplistGrid.innerHTML = '<div class="col-12 text-center text-muted">请稍候…</div>';
+    if (hotGrid) hotGrid.innerHTML = '<div class="col-12 text-center text-muted">请稍候…</div>';
+    _hotPageState = { curPage: 1, pages: 0, total: 0 };
+    _updateHotPagination(1, 0, 0);
+    // ③ 清空目标平台懒加载标记（切回该平台时能重新拉取）
+    _toplistsLoaded.delete(platform);
+    _hotLoaded.delete(platform);
+    // ④ 当前子页非搜索则按新平台重拉
+    const subtab = _discoverState.subtab;
+    if (subtab === "toplists") {
+        _toplistsLoaded.add(platform);
+        loadToplists();
+    } else if (subtab === "hot") {
+        _hotLoaded.add(platform);
+        _discoverState.hotPage = 1;
+        _enterHot();
+    }
+}
+
+// ---------- 分类 ----------
+async function loadCategories() {
+    const platform = _currentPlatform();
+    const seq = ++_catSeq;
+    const sel = document.getElementById("discover-cat");
+    try {
+        const data = await api("/api/discover/categories?platform=" + encodeURIComponent(platform));
+        if (seq !== _catSeq) return;           // 过期响应：不写 DOM
+        const cats = data.data || [];
+        if (cats.length === 0) return;
+        sel.innerHTML = cats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+        // 保留用户已选分类（若新平台存在该分类）
+        if (cats.includes(_discoverState.cat)) {
+            sel.value = _discoverState.cat;
+        } else {
+            _discoverState.cat = sel.value || "全部";
+        }
+    } catch (e) {
+        if (seq !== _catSeq) return;
+        console.error("加载分类失败:", e);
+    }
+}
+
+// ---------- 排行榜 ----------
+async function loadToplists() {
+    const platform = _currentPlatform();
+    const seq = ++_discoverSeq;
+    const grid = document.getElementById("toplist-grid");
+    grid.innerHTML = '<div class="col-12 text-center text-muted"><span class="loading-spinner"></span> 加载中...</div>';
+    try {
+        const data = await api("/api/discover/toplists?platform=" + encodeURIComponent(platform));
+        if (seq !== _discoverSeq) return;
+        const list = data.data || [];
+        if (list.length === 0) {
+            grid.innerHTML = '<div class="col-12 text-center text-muted">暂无数据</div>';
+            return;
+        }
+        grid.innerHTML = list.map(t => renderCard(t, "official", "toplist", platform)).join("");
+        bindAddButtons(platform);
+    } catch (e) {
+        if (seq !== _discoverSeq) return;
+        grid.innerHTML = `<div class="col-12 text-center text-danger">加载失败: ${escapeHtml(e.message)}</div>`;
+    }
+}
+
+// ---------- 热门歌单 ----------
+async function loadHotPlaylists() {
+    const platform = _currentPlatform();
+    const seq = ++_discoverSeq;
+    const cat = _discoverState.cat;
+    const order = _discoverState.order;
+    const limit = _discoverState.limit;
+    const page = _discoverState.hotPage;
+    const grid = document.getElementById("hot-grid");
+
+    document.getElementById("hot-title").textContent =
+        (cat === "全部" ? "热门歌单" : cat + "歌单") + "（" + (order === "hot" ? "热门" : "最新") + "）";
+    grid.innerHTML = '<div class="col-12 text-center text-muted"><span class="loading-spinner"></span> 加载中...</div>';
+    _hotBusy = true;
+    _updateHotPagination(page, _hotPageState.pages, _hotPageState.total);
+
+    try {
+        const url = `/api/discover/playlists?cat=${encodeURIComponent(cat)}&limit=${limit}`
+            + `&order=${encodeURIComponent(order)}&page=${page}&platform=${encodeURIComponent(platform)}`;
+        const data = await api(url);
+        if (seq !== _discoverSeq) return;
+        const list = data.data || [];
+        const total = data.total || 0;
+        const pages = data.pages || 0;
+        const curPage = data.page || 1;
+
+        if (list.length === 0) {
+            grid.innerHTML = '<div class="col-12 text-center text-muted">暂无数据</div>';
+        } else {
+            grid.innerHTML = list.map(p => renderCard(p, "user", "hot", platform)).join("");
+            bindAddButtons(platform);
+        }
+        _updateHotPagination(curPage, pages, total);
+    } catch (e) {
+        if (seq !== _discoverSeq) return;
+        grid.innerHTML = `<div class="col-12 text-center text-danger">加载失败: ${escapeHtml(e.message)}</div>`;
+        _updateHotPagination(1, 0, 0);
+    } finally {
+        if (seq === _discoverSeq) {
+            _hotBusy = false;
+            // 必须重算一次：try 内那次 _updateHotPagination 是在忙碌态下算的，
+            // 会把 prev/next 全按 disabled 处理；此处不清除就会永久禁用翻页
+            _updateHotPagination(_hotPageState.curPage, _hotPageState.pages, _hotPageState.total);
+        }
+    }
+}
+
+// 更新热门歌单翻页控件（文案对酷狗合成 total 加「约」）
+function _updateHotPagination(curPage, totalPages, total) {
+    _hotPageState = { curPage, pages: totalPages, total };
+    const info = document.getElementById("hot-page-info");
+    const prev = document.getElementById("btn-hot-prev");
+    const next = document.getElementById("btn-hot-next");
+    if (!info || !prev || !next) return;
+    const totalText = _currentPlatform() === "kugou" ? `约 ${total}` : `${total}`;
+    info.textContent = `第 ${curPage} 页 / 共 ${totalPages} 页（总 ${totalText} 个）`;
+    prev.disabled = _hotBusy || curPage <= 1;
+    next.disabled = _hotBusy || curPage >= totalPages || totalPages === 0;
+}
+
+// ---------- 卡片渲染 ----------
+// item 的全部字段（name/cover/meta/creator）均来自上游，必须 escapeHtml；
+// platform 取自渲染该批结果的闭包，不读下拉实时值（防跨平台误添加）
+function renderCard(item, type, source, platform) {
+    const added = _addedMap.has(_addedKey(platform, item.id));
+    // 非歌曲类榜单（专辑/有声/MV 销量榜，后端 get_toplists 返回 addable=false）
+    // 置灰添加按钮；严格等判定保证无该字段的平台（网易云/酷狗）不受影响
+    const notAddable = source === "toplist" && item.addable === false;
+    const playCount = item.play_count ? formatPlayCount(item.play_count) : "";
+    const cover = item.cover_img_url
+        ? `<img src="${escapeHtml(item.cover_img_url)}" class="card-img-top discover-cover" alt="${escapeHtml(item.name)}">`
+        : `<div class="discover-cover-placeholder"><i class="bi bi-music-note-beamed"></i></div>`;
+    const meta = source === "toplist"
+        ? (notAddable ? "非歌曲榜" : (item.update_frequency || "排行榜"))
+        : (playCount ? "播放 " + playCount : "歌单");
+    const creator = source === "toplist" ? "" : (item.creator || "");
+    const creatorHtml = creator
+        ? `<small class="text-muted d-block text-truncate">${escapeHtml(creator)}</small>`
+        : "";
+    return `
+        <div class="col-lg-2 col-md-3 col-sm-4 col-6">
+            <div class="card discover-card h-100">
+                ${cover}
+                <div class="card-body p-2">
+                    <h6 class="card-title text-truncate mb-1" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h6>
+                    <small class="text-muted d-block text-truncate">${escapeHtml(meta)}</small>
+                    ${creatorHtml}
+                </div>
+                <div class="card-footer p-2 text-center">
+                    <button class="btn btn-sm ${added || notAddable ? 'btn-secondary' : 'btn-outline-primary'} w-100 btn-add-discover"
+                        data-id="${escapeHtml(String(item.id))}" data-name="${escapeHtml(item.name)}" data-type="${type}"
+                        ${added || notAddable ? 'disabled' : ''}
+                        ${notAddable ? 'title="该榜单为专辑/非歌曲类榜单，无歌曲列表"' : ''}>
+                        ${added ? '<i class="bi bi-check2"></i> 已添加'
+                            : (notAddable ? '<i class="bi bi-slash-circle"></i> 非歌曲榜'
+                                : '<i class="bi bi-plus"></i> 添加')}
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function formatPlayCount(n) {
+    if (n >= 100000000) return (n / 100000000).toFixed(1) + "亿";
+    if (n >= 10000) return (n / 10000).toFixed(1) + "万";
+    return String(n);
+}
+
+// 添加按钮：platform 来自渲染闭包（与 bindSingleDownload(platform) 同款）
+function bindAddButtons(platform) {
+    document.querySelectorAll(".btn-add-discover").forEach(el => {
+        el.addEventListener("click", async function() {
+            if (this.disabled) return;
+            const id = this.dataset.id;
+            const name = this.dataset.name;
+            const type = this.dataset.type;
+            this.disabled = true;
+            this.innerHTML = '<span class="loading-spinner"></span>';
+            try {
+                const data = await addPlaylist(id, type, defaultPlaylistLimit, platform);
+                showToast(data.msg, "添加成功");
+                this.className = "btn btn-sm btn-secondary w-100";
+                this.innerHTML = '<i class="bi bi-check2"></i> 已添加';
+                _addedMap.set(_addedKey(platform, id), true);
+            } catch (e) {
+                showToast(e.message, "添加失败");
+                this.disabled = false;
+                this.innerHTML = '<i class="bi bi-plus"></i> 添加';
+            }
+        });
+    });
+}
+
+// ---------- 筛选 / 翻页事件 ----------
+// 分类与排序变更：仅重置页码，不自动请求（点「查询」才拉）
+document.getElementById("discover-cat").addEventListener("change", function() {
+    _discoverState.cat = this.value;
+    _discoverState.hotPage = 1;
+});
+
+document.getElementById("discover-order").addEventListener("change", function() {
+    _discoverState.order = this.value;
+    _discoverState.hotPage = 1;
+});
+
+// 每页数量变更：重置页码并立即重拉
+document.getElementById("discover-limit").addEventListener("change", function() {
+    _discoverState.limit = parseInt(this.value) || 20;
+    _discoverState.hotPage = 1;
+    loadHotPlaylists();
+});
+
+// 查询按钮：回到第 1 页重新查询
+document.getElementById("btn-discover-search").addEventListener("click", () => {
+    if (_hotBusy) return;
+    _discoverState.hotPage = 1;
+    loadHotPlaylists();
+});
+
+// 翻页按钮（忙碌态忽略）
+document.getElementById("btn-hot-prev").addEventListener("click", () => {
+    if (_hotBusy) return;
+    if (_discoverState.hotPage > 1) {
+        _discoverState.hotPage--;
+        loadHotPlaylists();
+    }
+});
+
+document.getElementById("btn-hot-next").addEventListener("click", () => {
+    if (_hotBusy) return;
+    _discoverState.hotPage++;
+    loadHotPlaylists();
+});
 
 // 初始化：加载我的歌单 + 默认下载数量
 loadPlaylists();

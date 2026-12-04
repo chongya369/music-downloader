@@ -718,6 +718,119 @@ class NeteaseClient:
             })
         return out
 
+    # ------------------------------------------------------------------
+    # 发现接口（排行榜 / 热门歌单 / 分类）
+    # ------------------------------------------------------------------
+    def get_toplists(self) -> list[dict]:
+        """获取所有官方排行榜列表（/toplist）
+
+        Returns:
+            [{"id","name","description","update_frequency","cover_img_url",
+              "track_count"}, ...]
+
+        解析规范（项目头号缺陷类）：不用列表推导式解析上游数组——单条脏
+        数据会中断整张列表；且 dict.get(k, default) 兜不住「键存在值为
+        null」，故 id 为 None 的条目在此跳过并告警（id 是添加歌单的主键，
+        str(None) 落库会把该榜永久卡成「已添加」）。
+        """
+        result = self._request("/toplist")
+        if result.get("code") != 200:
+            logger.error("获取排行榜列表失败: %s", result.get("msg"))
+            return []
+        out: list[dict] = []
+        for item in result.get("list") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("id") is None:
+                logger.warning("网易云榜单条目缺少 id，已跳过: %r", item.get("name"))
+                continue
+            out.append({
+                "id": item.get("id"),
+                "name": item.get("name") or "",
+                "description": item.get("description") or "",
+                "update_frequency": item.get("updateFrequency") or "",
+                "cover_img_url": (
+                    item.get("picUrl")
+                    or item.get("coverImgUrl")
+                    or item.get("coverUrl")
+                    or ""
+                ),
+                "track_count": _to_int(item.get("trackCount")),
+            })
+        return out
+
+    def get_hot_playlists(self, cat: str = "全部", limit: int = 30,
+                          order: str = "hot", offset: int = 0) -> tuple[list[dict], int]:
+        """获取热门/分类歌单（/top/playlist，支持分页）
+
+        Args:
+            cat: 分类名（全部/华语/流行/摇滚/电子/民谣/说唱/轻音乐/爵士等）
+            limit: 每页数量
+            order: 排序 hot(热门) / new(最新)
+            offset: 偏移量 = (page-1) * limit
+
+        Returns:
+            (playlists, total)：歌单列表与该分类下的歌单总数（上游 total 真实值）
+        """
+        params = {"cat": cat, "limit": limit, "order": order, "offset": offset}
+        result = self._request("/top/playlist", params=params)
+        if result.get("code") != 200:
+            logger.error("获取热门歌单失败: %s", result.get("msg"))
+            return [], 0
+        total = _to_int(result.get("total"))
+        playlists: list[dict] = []
+        for item in result.get("playlists") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("id") is None:
+                logger.warning("网易云歌单条目缺少 id，已跳过: %r", item.get("name"))
+                continue
+            creator = item.get("creator")
+            playlists.append({
+                "id": item.get("id"),
+                "name": item.get("name") or "",
+                "cover_img_url": (
+                    item.get("picUrl")
+                    or item.get("coverImgUrl")
+                    or item.get("coverUrl")
+                    or ""
+                ),
+                "play_count": _to_int(item.get("playCount")),
+                "track_count": _to_int(item.get("trackCount")),
+                "creator": ((creator or {}).get("nickname") or "")
+                if isinstance(creator, dict) else "",
+                "description": item.get("description") or "",
+            })
+        return playlists, total
+
+    def get_playlist_categories(self) -> list[dict]:
+        """获取所有歌单分类（/playlist/catlist）
+
+        Returns:
+            [{"name","resource_type","category_group","hot"}, ...]
+            上游实测 70 项且不含「全部」，由路由层统一补首位（见
+            api.discover_categories），此处保持上游原样。
+        """
+        result = self._request("/playlist/catlist")
+        if result.get("code") != 200:
+            logger.error("获取歌单分类失败: %s", result.get("msg"))
+            return []
+        out: list[dict] = []
+        for item in result.get("sub") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            out.append({
+                "name": name,
+                "resource_type": item.get("resourceType") or "",
+                "category_group": item.get("categoryGroup") or "",
+                "hot": bool(item.get("hot", False)),
+            })
+        return out
+
+
 # ======================================================================
 # 扫码登录辅助
 # ======================================================================

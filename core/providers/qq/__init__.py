@@ -114,6 +114,18 @@ class QqProvider(MusicProvider):
         """轻量探测榜单类型（旁路代理，api.add_playlist 守门用）"""
         return self._ensure_client().get_toplist_meta(*args, **kwargs)
 
+    def get_toplists(self, *args, **kwargs):
+        """获取排行榜列表（旁路代理）"""
+        return self._ensure_client().get_toplists(*args, **kwargs)
+
+    def get_hot_playlists(self, *args, **kwargs):
+        """获取热门歌单（旁路代理）"""
+        return self._ensure_client().get_hot_playlists(*args, **kwargs)
+
+    def get_playlist_categories(self, *args, **kwargs):
+        """获取歌单分类（旁路代理）"""
+        return self._ensure_client().get_playlist_categories(*args, **kwargs)
+
     def create_qr_login(self, *args, **kwargs):
         """生成扫码登录二维码（QQ/微信，旁路代理）"""
         return self._ensure_client().create_qr_login(*args, **kwargs)

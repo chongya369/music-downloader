@@ -5,6 +5,9 @@
 - POST   /api/playlists           添加歌单（支持分享链接自动解析 ID）
 - PUT    /api/playlists/<pid>     更新歌单设置（启用/limit）
 - DELETE /api/playlists/<pid>     取消关注
+- GET    /api/discover/toplists   获取官方排行榜列表（?platform=netease|qq|kugou）
+- GET    /api/discover/playlists  获取热门/分类歌单（?platform&cat&limit&order&page）
+- GET    /api/discover/categories 获取歌单分类名列表（?platform）
 - POST   /api/sync/<pid>          立即同步某歌单
 - POST   /api/sync-all            同步所有已启用歌单
 - GET    /api/songs               分页查询下载历史
@@ -1661,6 +1664,111 @@ def accounts_stats():
             "unlimited": acc.quota_limit == 0,
         })
     return jsonify({"code": 0, "data": data})
+
+
+# ======================================================================
+# 发现接口（排行榜 / 热门歌单 / 分类）
+# ======================================================================
+# 分类兜底清单：上游分类接口异常时返回，保证前端下拉永远可用
+_DISCOVER_CATEGORY_FALLBACK = [
+    "全部", "华语", "流行", "摇滚", "民谣", "电子", "说唱", "轻音乐", "爵士", "乡村", "古典",
+]
+# order 白名单（D7=A：非法值显式 400，不静默吞成 hot）
+_DISCOVER_ORDER_WHITELIST = ("hot", "new")
+# cat 长度上限：分类名来自上游且回写上游 query，超长一律截断（防注入/异常长度）
+_DISCOVER_CAT_MAX_LEN = 32
+
+
+@api_bp.route("/discover/toplists")
+def discover_toplists():
+    """获取官方排行榜列表
+
+    参数：platform（netease 默认 / qq / kugou，非白名单回落 netease）
+    返回：{"code":0,"data":[{id,name,description,update_frequency,
+                            cover_img_url,track_count,addable?}]}
+    """
+    try:
+        client = _get_client(_req_platform())
+        lists = client.get_toplists()
+        return jsonify({"code": 0, "data": lists})
+    except Exception as e:
+        logger.exception("获取排行榜失败: %s", e)
+        return jsonify({"code": 1, "msg": str(e)})
+
+
+@api_bp.route("/discover/playlists")
+def discover_playlists():
+    """获取热门/分类歌单（支持分页）
+
+    参数：
+        platform: netease 默认 / qq / kugou
+        cat: 分类名（默认「全部」，去空白且截断至 32 字符）
+        limit: 每页数量（默认 20，夹取 1..100）
+        order: hot（默认）/ new，其他值 400
+        page: 页码（默认 1，夹取 1..10000）
+    返回：
+        {"code":0,"data":[...],"total":N,"page":P,"limit":L,"pages":ceil(N/L)}
+    """
+    platform = _req_platform()
+    cat = (request.args.get("cat") or "全部").strip() or "全部"
+    cat = cat[:_DISCOVER_CAT_MAX_LEN]
+    limit = _safe_int(request.args.get("limit", 20), 20, lo=1, hi=100)
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=10000)
+    order = (request.args.get("order") or "hot").strip().lower()
+    if order not in _DISCOVER_ORDER_WHITELIST:
+        return jsonify({
+            "code": 1,
+            "msg": "order 仅支持 hot / new",
+        }), 400
+    offset = (page - 1) * limit
+    try:
+        client = _get_client(platform)
+        playlists, total = client.get_hot_playlists(
+            cat=cat, limit=limit, order=order, offset=offset)
+        pages = (total + limit - 1) // limit if limit > 0 else 0
+        return jsonify({
+            "code": 0,
+            "data": playlists,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "pages": pages,
+        })
+    except Exception as e:
+        logger.exception("获取热门歌单失败: %s", e)
+        return jsonify({"code": 1, "msg": str(e)})
+
+
+@api_bp.route("/discover/categories")
+def discover_categories():
+    """获取歌单分类名列表（「全部」恒在首位）
+
+    参数：platform（netease 默认 / qq / kugou）
+    返回：{"code":0,"data":["全部","华语",...]}
+    上游异常时回退固定 11 项，保证下拉可用。
+    """
+    try:
+        client = _get_client(_req_platform())
+        cats = client.get_playlist_categories()
+        # 去重保序 + 「全部」置首：netease 上游不含「全部」，qq/kugou 自带，
+        # 统一在路由层归一，前端无需按平台分支
+        names: list[str] = []
+        seen: set[str] = set()
+        for c in cats or []:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+        if "全部" in seen:
+            names.remove("全部")
+        names.insert(0, "全部")
+        return jsonify({"code": 0, "data": names})
+    except Exception as e:
+        logger.exception("获取歌单分类失败: %s", e)
+        return jsonify({"code": 0, "data": list(_DISCOVER_CATEGORY_FALLBACK)})
 
 
 # ======================================================================
