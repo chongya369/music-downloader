@@ -56,6 +56,20 @@ class DownloadOutcome(NamedTuple):
     produced: bool
 
 
+class SizeMismatchError(OSError):
+    """文件实际大小小于预期（上游直链为截断/试听音源）
+
+    继承 OSError：与原先 raise IOError 的行为完全一致——由 download()
+    内部的 except OSError 分支记日志并进入重试，不会抛给调用方。
+    expected / actual 供上层区分「大小不足」与其他失败。
+    """
+
+    def __init__(self, expected: int, actual: int):
+        super().__init__(f"文件大小不匹配: 期望 {expected}, 实际 {actual}")
+        self.expected = expected
+        self.actual = actual
+
+
 _INVALID_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f]")
 
@@ -156,6 +170,10 @@ class Downloader:
         # 兜底保护：单首下载总时长上限 + 无数据空闲上限，防 CDN 慢速/静默拖死任务
         self.max_total_seconds = max_total_seconds
         self.idle_timeout = idle_timeout
+        # download() 重试耗尽返回 None 时的末次异常；成功/提前返回/被中止时为 None。
+        # 每次 download() 入口重置。实例按次新建（task_manager._get_downloader），
+        # 单 worker 线程使用，无并发共享。
+        self.last_error: Exception | None = None
 
     def _safe_get(self, url: str, headers: dict) -> requests.Response:
         """带 DNS 挂起保护的 GET 请求
@@ -217,12 +235,13 @@ class Downloader:
 
         Returns:
             DownloadOutcome（path 为下载完成的文件路径，produced 表示是否本次写盘）；
-            失败返回 None
+            失败返回 None（末次原因见 self.last_error）
 
         Raises:
             DownloadAborted: abort_check 返回 True。此为正常控制流，
                 不是错误，调用方不得计入重试与失败统计。
         """
+        self.last_error = None
         try:
             target = self.target_path(sub_dir, filename)
 
@@ -246,6 +265,7 @@ class Downloader:
                 "下载 %s 预处理阶段失败 [Errno %d]: %s (路径: %s)",
                 filename, e.errno or 0, e, filename,
             )
+            self.last_error = e
             return None
 
         def _aborted() -> bool:
@@ -317,7 +337,7 @@ class Downloader:
 
                 actual = tmp.stat().st_size
                 if expected_size and actual < expected_size - 1024:
-                    raise IOError(f"文件大小不匹配: 期望 {expected_size}, 实际 {actual}")
+                    raise SizeMismatchError(expected_size, actual)
                 # 上限校验（#29）：actual 显著大于 expected（>1MB 容差，容忍
                 # chunked/头部差异）说明上游返回了脏数据/劫持响应，拒绝落盘
                 if expected_size and actual > expected_size + 1024 * 1024:
@@ -337,16 +357,19 @@ class Downloader:
                     "下载 %s 第 %d/%d 次失败 [Errno %d]: %s (路径: %s)",
                     filename, attempt, self.max_retries, e.errno or 0, e, target,
                 )
+                self.last_error = e
             except (requests.RequestException, IOError) as e:
                 logger.warning(
                     "下载 %s 第 %d/%d 次失败: %s",
                     filename, attempt, self.max_retries, e,
                 )
+                self.last_error = e
             except Exception as e:
                 logger.error(
                     "下载 %s 第 %d/%d 次失败 [未知异常]: %s (路径: %s)",
                     filename, attempt, self.max_retries, e, target,
                 )
+                self.last_error = e
             if tmp.exists():
                 resume_pos = tmp.stat().st_size
                 # 脏 .part 清理（#29）：残留明显超出预期大小（>1MB 容差）时

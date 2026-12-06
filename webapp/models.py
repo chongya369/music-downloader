@@ -246,7 +246,8 @@ class Account(_Model):
     """多平台账号
 
     platform: netease(网易云) / qq(QQ音乐) / kugou(酷狗音乐)
-    vip_type: 网易云 0=非会员/11=黑胶VIP/12=SVIP；QQ 0=非会员/1-8=绿钻等级
+    vip_type: 网易云 0=非会员/11=黑胶VIP/12=SVIP；QQ 0=非会员、>0=会员
+              （会员时回填绿钻等级，等级过期后仍保留，不作资格依据）
     quota_limit: 总额度，0=不限制
     vip_expire_at: 会员到期时间（来自 API，可能为空）
     sort_order: 使用顺序（升序），账号选择器按此排序（按平台独立）

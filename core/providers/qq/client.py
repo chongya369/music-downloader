@@ -73,6 +73,24 @@ _LEVEL_BY_QUALITY = {
 # get_song_urls 结果码（UrlinfoItem.result）
 _URL_RESULT_OK = 0          # 成功
 # 104003=无权限 104004=VKey 获取失败 104013=播放设备受限（均视为取链失败）
+_URL_RESULT_ERR_TEXT = {
+    104003: "无权限（账号权益不足）",
+    104004: "VKey 获取失败（登录态异常）",
+    104013: "播放设备受限",
+}
+
+
+def _url_err_text(code: int) -> str:
+    """结果码 -> 面向用户的取链失败原因（成功返回空串）
+
+    非 0 码由上层（task_manager）拼成「取流失败[...]」，用于区分
+    「无权限」「登录态异常」「设备受限」与「真无音源」——此前非 0 码
+    被丢弃，QQ 非会员下 VIP 歌只能提示笼统的「无可用音源」。
+    """
+    if code == _URL_RESULT_OK:
+        return ""
+    return _URL_RESULT_ERR_TEXT.get(code, f"取链失败(result={code})")
+
 
 # 搜索类型（SearchType IntEnum）：0=歌曲 2=专辑
 _SEARCH_TYPE_SONG = 0
@@ -332,8 +350,9 @@ class QqClient:
               （/user/{euin}/homepage），失败返回空串（账号页保留存量昵称）
             - ok=False: msg 携带原因（未提供凭证 / cookie 无效 / 限流 /
               服务异常）
-            - vip_type: 0=非会员，>0=会员（映射 identity.level 或
-              svip/star/ystar 标志）
+            - vip_type: 0=非会员，>0=会员（会员时回填 identity.level，
+              等级不可用时为 1）。资格判定以权益标志位/到期时间为准，
+              identity.level 过期后仍保留，不能单独作为会员依据
             - vip_expire_ts: 会员到期秒级时间戳，0=非会员或无到期信息
               （userinfo.expire 优先，缺失时解析 identity.*_end 兜底，
               自动兼容秒/毫秒）
@@ -383,29 +402,10 @@ class QqClient:
             return err
 
         result = data.get("data") or {}
-        # 会员等级：identity.level 优先（实际绿钻等级），缺失时按标志位映射
-        identity = result.get("identity") or {}
-        try:
-            vip_level = int(identity.get("level") or 0)
-        except (TypeError, ValueError):
-            vip_level = 0
-        if vip_level <= 0:
-            has_flag = any(
-                _safe_int(result.get(k)) > 0 for k in ("svip", "star", "ystar", "huge_vip")
-            )
-            vip_level = 1 if has_flag else 0
-        # 到期时间：userinfo.expire（秒/毫秒自适应）优先；缺失时解析
-        # identity.*_end（北京时间字符串）兜底，取各档会员最晚到期
-        userinfo = result.get("userinfo") or {}
-        expire_ts = _safe_int(userinfo.get("expire"))
-        if expire_ts > 10**12:      # 毫秒
-            expire_ts //= 1000
-        elif expire_ts <= 10**9:    # 无效/过早时间戳视为无到期信息
-            expire_ts = 0
-        if expire_ts <= 0:
-            expire_ts = _expire_from_identity(identity)
-        if vip_level <= 0:
-            expire_ts = 0
+        # 会员资格判定见 _resolve_vip_status：以权益标志位与到期时间为准。
+        # identity.level（绿钻等级）会员过期后仍保留，只用于展示等级，
+        # 不能单独作为会员依据（过期账号实测仍为 Lv.6）。
+        vip_level, expire_ts = _resolve_vip_status(result)
 
         if vip_level <= 0:
             # vip_info 对无效凭证也返回 200 全 0，用登录态敏感接口复判
@@ -684,7 +684,8 @@ class QqClient:
         Returns:
             UrlInfo 列表，与 songmids 顺序对齐：
             [{"url": str|None, "ext": str, "size": None, "is_trial": False,
-              "level": str}]   # level 为实际生效档（内部降级 128 时为 standard）
+              "level": str, "err": str}]   # level 为实际生效档（内部降级
+              128 时为 standard）；err 非空=接口/鉴权级失败原因（如无权限）
         """
         quality = QUALITY_LEVEL.get(level, 12)
         play_url = self._fetch_play_url(songmids, quality)
@@ -717,6 +718,9 @@ class QqClient:
                 "size": None,
                 "is_trial": False,
                 "level": item_level,
+                # 失败原因（非空=接口/鉴权级失败，空串=无可用音源），
+                # 供 task_manager 生成「取流失败[...]」并据此换号
+                "err": item.get("err") or "",
             })
         return out
 
@@ -730,7 +734,7 @@ class QqClient:
         return sip[0] if sip else "http://aqqmusic.tc.qq.com/"
 
     def _fetch_play_url(self, songmids: list[str], quality: int) -> dict:
-        """批量取播放链接，返回 {mid: {url, error}}
+        """批量取播放链接，返回 {mid: {url, err}}
 
         result=0 且 purl 非空视为成功；其余（104003 无权限/104004 vkey
         失败/104013 设备受限/purl 空）视为取链失败，url=None。
@@ -749,8 +753,14 @@ class QqClient:
         for it in items:
             mid = str(it.get("mid") or "")
             purl = it.get("purl") or ""
-            ok = _safe_int(it.get("result")) == _URL_RESULT_OK and purl
-            out[mid] = {"url": (cdn + purl) if ok else None}
+            code = _safe_int(it.get("result"))
+            ok = code == _URL_RESULT_OK and purl
+            out[mid] = {
+                "url": (cdn + purl) if ok else None,
+                # 非 0 码携带具体原因，供上层区分无权限/登录态/设备受限；
+                # result=0 但 purl 为空属「真无可用链接」，err 留空
+                "err": _url_err_text(code),
+            }
         return out
 
     def get_song_detail(self, songmids: list[str]) -> list[dict]:
@@ -1079,6 +1089,54 @@ _IDENTITY_END_FIELDS = (
     ("cp_lover_flag", "cp_lover_end"),
     ("eight", "eight_end"),
 )
+
+
+_VIP_EQUITY_TOP_FIELDS = ("svip", "star", "ystar", "huge_vip")
+_VIP_EQUITY_IDENTITY_FIELDS = ("vip", "huge_vip", "star", "twelve")
+
+
+def _resolve_vip_status(result: dict, now_ts: int | None = None) -> tuple[int, int]:
+    """由 /user/get_vip_info 的 data 块判定会员资格，返回 (vip_type, expire_ts)
+
+    资格判据（任一成立即会员）：
+      1. 到期时间未过：userinfo.expire 优先，缺失时按 identity.*_end 兜底
+      2. 无到期信息但存在会员权益标志位（顶层 svip/star/ystar/huge_vip，
+         或 identity 的 vip/huge_vip/star/twelve——identity.vip 为绿钻在会
+         标志，过期后归零，故可作为无到期信息时的资格依据）
+
+    identity.level 是绿钻成长等级，会员过期后仍保留（实测过期账号仍为 6），
+    不能单独作为资格依据。identity 的 group_vip_flag / cp_lover_flag /
+    eight 语义不明确且可能非会员权益，不参与标志位判定（其到期时间仍由
+    _expire_from_identity 覆盖）。
+
+    Returns:
+        (vip_type, expire_ts)：vip_type 0=非会员、>0=会员（优先回填等级，
+        等级不可用时为 1）；expire_ts 为到期秒级时间戳，非会员恒为 0。
+    """
+    identity = result.get("identity") or {}
+    userinfo = result.get("userinfo") or {}
+    level = _safe_int(identity.get("level"))
+    expire_ts = _safe_int(userinfo.get("expire"))
+    if expire_ts > 10**12:      # 毫秒
+        expire_ts //= 1000
+    elif expire_ts <= 10**9:    # 无效/过早时间戳视为无到期信息
+        expire_ts = 0
+    if expire_ts <= 0:
+        expire_ts = _expire_from_identity(identity)
+    positive = [k for k in _VIP_EQUITY_TOP_FIELDS if _safe_int(result.get(k)) > 0]
+    positive += [k for k in _VIP_EQUITY_IDENTITY_FIELDS if _safe_int(identity.get(k)) > 0]
+    has_equity = bool(positive)
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    active = (expire_ts > now) if expire_ts > 0 else has_equity
+    if not active:
+        if level > 0:
+            logger.warning(
+                "QQ 会员资格判定为失效（疑似已过期）：等级残留 Lv.%d、"
+                "命中权益标志=%s、到期信息=0 或已过",
+                level, positive or "无",
+            )
+        return 0, 0
+    return (level if level > 0 else 1), expire_ts
 
 
 def _expire_from_identity(identity: dict) -> int:
