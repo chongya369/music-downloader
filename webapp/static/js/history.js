@@ -2,6 +2,10 @@
 
 let currentPage = 1;
 let currentSubTab = "tasks";
+let taskPage = 1;              // 下载任务当前页
+let taskPerPage = 50;          // 下载任务每页条数（与服务端默认一致）
+let _lastTaskFetchAt = 0;      // 上次成功拉取任务列表的时间（10s 兜底用）
+let _lastCountsKey = "";       // 上次任务计数快照（变化才重拉列表）
 
 // 子标签页切换
 document.querySelectorAll("#download-tabs .nav-link").forEach(el => {
@@ -12,10 +16,13 @@ document.querySelectorAll("#download-tabs .nav-link").forEach(el => {
         if (currentSubTab === "tasks") {
             tabTasks.style.display = "";
             tabHistory.style.display = "none";
+            // 任务页可见时提高全局状态轮询频率（唯一轮询器在 app.js）
+            setTaskStatusInterval(1000);
             loadTasks();
         } else {
             tabTasks.style.display = "none";
             tabHistory.style.display = "";
+            setTaskStatusInterval(2000);
             loadSongs(1);
         }
     });
@@ -57,21 +64,21 @@ const TASK_STATUS_META = {
     paused: { text: "已暂停", cls: "bg-secondary" },
 };
 
-// 更新任务项动态字段（状态徽章/错误信息/进度条/操作按钮）
-function updateTaskItem(el, t) {
-    const pct = t.progress || 0;
-    const meta = TASK_STATUS_META[t.status] || { text: t.status, cls: "bg-secondary" };
+// 任务项动态字段的定点绘制：每类字段各自缓存上次值，值未变不写 DOM。
+// 高频轮询下 DOM 写入是主要成本，且 className 写入会让该子树样式失效、
+// 触发整页样式重算与布局
+function paintTaskStatus(el, status) {
+    const cache = el._ts || (el._ts = {});
+    if (cache.status === status) return;
+    const meta = TASK_STATUS_META[status] || { text: status, cls: "bg-secondary" };
     const badge = el.querySelector(".task-status");
     badge.className = `badge task-status ${meta.cls}`;
     badge.textContent = meta.text;
-    el.querySelector(".task-error").innerHTML = t.error_msg
-        ? `<small class="text-warning d-block mb-1">${escapeHtml(t.error_msg)}</small>`
-        : "";
 
     // 暂停/继续按钮随状态切换。状态可能由「暂停全部」或另一个浏览器页签改变，
     // 故每次轮询都按服务端状态校正；仅在确实变化时改 DOM，避免轮询抖动
     const toggle = el.querySelector(".task-toggle");
-    const paused = t.status === "paused";
+    const paused = status === "paused";
     const action = paused ? "resume" : "pause";
     if (toggle.dataset.action !== action) {
         toggle.dataset.action = action;
@@ -81,10 +88,33 @@ function updateTaskItem(el, t) {
         toggle.classList.toggle("btn-outline-success", paused);
         toggle.classList.toggle("btn-outline-secondary", !paused);
     }
+    cache.status = status;
+}
 
+function paintTaskProgress(el, pct) {
+    const cache = el._ts || (el._ts = {});
+    if (cache.progress === pct) return;
     const bar = el.querySelector(".progress-bar");
     bar.style.width = pct + "%";
     bar.textContent = pct + "%";
+    cache.progress = pct;
+}
+
+function paintTaskError(el, msg) {
+    const text = msg || "";
+    const cache = el._ts || (el._ts = {});
+    if (cache.error === text) return;
+    el.querySelector(".task-error").innerHTML = text
+        ? `<small class="text-warning d-block mb-1">${escapeHtml(text)}</small>`
+        : "";
+    cache.error = text;
+}
+
+// 更新任务项全部动态字段（状态 → 错误 → 进度，各自值未变即跳过）
+function updateTaskItem(el, t) {
+    paintTaskStatus(el, t.status);
+    paintTaskError(el, t.error_msg);
+    paintTaskProgress(el, t.progress || 0);
 }
 
 // 请求进行中禁用该任务项的所有按钮，避免重复点击产生并发请求
@@ -93,57 +123,96 @@ function setTaskItemBusy(el, busy) {
     el.classList.toggle("opacity-50", busy);
 }
 
-// 加载任务列表（增量 DOM 更新：高频轮询下避免全量重建导致闪烁卡顿）
+// 徽章与批量按钮改用服务端聚合值（counts 恒为全量在途计数，不随分页/筛选变化）：
+//   徽章 = 三项之和；「暂停全部」可用 = pending + downloading > 0；
+//   「继续全部」可用 = paused > 0 或处于全局暂停态（便于清除全局标记）
+function applyTaskCounts(counts, pausedAll) {
+    const c = counts || {};
+    const pending = c.pending || 0;
+    const downloading = c.downloading || 0;
+    const paused = c.paused || 0;
+    document.getElementById("task-count-badge").textContent = pending + downloading + paused;
+    document.getElementById("btn-pause-all").disabled = (pending + downloading) === 0;
+    document.getElementById("btn-resume-all").disabled = !(paused > 0 || pausedAll);
+}
+
+// 计数快照键：用于判断「成员/状态是否变化」（新入队/完成/删除/暂停/继续都会改变它）
+function countsKey(counts) {
+    const c = counts || {};
+    return `${c.pending || 0}/${c.downloading || 0}/${c.paused || 0}`;
+}
+
+function renderTaskPagination(total, pages) {
+    renderPagination(document.getElementById("task-pagination"), total, pages,
+                     taskPage, p => loadTasks(p));
+}
+
+// 加载任务列表（分页 + 增量 DOM 更新）
+// 顺序一致性：后端按「下载中置顶 + created_at + pk」排序，任务状态变化会改变行序。
+// 增量更新从不移动已渲染元素，故先比对 pk 序列：不一致整页重建（最多 per_page 项，
+// 成本可忽略），一致时才逐项定点更新
 let _loadingTasks = false;
-async function loadTasks() {
-    if (_loadingTasks) return;  // 防重入：上一次请求未返回时跳过本轮
+let _reloadTasksAfter = false;   // 请求期间被丢弃的刷新请求（页码点击/每页条数/钳制）
+async function loadTasks(page) {
+    if (page) taskPage = page;
+    if (_loadingTasks) {         // 防重入：上一次请求未返回时记为待重拉，避免丢点击
+        _reloadTasksAfter = true;
+        return;
+    }
     _loadingTasks = true;
     try {
-        const data = await api("/api/tasks");
+        const params = new URLSearchParams({ page: taskPage, per_page: taskPerPage });
+        const data = await api("/api/tasks?" + params.toString());
+        _lastTaskFetchAt = Date.now();
+
         const tasks = data.data || [];
+        const total = data.total || 0;
+        const pages = data.pages || 0;
+
+        // 删掉末页唯一项后页码越界：回退到最后一页，由 finally 重拉
+        if (pages > 0 && taskPage > pages) {
+            taskPage = pages;
+            _reloadTasksAfter = true;
+            return;
+        }
+
+        applyTaskCounts(data.counts, data.paused_all);
+        _lastCountsKey = countsKey(data.counts);
+        renderTaskPagination(total, pages);
+
         const list = document.getElementById("task-list");
-        const countBadge = document.getElementById("task-count-badge");
-
-        countBadge.textContent = tasks.length;
-
-        // 全局按钮可用性：无"可暂停"任务时禁用暂停全部；有已暂停任务或
-        // 处于全局暂停态时启用继续全部（便于清除全局标记）
-        const hasRunnable = tasks.some(t => t.status !== "paused");
-        const hasPaused = tasks.some(t => t.status === "paused");
-        document.getElementById("btn-pause-all").disabled = !hasRunnable;
-        document.getElementById("btn-resume-all").disabled = !(hasPaused || data.paused_all);
-
         if (tasks.length === 0) {
             list.innerHTML = '<p class="text-muted text-center mb-0">暂无下载任务</p>';
             return;
         }
 
-        // 清掉空态占位符（p 标签不是任务项）
-        if (!list.querySelector(".task-item")) list.innerHTML = "";
+        const rendered = Array.from(list.querySelectorAll(".task-item"));
+        const sameOrder = rendered.length === tasks.length &&
+            rendered.every((el, i) => el.dataset.pk === String(tasks[i].pk));
 
-        // 已渲染任务项索引：pk -> 元素
-        const existing = new Map();
-        list.querySelectorAll(".task-item").forEach(el => existing.set(el.dataset.pk, el));
+        if (sameOrder) {
+            // 顺序未变：逐项定点更新（值未变的字段不写 DOM）
+            rendered.forEach((el, i) => updateTaskItem(el, tasks[i]));
+            return;
+        }
 
-        // 移除已结束（消失）的任务项
-        const keep = new Set(tasks.map(t => String(t.pk)));
-        existing.forEach((el, pk) => {
-            if (!keep.has(pk)) el.remove();
-        });
-
-        // 更新已有项 / 追加新项（保持后端返回顺序）
+        // 顺序变化（下载中置顶 / 新增 / 删除）：整页重建，最多 per_page 项
+        const frag = document.createDocumentFragment();
         tasks.forEach(t => {
-            let el = existing.get(String(t.pk));
-            if (!el) {
-                el = buildTaskItem(t);
-                list.appendChild(el);
-            }
+            const el = buildTaskItem(t);
             updateTaskItem(el, t);
+            frag.appendChild(el);
         });
+        list.innerHTML = "";
+        list.appendChild(frag);
     } catch (e) {
         console.error("加载任务失败:", e);
     } finally {
         _loadingTasks = false;
+        if (_reloadTasksAfter) {
+            _reloadTasksAfter = false;
+            loadTasks();
+        }
     }
 }
 
@@ -180,7 +249,7 @@ async function loadSongs(page = 1) {
 
         if (!list || list.length === 0) {
             tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted">无记录</td></tr>';
-            renderPagination(0, 1);
+            renderPagination(document.getElementById("pagination"), 0, 1, 1, p => loadSongs(p));
             return;
         }
 
@@ -243,20 +312,27 @@ async function loadSongs(page = 1) {
             `;
         }).join("");
 
-        renderPagination(data.total, data.pages);
+        renderPagination(document.getElementById("pagination"), data.total, data.pages,
+                         currentPage, p => loadSongs(p));
         bindSongEvents();
     } catch (e) {
         showToast(e.message, "错误");
     }
 }
 
-function renderPagination(total, pages) {
-    const el = document.getElementById("pagination");
-    if (pages <= 1) {
+// 通用分页控件（历史列表与任务列表共用）
+//   el     —— 容器 <ul>
+//   total  —— 记录总数（0 时直接清空，即使 pages 被算成 1）
+//   pages  —— 总页数（≤1 不渲染）
+//   cur    —— 当前页
+//   onPage —— 点击页码的回调；用 data-page + 容器级事件委托传递（内联
+//             onclick 无法携带函数引用，且共用控件不能写死某个加载函数）
+function renderPagination(el, total, pages, cur, onPage) {
+    if (!el) return;
+    if (!total || pages <= 1) {
         el.innerHTML = "";
         return;
     }
-    const cur = currentPage;
     // 收集待渲染的分页项：{ p, label, type }
     //   type: "num" 可点击页码 | "prev"/"next" 上下页 | "gap" 省略号
     const items = [];
@@ -291,8 +367,21 @@ function renderPagination(total, pages) {
             return `<li class="page-item disabled"><span class="page-link">${it.label}</span></li>`;
         }
         const active = it.p === cur ? "active" : "";
-        return `<li class="page-item ${active}"><a class="page-link" href="#" onclick="loadSongs(${it.p});return false;">${it.label}</a></li>`;
+        return `<li class="page-item ${active}"><a class="page-link" href="#" data-page="${it.p}">${it.label}</a></li>`;
     }).join("");
+
+    // 事件委托只绑定一次；回调随每次渲染更新（两个列表各用自己的容器，互不影响）
+    el._onPage = onPage;
+    if (!el._pagerBound) {
+        el._pagerBound = true;
+        el.addEventListener("click", e => {
+            const a = e.target.closest("a[data-page]");
+            if (!a) return;
+            e.preventDefault();
+            const p = parseInt(a.dataset.page, 10);
+            if (!Number.isNaN(p) && typeof el._onPage === "function") el._onPage(p);
+        });
+    }
 }
 
 function bindSongEvents() {
@@ -469,14 +558,48 @@ document.getElementById("btn-resume-all").addEventListener("click", async functi
     }
 });
 
-// 初始化
-loadTasks();
-loadSongs();
+// 每页条数变更：回到第 1 页重拉
+document.getElementById("task-perpage").addEventListener("change", function() {
+    taskPerPage = parseInt(this.value, 10) || 50;
+    loadTasks(1);
+});
 
-// 每 0.5 秒刷新任务（仅在任务标签页时；增量更新避免闪烁）
-setInterval(() => {
-    if (document.hidden) return;   // 页面在后台时不发无谓请求
-    if (currentSubTab === "tasks") {
-        loadTasks();
+// ============================================================
+// 事件驱动的任务列表刷新（订阅 app.js 的唯一轮询器）
+// ============================================================
+// 每轮轻量状态只做两件事：①按 downloading.pk 定点改进度（不重拉列表）；
+// ②counts 变化时重拉当前页。不改变 counts 的字段变化（如小时限额挂起时
+// status 保持 pending 但写入 error_msg）由 10s 兜底覆盖。
+document.addEventListener("deen:taskstatus", e => {
+    const d = e.detail || {};
+
+    // 徽章/批量按钮在两个子标签下都可见，始终更新
+    applyTaskCounts(d.counts, d.paused_all);
+
+    // ① 定点进度：仅当前页存在该任务时写，且值未变不写 DOM
+    if (d.downloading) {
+        const el = document.querySelector(
+            `#task-list .task-item[data-pk="${d.downloading.pk}"]`);
+        if (el) {
+            paintTaskStatus(el, "downloading");
+            paintTaskProgress(el, d.downloading.progress || 0);
+        }
     }
-}, 500);
+
+    if (currentSubTab !== "tasks") return;   // 列表不可见时不重拉
+
+    // ② counts 变化 → 成员/状态必有变化，重拉当前页
+    const key = countsKey(d.counts);
+    if (key !== _lastCountsKey) {
+        _lastCountsKey = key;
+        loadTasks();
+        return;
+    }
+    // ③ 兜底：counts 未变但可能有个别字段变化，最多 10s 校正一次
+    if (Date.now() - _lastTaskFetchAt >= 10000) loadTasks();
+});
+
+// 初始化：任务列表立即加载；下载历史懒加载（首次切到历史标签再 loadSongs，
+// 省掉首屏 2 个请求）。任务子标签默认可见，故轮询间隔直接设为 1s。
+loadTasks();
+setTaskStatusInterval(1000);

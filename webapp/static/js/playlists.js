@@ -156,10 +156,17 @@ function bindPlaylistEvents() {
             this.disabled = true;
             this.innerHTML = '<span class="loading-spinner"></span>';
             try {
-                const data = await api(`/api/sync/${id}`, { method: "POST" });
+                // 同步含上游分页 + 逐首去重，15s 默认预算不足（服务端不会因中止
+                // 而停止）；放宽到 3 分钟覆盖常见规模，超时文案另行改写
+                const data = await api(`/api/sync/${id}`, { method: "POST", timeout: 180000 });
                 showToast(data.msg, "同步结果");
             } catch (e) {
-                showToast(e.message, "错误");
+                if (isTimeoutError(e)) {
+                    // 事实层：服务端同步不受客户端中止影响，仍在后台执行
+                    showToast("同步仍在后台执行，请稍后刷新查看结果", "同步进行中");
+                } else {
+                    showToast(e.message, "错误");
+                }
             } finally {
                 this.disabled = false;
                 this.innerHTML = '<i class="bi bi-arrow-repeat"></i> 同步';
@@ -332,17 +339,26 @@ document.getElementById("btn-search-download-all").addEventListener("click", asy
     btn.disabled = true;
     btn.innerHTML = '<span class="loading-spinner"></span> 下载中...';
     try {
+        // 服务端逐首建连入队，耗时随页内曲目数增长：放宽到 3 分钟，
+        // 与歌单同步入口取值一致（默认 15s 会在服务端仍在执行时误报超时）
         const data = await api("/api/discover/search-download", {
             method: "POST",
             body: JSON.stringify({ keyword: kw, limit, offset, platform }),
+            timeout: 180000,
         });
         showToast(data.msg, "下载结果");
         // 下载后刷新当前页状态（等刷新结束，避免按钮文案与忙碌态错位）
         await loadSearchResults();
     } catch (e) {
-        showToast(e.message, "错误");
+        if (isTimeoutError(e)) {
+            // 事实层：客户端中止不影响服务端，任务仍在后台入队
+            showToast("下载仍在后台执行，请稍后刷新查看结果", "下载中");
+        } else {
+            showToast(e.message, "错误");
+        }
     } finally {
         // 成功/失败都要恢复文案：否则会一直停在 spinner + 「下载中...」
+        // 超时同样走这里：本按钮是页面级动作（可翻页复用），须恢复可用
         btn.innerHTML = '<i class="bi bi-cloud-arrow-down"></i> 全部下载';
         btn.disabled = _searchBusy;   // 刷新仍在途时保持禁用
     }
@@ -528,15 +544,25 @@ function bindAlbumDownload(platform) {
                 const data = await api("/api/discover/album-download", {
                     method: "POST",
                     body: JSON.stringify({ album_id: albumId, album_name: albumName, platform }),
+                    timeout: 180000,
                 });
                 showToast(data.msg, "专辑下载");
                 this.className = "btn btn-sm btn-secondary btn-dl-album";
                 this.innerHTML = '<i class="bi bi-check2"></i> 已入队';
                 this.disabled = true;
             } catch (e) {
-                showToast(e.message, "错误");
-                this.disabled = false;
-                this.innerHTML = originalHtml;
+                if (isTimeoutError(e)) {
+                    // 超时 ≠ 失败：服务端仍在入队，故与成功分支同一终态——
+                    // 保持禁用并显示「后台处理中」（刷新页面即恢复）
+                    showToast("下载仍在后台执行，请稍后刷新查看结果", "下载中");
+                    this.className = "btn btn-sm btn-secondary btn-dl-album";
+                    this.innerHTML = "后台处理中";
+                    this.disabled = true;
+                } else {
+                    showToast(e.message, "错误");
+                    this.disabled = false;
+                    this.innerHTML = originalHtml;
+                }
             }
         });
     });

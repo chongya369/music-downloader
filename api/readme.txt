@@ -42,12 +42,14 @@ api/ 目录说明
 三、酷狗音乐（KuGouMusicApi）
 ------------------------------------------------
   对应 GitHub 项目：
-      https://github.com/Lines98/KuGouMusicApi
+      https://github.com/MakcRe/KuGouMusicApi
 
   Windows x64:   kugou_api_win.exe
   Linux   x64:   kugou_api_linux
 
-  内置版本为项目内置预编译包（已与 v1.5.1 兼容）；升级时下载同名文件覆盖。
+  内置版本取自上述项目 Releases v1.6.3（2026-10-27）。
+  注意：上游资产名为 app_win.exe / app_linux，下载后须重命名为上表文件名
+  再覆盖本目录（上游另有 linux_arm64 / macos 资产，本项目未内置）。
 
 ------------------------------------------------
 注意

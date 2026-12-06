@@ -13,7 +13,8 @@
 - GET    /api/songs               分页查询下载历史
 - DELETE /api/songs/<pk>          删除记录（?delete_file=1 删文件并级联删除所有关联记录）
 - POST   /api/retry               重试失败歌曲（支持单首/全部，可带 platform 限定平台）
-- GET    /api/tasks               获取当前活跃任务进度
+- GET    /api/tasks               分页获取在途任务（?page&per_page&status，默认 50/页，上限 200）
+- GET    /api/tasks/status        轻量在途状态（全站轮询专用：counts/has_active/paused_all/downloading）
 - POST   /api/tasks/<pk>/pause    暂停指定下载任务（保留 .part 断点）
 - POST   /api/tasks/<pk>/resume   继续指定下载任务（断点续传）
 - DELETE /api/tasks/<pk>          删除指定下载任务（中止传输并清理临时文件）
@@ -48,6 +49,7 @@ from flask import Blueprint, current_app, jsonify, request, Response, session
 
 from auth import current_user
 import models
+from task_manager import SyncBusyError
 from models import (
     ACTIVE_TASK_STATUSES,
     PLATFORMS,
@@ -519,12 +521,20 @@ def sync_playlist(pid: int):
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
     tm = _get_task_manager()
+    errors: list = []
     # 兜底为业务错误码：上游/解析层意外异常时前端能正常提示，而不是弹 HTML 报错页
     try:
-        count = tm.sync_playlist(pid)
+        count = tm.sync_playlist(pid, errors=errors)
+    except SyncBusyError:
+        # 互斥拒绝：前端按「稍后再试」提示，不再叠加第二个并发同步
+        return jsonify({"code": 1, "msg": "该歌单正在同步中，请稍后再试"})
     except Exception as e:
         logger.exception("同步歌单 %s 失败: %s", pid, e)
         return jsonify({"code": 1, "msg": f"同步失败: {e}"}), 200
+    if errors:
+        # 上游无响应/歌单不存在：不得再报「已加入 0 首新歌」的成功
+        name, reason = errors[0]
+        return jsonify({"code": 1, "msg": f"歌单「{name}」同步失败：{reason}"})
     return jsonify({"code": 0, "msg": f"已加入 {count} 首新歌到下载队列"})
 
 
@@ -532,11 +542,22 @@ def sync_playlist(pid: int):
 def sync_all():
     """同步所有已启用的歌单"""
     tm = _get_task_manager()
+    errors: list = []
+    skipped_busy: list = []
     try:
-        count = tm.sync_all()
+        count = tm.sync_all(errors=errors, skipped_busy=skipped_busy)
     except Exception as e:
         logger.exception("同步全部歌单失败: %s", e)
         return jsonify({"code": 1, "msg": f"同步失败: {e}"}), 200
+    if errors or skipped_busy:
+        # 部分失败仍按 code 1 返回，但保留已入队数量，避免把部分成功报成完全失败
+        parts = [f"已加入 {count} 首新歌"]
+        if errors:
+            names = "、".join(name for name, _reason in errors)
+            parts.append(f"{len(errors)} 个歌单失败：{names}")
+        if skipped_busy:
+            parts.append(f"{len(skipped_busy)} 个歌单正在同步中已跳过：{'、'.join(skipped_busy)}")
+        return jsonify({"code": 1, "msg": "；".join(parts)})
     return jsonify({"code": 0, "msg": f"已加入 {count} 首新歌到下载队列"})
 
 
@@ -556,7 +577,8 @@ def get_songs():
         status (可选: success/failed/skipped)
         keyword (可选: 搜索歌名/歌手)
     """
-    page = _safe_int(request.args.get("page", 1), 1, lo=1)
+    # page 上限同 /api/tasks：offset 超 int64 会让 sqlite3 抛 OverflowError
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=100000)
     per_page = _safe_int(request.args.get("per_page", 20), 20, lo=1, hi=500)
     status = request.args.get("status", "")
     keyword = request.args.get("keyword", "").strip()
@@ -800,19 +822,62 @@ def retry_failed():
 # ======================================================================
 @api_bp.route("/tasks")
 def get_tasks():
-    """获取当前活跃任务（pending + downloading + paused）
+    """分页获取在途任务（pending + downloading + paused）
 
-    额外返回两个全局标志：
-        paused_all: 是否处于「暂停全部」状态
-        has_active: 是否存在未暂停的在途任务（驱动导航栏"下载中/空闲"指示器，
-                    避免全部暂停时恒显"下载中"）
+    参数：
+        page (默认 1)
+        per_page (默认 50，上限 200)
+        status (可选: pending/downloading/paused；非法值 400)
+
+    响应：
+        data     当前页任务（含 account_name），排序为「下载中置顶 + created_at + pk」
+        total    过滤后的记录数；pages / page / per_page 为分页元信息
+        counts   全量在途状态计数（**不随 status 筛选变化**），驱动徽章与批量按钮
+        paused_all / has_active  全局标志（保留字段，前端与既有测试依赖）
     """
+    # page 必须设上限：offset = (page-1)*per_page 超过 int64 时 sqlite3 抛
+    # OverflowError（表现为 500 HTML 页，破坏 JSON 契约）
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=100000)
+    per_page = _safe_int(request.args.get("per_page", 50), 50, lo=1, hi=200)
+    status = (request.args.get("status") or "").strip()
+    if status and status not in ACTIVE_TASK_STATUSES:
+        return jsonify({"code": 1,
+                        "msg": f"无效的 status 参数: {status}"
+                               f"（可选: pending/downloading/paused）"}), 400
+
+    total, counts, rows = models.query_active_tasks_page(page, per_page, status or None)
     tm = _get_task_manager()
+    pages = (total + per_page - 1) // per_page if total else 0
     return jsonify({
         "code": 0,
-        "data": tm.get_active_tasks(),
+        "data": rows,
+        "total": total,
+        "pages": pages,
+        "page": page,
+        "per_page": per_page,
+        "counts": counts,
         "paused_all": tm.is_globally_paused(),
-        "has_active": tm.has_active_task(),
+        # 与 has_runnable_task 等价，但取自同一读快照：少一次建连，且与 counts 自洽
+        "has_active": (counts["pending"] + counts["downloading"]) > 0,
+    })
+
+
+@api_bp.route("/tasks/status")
+def get_tasks_status():
+    """轻量在途状态（全站轮询专用）
+
+    响应体与在途任务数 N 无关（≤1KB），整个请求只建 2 个连接：
+    before_request 的 get_user + get_active_task_summary。
+    paused_all 取内存态，不建连。
+    """
+    tm = _get_task_manager()
+    counts, has_active, downloading = tm.get_task_summary()
+    return jsonify({
+        "code": 0,
+        "has_active": has_active,
+        "paused_all": tm.is_globally_paused(),
+        "counts": counts,
+        "downloading": downloading,
     })
 
 

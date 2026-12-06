@@ -674,6 +674,15 @@ def _in_clause(n: int) -> str:
     return ", ".join("?" * n) if n else "NULL"
 
 
+# 单条 IN (...) 的绑定变量上限：旧版 SQLite 为 999，取 500 作为安全余量
+# （歌单 limit_count 上限 9999，批量查询会自动拆成多批）
+_IN_BATCH = 500
+
+# find_task_song_ids_in 的「不限歌单」哨兵：与 playlist_id=None（搜索/专辑命名
+# 空间，语义为 playlist_id IS NULL）区分，二者不可混用
+_ANY_PLAYLIST = object()
+
+
 # ======================================================================
 # accounts
 # ======================================================================
@@ -836,6 +845,35 @@ def get_success_song(sid: str, platform: str) -> Song | None:
             (str(sid), platform),
         ).fetchone()
     return _row_to(Song, row) if row else None
+
+
+def _song_success_ids(conn: sqlite3.Connection, sids: list[str],
+                      platform: str) -> set[str]:
+    """find_success_song_ids_in 的取数实现（按 _IN_BATCH 分批）"""
+    out: set[str] = set()
+    for i in range(0, len(sids), _IN_BATCH):
+        chunk = sids[i:i + _IN_BATCH]
+        sql = ("SELECT id FROM songs "
+               f"WHERE platform = ? AND status = 'success' AND id IN ({_in_clause(len(chunk))})")
+        out.update(r["id"] for r in conn.execute(sql, [platform, *chunk]).fetchall())
+    return out
+
+
+def find_success_song_ids_in(sids: Iterable[str], platform: str,
+                             conn: sqlite3.Connection | None = None) -> set[str]:
+    """批量取「已成功下载」的歌曲 id 集合（get_success_song 的批量化等价物）
+
+    歌单同步按首歌调用 get_success_song 会为每首新建一次连接（N+1），本函数
+    用单连接 + IN 分批一次取回，语义与逐首查询完全一致（同样只看 songs 表
+    status='success' 的记录）。空输入返回空集合，不建连。
+    """
+    ids = [str(s) for s in sids if s]
+    if not ids:
+        return set()
+    if conn is not None:
+        return _song_success_ids(conn, ids, platform)
+    with db_conn() as c:
+        return _song_success_ids(c, ids, platform)
 
 
 def list_failed_songs(platform: str | None = None,
@@ -1036,6 +1074,56 @@ def find_task(sid: str, platform: str, playlist_id: int | None = None,
     return _row_to(DownloadTask, row) if row else None
 
 
+def find_task_song_ids_in(sids: Iterable[str], platform: str,
+                          statuses: Iterable[str] | None = None,
+                          playlist_id=_ANY_PLAYLIST,
+                          conn: sqlite3.Connection | None = None) -> set[str]:
+    """批量取命中条件的 song_id 集合（find_task / find_active_task 的批量化）
+
+    Args:
+        sids: 待查 song_id 清单（空输入返回空集合，不建连）
+        platform: 平台标识
+        statuses: 限定状态（None 表示任意状态）
+        playlist_id: 默认哨兵 _ANY_PLAYLIST = 不限歌单；显式 None 表示
+            playlist_id IS NULL（搜索/专辑命名空间）；整数表示指定歌单
+
+    语义与逐首 find_task 一致，用单连接 + IN 分批一次取回，避免 N+1 建连。
+    一首歌可在同一歌单有多条任务记录，故 SELECT DISTINCT。
+    """
+    ids = [str(s) for s in sids if s]
+    if not ids:
+        return set()
+    st = tuple(statuses) if statuses else ()
+    extra_where: list[str] = []
+    extra_params: list = []
+    if st:
+        extra_where.append(f"status IN ({_in_clause(len(st))})")
+        extra_params.extend(st)
+    if playlist_id is not _ANY_PLAYLIST:
+        if playlist_id is None:
+            extra_where.append("playlist_id IS NULL")
+        else:
+            extra_where.append("playlist_id = ?")
+            extra_params.append(playlist_id)
+
+    def _collect(c: sqlite3.Connection) -> set[str]:
+        out: set[str] = set()
+        for i in range(0, len(ids), _IN_BATCH):
+            chunk = ids[i:i + _IN_BATCH]
+            where = ["platform = ?", f"song_id IN ({_in_clause(len(chunk))})"]
+            where.extend(extra_where)
+            sql = ("SELECT DISTINCT song_id FROM download_tasks WHERE "
+                   + " AND ".join(where))
+            out.update(r["song_id"] for r in
+                       c.execute(sql, [platform, *chunk, *extra_params]).fetchall())
+        return out
+
+    if conn is not None:
+        return _collect(conn)
+    with db_conn() as c:
+        return _collect(c)
+
+
 def count_tasks(status: str | None = None) -> int:
     sql = "SELECT COUNT(*) FROM download_tasks"
     params: list = []
@@ -1048,11 +1136,64 @@ def count_tasks(status: str | None = None) -> int:
 
 
 def has_runnable_task() -> bool:
-    """是否存在未暂停的在途任务（导航栏「下载中/空闲」指示器）"""
+    """是否存在未暂停的在途任务（导航栏「下载中/空闲」指示器）
+
+    .. deprecated::
+       运行时权威入口为 get_active_task_summary（/api/tasks/status 的 has_active
+       由同一快照的计数推导）；本函数现仅被
+       .workbuddy/probes/probe_tasks_list_cost.py 作为性能对照基准调用，
+       产品代码不再调用。刻意不委托给 get_active_task_summary——那会改变
+       探针所测量的对象。
+    """
     sql = (f"SELECT 1 FROM download_tasks WHERE status IN "
            f"({_in_clause(len(RUNNABLE_TASK_STATUSES))}) LIMIT 1")
     with db_conn() as conn:
         return conn.execute(sql, RUNNABLE_TASK_STATUSES).fetchone() is not None
+
+
+def get_active_task_summary() -> tuple[dict, bool, dict | None]:
+    """在途任务聚合（单连接单快照）：状态计数 + 是否可运行 + 当前下载中任务
+
+    供轻量状态接口 /api/tasks/status 使用：响应体 O(1)，与在途任务数 N 无关。
+    has_active 语义与 has_runnable_task 完全一致（存在 pending/downloading 即
+    True），由同一快照的计数推导，省掉一次查询与一次建连。
+
+    downloading 固定取 pk 最小的一行：单 worker 下通常 ≤1 行，异常数据（手工
+    改库/历史残留）可能多行，用 ORDER BY pk LIMIT 1 明确「只报一个」的语义。
+    """
+    counts = {s: 0 for s in ACTIVE_TASK_STATUSES}
+    downloading = None
+    with db_conn() as conn:
+        conn.execute("BEGIN DEFERRED")          # 计数与 downloading 行同一读快照
+        try:
+            rows = conn.execute(
+                f"SELECT status, COUNT(*) AS n FROM download_tasks "
+                f"WHERE status IN ({_in_clause(len(ACTIVE_TASK_STATUSES))}) "
+                f"GROUP BY status",
+                ACTIVE_TASK_STATUSES,
+            ).fetchall()
+            for r in rows:
+                if r["status"] in counts:
+                    counts[r["status"]] = _to_int(r["n"], 0)
+            row = conn.execute(
+                f'SELECT {_select_list(_TASK_COLS)} FROM download_tasks '
+                f"WHERE status = 'downloading' ORDER BY pk LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                t = _row_to(DownloadTask, row)
+                downloading = {
+                    "pk": t.pk,
+                    "progress": t.progress,
+                    "song_name": t.song_name,
+                    "artists": t.artists,
+                }
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    # 与 has_runnable_task 等价：pending/downloading 任一非空即可运行
+    has_active = (counts["pending"] + counts["downloading"]) > 0
+    return counts, has_active, downloading
 
 
 def insert_task(conn: sqlite3.Connection, task: DownloadTask) -> int:
@@ -1230,8 +1371,80 @@ def query_history_page(mapped_status: str | None, keyword: str,
     return total, rows
 
 
+def query_active_tasks_page(page: int, per_page: int,
+                            status: str | None = None) -> tuple[int, dict, list[dict]]:
+    """在途任务分页（状态计数与 SELECT 处于同一读快照）
+
+    返回值语义：
+        total  —— **过滤后**的记录数（status 为空即全部在途数）
+        counts —— **始终为全量在途状态计数**（GROUP BY status，不带 status 过滤），
+                  供前端徽章与「暂停全部/继续全部」可用性判断，不随筛选变化
+        rows   —— 当前页（已 to_dict，含 account_name，与
+                  list_active_tasks_with_account 同形）
+
+    排序：downloading 置顶，其余按 created_at；末尾一律补 pk 作确定性
+    tie-breaker —— created_at 精度虽到微秒，仍可能相同（批量入队），缺 pk 时
+    OFFSET 分页会跨页重复/漏项。page/per_page 由调用方钳制。
+
+    ⚠️ 索引提示：本查询是 status IN (...) + ORDER BY 形态，复合索引
+    (status, created_at) 对它**无效**（EXPLAIN 仍是 USE TEMP B-TREE FOR ORDER
+    BY，实测见 .workbuddy/probes/probe_tasks_list_cost.py）。只有「按单一状态
+    等值 + ORDER BY created_at」才吃得到该索引，故不要为这条 SQL 盲目加索引。
+    """
+    where = [f"t.status IN ({_in_clause(len(ACTIVE_TASK_STATUSES))})"]
+    params: list = list(ACTIVE_TASK_STATUSES)
+    if status:
+        where.append("t.status = ?")
+        params.append(status)
+    cond = " WHERE " + " AND ".join(where)
+    # 列清单先在 f-string 外算好：f-string 表达式内不可用反斜杠、也不可复用外层引号
+    # （Python 3.11 语法限制；飞牛/CI 的 Debian 12 以 python3.11 打包，违反即静默丢失模块）。
+    # 须生成 t."col"（带表前缀），不能用 _select_list（它会把整项引成 "t.col"）。
+    _cols = ", ".join('t."' + c + '"' for c in _TASK_COLS)
+    with db_conn() as conn:
+        conn.execute("BEGIN DEFERRED")          # 让计数与 SELECT 处于同一读快照
+        try:
+            counts = {s: 0 for s in ACTIVE_TASK_STATUSES}
+            for r in conn.execute(
+                f"SELECT status, COUNT(*) AS n FROM download_tasks "
+                f"WHERE status IN ({_in_clause(len(ACTIVE_TASK_STATUSES))}) "
+                f"GROUP BY status",
+                ACTIVE_TASK_STATUSES,
+            ).fetchall():
+                if r["status"] in counts:
+                    counts[r["status"]] = _to_int(r["n"], 0)
+            rows = conn.execute(
+                f"SELECT {_cols}, a.name AS account_name FROM download_tasks t "
+                f"LEFT JOIN accounts a ON t.account_id = a.id" + cond +
+                " ORDER BY CASE t.status WHEN 'downloading' THEN 0 ELSE 1 END,"
+                " t.created_at, t.pk LIMIT ? OFFSET ?",
+                params + [per_page, (page - 1) * per_page],
+            ).fetchall()
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    # total 直接由 counts 推导，不再单发 COUNT(*)：
+    #   - 无筛选：过滤条件与 counts 的 WHERE 完全相同 ⇒ total = 三项之和
+    #   - 有筛选：counts[status] 就是该状态的精确行数（WHERE status IN (...) AND
+    #     status = ? 与 WHERE status = ? 等价）
+    # 省掉一次全量扫描（N=20,000 时约 2.7ms），且 total 与 counts 必然自洽。
+    total = counts.get(status, 0) if status else sum(counts.values())
+    out = []
+    for r in rows:
+        d = _row_to(DownloadTask, r).to_dict()
+        d["account_name"] = r["account_name"]
+        out.append(d)
+    return total, counts, out
+
+
 def list_active_tasks_with_account() -> list[dict]:
-    """在途任务 + 账号名（一次 LEFT JOIN，替代原循环内 N+1 查询）"""
+    """在途任务 + 账号名（一次 LEFT JOIN，替代原循环内 N+1 查询）
+
+    .. deprecated::
+       路由不再调用（/api/tasks 已改分页，见 query_active_tasks_page；
+       轻量状态见 get_active_task_summary）。保留仅供测试/脚本使用。
+    """
     # 列清单先在 f-string 外算好：f-string 表达式内不可用反斜杠、也不可复用外层引号
     # （Python 3.11 语法限制；飞牛/CI 的 Debian 12 以 python3.11 打包，违反即静默丢失模块）。
     # 注意须生成 t."col"（带表前缀），不能用 _select_list（它会把整项引成 "t.col"）。

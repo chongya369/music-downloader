@@ -22,10 +22,16 @@ document.getElementById("btn-sync-all").addEventListener("click", async function
     btn.disabled = true;
     btn.innerHTML = '<span class="loading-spinner"></span> 同步中...';
     try {
-        const data = await api("/api/sync-all", { method: "POST" });
+        // 同步全部为「歌单数 × 上游页数」的串行耗时，15s 默认预算不足；
+        // 放宽到 3 分钟后仍超时，按「后台继续执行」提示（服务端不会中止）
+        const data = await api("/api/sync-all", { method: "POST", timeout: 180000 });
         showToast(data.msg, "同步结果");
     } catch (e) {
-        showToast(e.message, "错误");
+        if (isTimeoutError(e)) {
+            showToast("同步仍在后台执行，请稍后刷新查看结果", "同步进行中");
+        } else {
+            showToast(e.message, "错误");
+        }
     } finally {
         btn.disabled = false;
         btn.innerHTML = '<i class="bi bi-cloud-arrow-down"></i> 立即同步';

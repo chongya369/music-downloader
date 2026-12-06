@@ -100,6 +100,10 @@ Desktop.ini
 !api/*.exe
 # api 目录运行时生成的临时缓存，不入库
 api/.kugou_gcid_cache.json
+# 酷狗设备指纹（dfid）落盘缓存，属运行时状态，不入库
+api/.kugou_dfid.json
+# 二进制手工覆盖时误建的目录（如 Windows「新建文件夹」），不入库
+api/新建文件夹/
 # api 运行时生成的数据目录（凭证明文/设备信息，不入库）
 api/web/
 

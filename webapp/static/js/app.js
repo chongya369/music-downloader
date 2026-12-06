@@ -9,6 +9,14 @@ function showToast(msg, title = "提示") {
     toast.show();
 }
 
+// 中止（AbortController）统一文案：调用方靠它区分「超时」与真实网络/业务错误
+const API_TIMEOUT_MSG = "请求超时，请检查网络或服务状态";
+
+// 是否为 api() 的超时中止（而非上游/业务错误）；同步类长请求据此改写提示
+function isTimeoutError(e) {
+    return !!e && e.message === API_TIMEOUT_MSG;
+}
+
 // API 请求封装（默认 15 秒超时，401 自动跳转登录；options.timeout 可覆盖）
 async function api(url, options = {}) {
     // 统一网关模式拼接前缀（window.APP_BASE 由 base.html 注入；普通模式为空串）
@@ -59,7 +67,7 @@ async function api(url, options = {}) {
         return data;
     } catch (e) {
         if (e.name === "AbortError") {
-            throw new Error("请求超时，请检查网络或服务状态");
+            throw new Error(API_TIMEOUT_MSG);
         }
         throw e;
     } finally {
@@ -122,33 +130,52 @@ function updateSyncIndicator(active) {
 }
 
 // ============================================================
-// 全局下载状态轮询（所有页面通用）
+// 全局下载状态轮询（所有页面通用，全站唯一的 /api/tasks/status 轮询器）
 // ============================================================
-// 任何页面都会显示导航栏的"下载中/空闲"指示器，
-// 因此轮询放在全局 app.js 中，而不是只在 dashboard.js 里。
+// 任何页面都会显示导航栏的"下载中/空闲"指示器，因此轮询放在全局 app.js 中。
+// 只请求轻量状态接口（响应体与在途任务数无关），结果同时以 deen:taskstatus
+// 事件广播给订阅者（history.js 的「下载任务」页），避免两个轮询器并发请求。
+let _taskStatusTimer = null;
+let _taskStatusInterval = 2000;
+let _refreshingTaskStatus = false;
+
 async function refreshGlobalTaskStatus() {
+    if (_refreshingTaskStatus) return;   // 防重入：服务端慢时请求不堆积
+    _refreshingTaskStatus = true;
     try {
-        const data = await api("/api/tasks");
+        const data = await api("/api/tasks/status");
         // 用服务端 has_active（存在未被暂停的在途任务）而非任务数量：
         // 「暂停全部」后任务仍在列表中，按数量判断会让导航栏恒显"下载中"，
         // 与用户刚点下的暂停语义冲突。判定逻辑放服务端可避免与后端语义漂移
         updateSyncIndicator(!!data.has_active);
+        document.dispatchEvent(new CustomEvent("deen:taskstatus", { detail: data }));
     } catch (e) {
         // 静默失败：指示器是辅助信息，不应弹错提示
         console.error("刷新任务状态失败:", e);
+    } finally {
+        _refreshingTaskStatus = false;
     }
+}
+
+// 调整轮询间隔（任务子标签可见时 1s，其余页面 2s）。全站只保留这一个
+// /api/tasks/status 轮询器；同值重复调用不重建，避免无谓的定时器抖动
+function setTaskStatusInterval(ms) {
+    const next = (typeof ms === "number" && ms > 0) ? ms : 2000;
+    if (_taskStatusTimer !== null && next === _taskStatusInterval) return;
+    _taskStatusInterval = next;
+    if (_taskStatusTimer !== null) clearInterval(_taskStatusTimer);
+    _taskStatusTimer = setInterval(() => {
+        if (document.hidden) return;     // 页面在后台时不发无谓请求
+        refreshGlobalTaskStatus();
+    }, _taskStatusInterval);
 }
 
 // DOM 就绪后启动轮询（兼容已加载完和未加载完两种情况）
 function startGlobalStatusPolling() {
     // 立即刷新一次，避免页面初始的"加载中..."停留过久
     refreshGlobalTaskStatus();
-    // 每 2 秒刷新一次（与原 dashboard.js 间隔一致）；
-    // 页面在后台时不发无谓请求，切回前台下一轮自动恢复
-    setInterval(() => {
-        if (document.hidden) return;
-        refreshGlobalTaskStatus();
-    }, 2000);
+    // 页面脚本（history.js）可能已按子标签设过间隔，此时不覆盖
+    if (_taskStatusTimer === null) setTaskStatusInterval(2000);
 }
 
 if (document.readyState === "loading") {

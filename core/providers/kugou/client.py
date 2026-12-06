@@ -136,6 +136,60 @@ _DFID_STALE_CODE = 152
 _dfid_cache: dict[str, str] = {}
 _dfid_lock = threading.Lock()
 
+# dfid 落盘回退（0.8.3）：内存缓存随 Web 重启清空，若此时 /register/dev
+# 上游不可用（出网被拦/风控），全部酷狗请求都会卡在取 dfid 处失败。
+# 上次注册成功的 dfid 落盘保存（api/.kugou_dfid.json，与 gcid 缓存同目录），
+# 注册失败时回退使用；上游判 152 时连落盘值一并废弃。
+# 落盘键：自定义服务用其地址，内置服务固定 __builtin__（内置端口会漂移，
+# 不能拿 base_url 当键）。
+_dfid_disk: dict[str, str] = {}
+_dfid_disk_loaded = False
+_DFID_DISK_BUILTIN = "__builtin__"
+
+
+def _dfid_disk_file() -> "object":
+    """dfid 落盘文件（api/ 目录，与二进制同级）"""
+    return bridge.get_bridge(auto_start=False).bin_dir / ".kugou_dfid.json"
+
+
+def _dfid_disk_key(custom_base_url: str) -> str:
+    """dfid 落盘键：自定义服务用其地址，内置服务固定键"""
+    return custom_base_url or _DFID_DISK_BUILTIN
+
+
+def _load_dfid_disk() -> None:
+    """首次使用时从磁盘加载（调用方须持有 _dfid_lock；进程内只加载一次）"""
+    global _dfid_disk_loaded
+    if _dfid_disk_loaded:
+        return
+    _dfid_disk_loaded = True
+    try:
+        f = _dfid_disk_file()
+        if f.exists():
+            raw = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    v = str(v or "").strip()
+                    if k and v:
+                        _dfid_disk[str(k)] = v
+    except (OSError, ValueError) as e:
+        # 复位以便下次重试：一次瞬时 IO 错误不应让进程内恒 miss
+        _dfid_disk_loaded = False
+        logger.warning("加载酷狗 dfid 落盘缓存失败（忽略）: %s", e)
+
+
+def _save_dfid_disk() -> None:
+    """把 dfid 落盘映射写回磁盘（调用方须持有 _dfid_lock；写失败仅告警）"""
+    try:
+        f = _dfid_disk_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_dfid_disk, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(f)
+    except OSError as e:
+        logger.warning("保存酷狗 dfid 落盘缓存失败（不影响本次业务）: %s", e)
+
+
 # 模块级歌曲缓存（公开数据，非账号数据，不违反工厂语义）：
 # {album_audio_id: {"hashes": {档位: hash}, "meta": SongMeta, "name": str,
 #                   "artists": str, "album": str, "duration_ms": int, "ts": float}}
@@ -399,34 +453,93 @@ class KuGouClient:
     # ------------------------------------------------------------------
     # dfid 设备指纹管理（接口文档 §4）
     # ------------------------------------------------------------------
+    def _dfid_store_key(self) -> str:
+        """dfid 落盘键（自定义服务用其地址，内置服务固定键）"""
+        return _dfid_disk_key(self._custom_base_url)
+
+    @staticmethod
+    def _dfid_failure_detail(data: dict) -> str:
+        """把 /register/dev 无 dfid 的响应压成摘要（不含 cookie/token）
+
+        本地 kugou-api 在上游失败时仍返回 JSON：网络异常为 {status:0,msg}、
+        业务失败为 status=0 或 error_code 非 0、服务未就绪为 data 空对象，
+        原文案一律是「响应无 dfid」无法区分，故摘出关键字段。
+        """
+        parts = []
+        for k in ("status", "error_code", "errcode"):
+            v = data.get(k)
+            if v not in (None, ""):
+                parts.append(f"{k}={v}")
+        msg = data.get("error_msg")
+        if not msg:
+            msg = data.get("msg")
+        if msg and not isinstance(msg, str):
+            msg = repr(msg)
+        msg = str(msg or "").strip()
+        if msg:
+            parts.append(f"msg={msg[:120]}")
+        parts.append("data=" + ("空" if not data.get("data") else "无dfid"))
+        return ", ".join(parts)
+
     def _register_dfid(self) -> str:
-        """调 /register/dev 注册设备，返回 dfid"""
+        """调 /register/dev 注册设备，返回 dfid；失败抛 RuntimeError（含响应摘要）"""
         url = f"{self.base_url}/register/dev"
         try:
             resp = self.session.get(url, timeout=15)
             data = resp.json()
         except (requests.RequestException, ValueError) as e:
             raise RuntimeError(f"酷狗API设备注册失败: {e}") from e
+        # 返回点单点归一为 dict（与 _request 同款）：合法但非对象的 JSON
+        # 会让下方 data.get 抛 AttributeError
+        if not isinstance(data, dict):
+            logger.warning("/register/dev 返回非对象 JSON: %s", type(data).__name__)
+            data = {}
         dfid = (data.get("data") or {}).get("dfid")
         if not dfid:
-            raise RuntimeError("酷狗API设备注册失败（响应无 dfid）")
+            detail = self._dfid_failure_detail(data)
+            logger.warning("酷狗设备注册无 dfid（HTTP %s）: %s", resp.status_code, detail)
+            raise RuntimeError(f"酷狗API设备注册失败（响应无 dfid: {detail}）")
         return str(dfid)
 
     def _ensure_dfid(self) -> str:
-        """获取 dfid（按 base_url 分桶缓存，miss 时注册）"""
+        """获取 dfid（按 base_url 分桶缓存，miss 时注册）
+
+        注册失败时回退上次注册成功的落盘值（跨 Web 重启存活），并同样写入
+        内存缓存：回退值若已失效，上游返回 152 时经 _invalidate_dfid 连落盘
+        值一并废弃、下次请求重新注册；无落盘值才向上抛出。
+        """
         key = self.base_url
         with _dfid_lock:
             dfid = _dfid_cache.get(key)
             if dfid:
                 return dfid
-            dfid = self._register_dfid()
+            try:
+                dfid = self._register_dfid()
+            except RuntimeError as e:
+                _load_dfid_disk()
+                dfid = _dfid_disk.get(self._dfid_store_key())
+                if not dfid:
+                    raise
+                logger.warning("酷狗设备注册失败，回退上次落盘 dfid: %s", e)
+            else:
+                store_key = self._dfid_store_key()
+                if _dfid_disk.get(store_key) != dfid:
+                    _load_dfid_disk()
+                    _dfid_disk[store_key] = dfid
+                    _save_dfid_disk()
             _dfid_cache[key] = dfid
             return dfid
 
     def _invalidate_dfid(self) -> None:
-        """废弃缓存的 dfid（遇到 152 时调用，下次请求重新注册）"""
+        """废弃缓存的 dfid（遇到 152 时调用，下次请求重新注册）
+
+        落盘值一并清除：被上游判 152 的 dfid 不能再作为注册失败时的回退值。
+        """
         with _dfid_lock:
             _dfid_cache.pop(self.base_url, None)
+            _load_dfid_disk()
+            if _dfid_disk.pop(self._dfid_store_key(), None) is not None:
+                _save_dfid_disk()
 
     def _build_cookie(self) -> str:
         """合并登录 Cookie 与 dfid（服务端对客户端已提供的 dfid 不覆盖）
