@@ -277,7 +277,7 @@ async function loadSongs(page = 1) {
             const actions = [];
             let statusCell;
             if (s.status === "failed") {
-                const reason = s.error_msg || "未知原因";
+                const reason = s.error_msg || "未记录原因（历史记录）";
                 statusCell = `<button class="badge btn btn-danger btn-show-fail"
                     data-name="${escapeHtml(s.name)}"
                     data-artists="${escapeHtml(s.artists)}"

@@ -118,20 +118,42 @@ class MusicProvider(ABC):
         - client 内部降级（url_info["level"] 与请求档不一致，如 QQ/酷狗
           目标档失败自动落 128）时：保留该结果为兜底，继续沿链试中间档，
           音质优先；若内部已降到链尾档则直接返回
+        - 诊断 ``err_fatal`` 为真时立即终止降档（接口/鉴权级失败，降档无意义）；
+          为假时（如 QQ 104004 VKey、104013 设备受限、该档无直链）继续降档，
+          末档结果仍携带 err_kind 交上层分类
         - code == -110（网易云无音源语义）立即终止：降档也无音源
         - 全链失败返回末档结果与 level
+
+        返回的 url_info 附 ``fallback_trace``：逐档诊断列表
+        ``[{level, err_kind, err_fatal}]``（仅记有诊断的档位；单档时为空），
+        供上层取首个 fatal 作主因并生成降档轨迹。
         """
         chain = self.quality_chain(level)
         order = self.QUALITY_ORDER
         last: dict = {}
         best: dict = {}
         best_level = level
+        trace: list[dict] = []
+
+        def _done(info: dict, lv: str) -> tuple[dict, str]:
+            """回填生效档并挂诊断轨迹（所有返回路径共用）"""
+            info["level"] = lv
+            if trace:
+                info["fallback_trace"] = trace
+            return info, lv
+
         for i, cand in enumerate(chain):
             lst = self.get_song_urls([song_id], level=cand)
             info = lst[0] if lst else {}
             last = info
-            # 接口/鉴权级失败：降档无意义，终止降档（上层据此换账号）
-            if info.get("err"):
+            err_kind = str(info.get("err_kind") or "")
+            err_fatal = bool(info.get("err_fatal", True))
+            if info.get("err") or err_kind:
+                trace.append({"level": cand, "err_kind": err_kind,
+                              "err_fatal": err_fatal})
+            # 接口/鉴权级失败且 fatal：降档无意义，终止降档（上层据此换账号）；
+            # 非 fatal 落到下方 continue，继续试更低档
+            if (info.get("err") or err_kind) and err_fatal:
                 break
             # 无音源：与档位无关，终止降级
             if info.get("code") == -110 and not (info.get("err") or ""):
@@ -143,20 +165,16 @@ class MusicProvider(ABC):
                 continue
             act = str(info.get("level") or cand)
             if act == cand:
-                info["level"] = act
-                return info, act
+                return _done(info, act)
             if i + 1 < len(chain) and _rank_of(order, act) > _rank_of(order, chain[i + 1]):
                 # 内部降级跳过了中间档（如 flac 失败直接落 128），先记兜底继续
                 best, best_level = info, act
                 continue
             # 已降到链尾 / 无更优中间档可试
-            info["level"] = act
-            return info, act
+            return _done(info, act)
         if best:
-            best["level"] = best_level
-            return best, best_level
-        last["level"] = level
-        return last, level
+            return _done(best, best_level)
+        return _done(last, level)
 
 
 # ------------------------------------------------------------------
@@ -182,7 +200,14 @@ class MusicProvider(ABC):
 #     "is_trial": bool,         # 是否为试听片段
 #     "level": str,             # 实际生效音质档（内部降级时与请求档不同；可选）
 #     "code": int,              # 平台原始状态码（网易云 data[].code；可选）
-#     "err": str,               # 取流失败诊断（url=None 时非空；可选）
+#     "err": str,               # 取流失败诊断原文（url=None 时非空；可选）
+#                               #   0.8.5 起仅用于日志与向后兼容，不再作为分类依据
+#     "err_kind": str,          # 失败原因码 reason_code（分类唯一依据；可选）
+#                               #   取值 = webapp/failure_reasons.ReasonCode
+#     "err_fatal": bool,        # 该诊断是否终止音质降档（缺省 True；可选）
+#                               #   缺省 True 保证仅输出 err 的旧 provider 行为不变
+#     "fallback_trace": list,   # 逐档诊断轨迹（仅 get_song_url_with_fallback 附加）
+#                               #   每项 {level, err_kind, err_fatal}；非空表示多档尝试
 # }
 
 # SongMeta: 歌曲元数据

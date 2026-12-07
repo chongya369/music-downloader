@@ -15,6 +15,34 @@ def _to_int(value) -> int:
         return 0
 
 
+def _diagnose(item: dict) -> tuple[str, bool]:
+    """单曲诊断 → (reason_code, err_fatal)
+
+    取值同 ``webapp/failure_reasons.ReasonCode``（core 不反向依赖 webapp，
+    两侧一致性由 test_failure_reasons 断言）：
+    - 接口级失败（err=api:...）        → fetch.api_error（终止降档，换号）
+    - code=-110                        → fetch.no_source（终态，不换号）
+    - code=-105                        → fetch.paid_only（终态，不换号）
+    - freeTrialInfo 非空               → fetch.trial_only（继续降档）
+    其余（url 为空且无上述信号）        → 不在此处定码，由上层落 fetch.no_url
+    """
+    err = str(item.get("err") or "")
+    if err.startswith("api:"):
+        return "fetch.api_error", True
+    try:
+        code = item.get("code")
+        code_int = None if code is None or isinstance(code, bool) else int(code)
+    except (TypeError, ValueError):
+        code_int = None
+    if code_int == -110:
+        return "fetch.no_source", True
+    if code_int == -105:
+        return "fetch.paid_only", True
+    if item.get("freeTrialInfo"):
+        return "fetch.trial_only", False
+    return "", True
+
+
 def transform_song_urls(raw_list: list[dict], song_ids: list[str]) -> list[dict]:
     """将网易云 /song/url/v1 返回转换为 UrlInfo 列表
 
@@ -31,6 +59,7 @@ def transform_song_urls(raw_list: list[dict], song_ids: list[str]) -> list[dict]
         if not isinstance(item, dict):
             continue
         sid = str(item.get("id") or "")
+        err_kind, err_fatal = _diagnose(item)
         mapping[sid] = {
             "url": item.get("url"),
             "ext": str(item.get("type") or "mp3").lower(),
@@ -41,6 +70,10 @@ def transform_song_urls(raw_list: list[dict], song_ids: list[str]) -> list[dict]
             "fee": item.get("fee"),
             "level": item.get("level"),
             "err": item.get("err") or "",
+            # 结构化诊断（0.8.5）：err_kind 是分类唯一依据，
+            # err_fatal=False 表示该诊断不终止音质降档
+            "err_kind": err_kind,
+            "err_fatal": err_fatal,
         }
 
     # 按 song_ids 顺序重排，缺项填空结构
@@ -56,6 +89,9 @@ def transform_song_urls(raw_list: list[dict], song_ids: list[str]) -> list[dict]
             "fee": None,
             "level": None,
             "err": "response missing",
+            # 上游缺该曲目条目：降档同样缺，不终止降档
+            "err_kind": "fetch.response_missing",
+            "err_fatal": False,
         }))
     return result
 

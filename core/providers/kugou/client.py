@@ -865,7 +865,9 @@ class KuGouClient:
 
         Returns:
             UrlInfo 列表，与 song_ids 顺序对齐：
-            [{"url": str|None, "ext": str, "size": int|None, "is_trial": False}]
+            [{"url": str|None, "ext": str, "size": int|None, "is_trial": False,
+              "err": str, "err_kind": str, "err_fatal": bool}]
+              # err_kind 为 reason_code（分类依据），err 仅供日志
         """
         quality = QUALITY_LEVEL.get(level, "128")
         out = []
@@ -882,9 +884,12 @@ class KuGouClient:
         """请求 v5 /song/url 取流（登录态专用，返回真实高音质）
 
         响应为扁平结构（顶层 status/extName/bitRate/fileSize/url[]），
-        归一化为 {"ok", "url", "ext", "size", "bitrate", "err"}。
+        归一化为 {"ok", "url", "ext", "size", "bitrate", "err", "kind"}。
         匿名（仅 dfid）时 status=2 连 128 都拒绝，勿在匿名路径调用。
         bust_cache：CDN 链接带时间戳目录，绕过服务端 2 分钟缓存。
+
+        kind 为统一 reason_code（见 webapp/failure_reasons.ReasonCode）：
+        status≠1=权限拒绝（no_right）/空响应=api_error/无 url=empty_response。
         """
         body = self._request("/song/url",
                              {"hash": hash_, "album_audio_id": sid,
@@ -892,16 +897,21 @@ class KuGouClient:
                              bust_cache=True)
         if not isinstance(body, dict) or not body:
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "bitrate": 0, "err": "取流响应异常"}
+                    "bitrate": 0, "err": "取流响应异常",
+                    "kind": "fetch.api_error"}
         if body.get("status") != 1:
             return {"ok": False, "url": None, "ext": "", "size": None,
                     "bitrate": 0,
                     "err": f"取流失败(status={body.get('status')},"
-                           f"error_code={body.get('error_code')})"}
+                           f"error_code={body.get('error_code')})",
+                    "kind": "fetch.no_right",
+                    # 上游业务码（常见 None）：供文案携带码值，缺失时按 R3 说明
+                    "code": body.get("error_code")}
         urls = body.get("url") or []
         if not urls:
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "bitrate": 0, "err": "响应无url"}
+                    "bitrate": 0, "err": "响应无url",
+                    "kind": "fetch.empty_response"}
         try:
             size = int(body.get("fileSize") or 0) or None
         except (TypeError, ValueError):
@@ -912,7 +922,7 @@ class KuGouClient:
             bitrate = 0
         return {"ok": True, "url": urls[0],
                 "ext": body.get("extName") or "mp3", "size": size,
-                "bitrate": bitrate, "err": ""}
+                "bitrate": bitrate, "err": "", "kind": ""}
 
     def _request_url_v6(self, hash_: str, sid: str) -> dict:
         """请求 v6 /song/url/new 取流（匿名兜底，固定 128 mp3）
@@ -920,6 +930,9 @@ class KuGouClient:
         响应嵌套 data[0].info（_errno/extname/bitrate/filesize/tracker_url），
         归一化同 _request_url_v5。登录态下该端点对部分 VIP 账号一律
         降级 128（实测任何传参组合均无法拿到高音质），仅作兜底。
+
+        kind：_errno=6（音频不存在，VIP 歌无有效凭证时常见）=no_source；
+        其余非 0=api_error。
         """
         body = self._request("/song/url/new",
                              {"hash": hash_, "album_audio_id": sid},
@@ -927,26 +940,35 @@ class KuGouClient:
         items = body.get("data") or []
         item = items[0] if items else {}
         if item.get("_errno") != 0:
+            errno = item.get("_errno")
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "err": f"取流失败(_errno={item.get('_errno')})"}
+                    "err": f"取流失败(_errno={errno})",
+                    "kind": "fetch.no_source" if errno == 6 else "fetch.api_error",
+                    "code": errno}
         info = item.get("info") or {}
         urls = info.get("tracker_url") or []
         if not urls:
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "err": "响应无tracker_url"}
+                    "err": "响应无tracker_url", "kind": "fetch.empty_response"}
         try:
             size = int(info.get("filesize") or 0) or None
         except (TypeError, ValueError):
             size = None
         return {"ok": True, "url": urls[0],
-                "ext": info.get("extname") or "mp3", "size": size, "err": ""}
+                "ext": info.get("extname") or "mp3", "size": size,
+                "err": "", "kind": ""}
 
     def _get_one_url(self, sid: str, quality: str) -> dict:
-        # err 字段携带失败诊断（url=None 时非空），供上层区分
-        # 「登录态失效/鉴权失败」与「真无版权」，避免笼统报"无版权或需VIP"
-        def _empty(err: str = "") -> dict:
-            return {"url": None, "ext": "mp3", "size": None,
-                    "is_trial": False, "err": err}
+        # err 字段携带失败诊断（url=None 时非空），供日志区分
+        # 「登录态失效/鉴权失败」与「真无版权」；err_kind 为分类唯一依据
+        def _empty(err: str = "", kind: str = "", code=None) -> dict:
+            item = {"url": None, "ext": "mp3", "size": None,
+                    "is_trial": False, "err": err,
+                    "err_kind": kind, "err_fatal": True}
+            if code is not None:
+                # 上游原始状态码（v6 _errno），供 api_error 文案携带码值
+                item["code"] = code
+            return item
         logged_in = self._is_logged_in()
         # 匿名态高音质档会被服务端强制降级 128（实测任意档位 hash 匿名均返回
         # _errno=0 且 quality/extname 恒为 128/mp3），直接用 128 hash 结果相同
@@ -957,13 +979,13 @@ class KuGouClient:
         chain = _kugou_chain_from(target) if logged_in else ["128"]
         entry = self._ensure_song(sid, need_levels=set(chain) if logged_in else {"128"})
         if not entry:
-            return _empty("元数据或hash获取失败")
+            return _empty("元数据或hash获取失败", "fetch.hash_missing")
         hashes = entry.get("hashes") or {}
 
         if not logged_in:
             hash_ = hashes.get("128")
             if not hash_:
-                return _empty("无可用音质hash")
+                return _empty("无可用音质hash", "fetch.hash_missing")
             item = self._request_url_v6(hash_, sid)
             actual = "128"
         else:
@@ -971,9 +993,9 @@ class KuGouClient:
             # 只尝试 hash 存在的档位；每档失败记 warning 便于排查静默降级
             chain = [q for q in chain if hashes.get(q)]
             if not chain:
-                return _empty("无可用音质hash")
+                return _empty("无可用音质hash", "fetch.hash_missing")
             actual = chain[-1]
-            item = {"ok": False, "err": ""}
+            item = {"ok": False, "err": "", "kind": ""}
             for q in chain:
                 item = self._request_url_v5(hashes[q], sid, q)
                 if item.get("ok"):
@@ -991,7 +1013,8 @@ class KuGouClient:
         if not item.get("ok"):
             # v5 err 含 status/error_code，v6 err 含 _errno（6=音频不存在，
             # VIP 歌无有效登录凭证时常见，即凭证缺 vip_token/vip_type 或 token 失效）
-            return _empty(item.get("err") or "取流失败")
+            return _empty(item.get("err") or "取流失败", item.get("kind") or "",
+                          item.get("code"))
         return {
             "url": item["url"],
             "ext": item.get("ext") or "mp3",
@@ -1000,6 +1023,8 @@ class KuGouClient:
             # 实际生效档回填（降级路径 actual 已回写为 "128"）
             "level": _LEVEL_BY_QUALITY.get(actual, "standard"),
             "err": "",
+            "err_kind": "",
+            "err_fatal": True,
         }
 
     # ------------------------------------------------------------------

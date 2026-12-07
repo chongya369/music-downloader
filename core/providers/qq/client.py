@@ -86,10 +86,47 @@ def _url_err_text(code: int) -> str:
     非 0 码由上层（task_manager）拼成「取流失败[...]」，用于区分
     「无权限」「登录态异常」「设备受限」与「真无音源」——此前非 0 码
     被丢弃，QQ 非会员下 VIP 歌只能提示笼统的「无可用音源」。
+
+    0.8.5 起该文案仅用于日志与向后兼容，分类改读 ``err_kind``。
     """
     if code == _URL_RESULT_OK:
         return ""
     return _URL_RESULT_ERR_TEXT.get(code, f"取链失败(result={code})")
+
+
+# result 码 -> 统一失败原因码（取值同 webapp/failure_reasons.ReasonCode；
+# core 不反向依赖 webapp，此处写字面量，两侧一致性由 test_failure_reasons 断言）
+_URL_RESULT_KIND = {
+    104003: "fetch.no_right",
+    104004: "fetch.vkey",
+    104013: "fetch.device_limit",
+}
+# 终止降档的 result 码：无权限时降档同样拿不到链；104004（VKey）/104013
+# （设备受限）及未收录码属「本次档位/凭证问题」，继续降档仍有意义
+_URL_RESULT_FATAL = {104003}
+
+
+def _url_err_kind(code: int) -> str:
+    """结果码 -> reason_code（成功或 result=0 时由调用方另行判定）"""
+    return _URL_RESULT_KIND.get(code, "fetch.upstream_code")
+
+
+def _pay_hint(pay) -> str:
+    """曲目 pay 对象 -> 需单独购买判定提示；非付费曲目返回 ""（不判付费）
+
+    取流接口对「需单独购买」与「VIP 权益不足」同样返回 104003，区分信号
+    只在元数据 pay：price_track / price_album 为售价（单位：分）。
+    仅按售价判定，pay 缺失或全 0 一律不改判（防把下架/无版权误判成付费）。
+    """
+    if not isinstance(pay, dict):
+        return ""
+    track = _safe_int(pay.get("price_track"))
+    album = _safe_int(pay.get("price_album"))
+    if track > 0:
+        return f"单曲售价 {track / 100:.2f} 元"
+    if album > 0:
+        return f"数字专辑售价 {album / 100:.2f} 元"
+    return ""
 
 
 # 搜索类型（SearchType IntEnum）：0=歌曲 2=专辑
@@ -185,6 +222,9 @@ class QqClient:
         self._bridge = bridge.get_bridge()
         self._custom_base_url = custom_base_url.rstrip("/") if custom_base_url else ""
         self._euin = ""  # 网页 Cookie 自带的加密 uin，取昵称用（set_cookie 更新）
+        # 曲目付费属性缓存（mid -> pay 对象；{} 表示已查过但无 pay）：
+        # 仅 104003 失败曲需要，音质降档链上同曲第二次判定不再发请求
+        self._pay_cache: dict[str, dict] = {}
         self.session = requests.Session()
         # 显式关闭代理环境变量读取，避免本机 API 请求走代理
         self.session.trust_env = False
@@ -684,8 +724,12 @@ class QqClient:
         Returns:
             UrlInfo 列表，与 songmids 顺序对齐：
             [{"url": str|None, "ext": str, "size": None, "is_trial": False,
-              "level": str, "err": str}]   # level 为实际生效档（内部降级
-              128 时为 standard）；err 非空=接口/鉴权级失败原因（如无权限）
+              "level": str, "err": str, "err_kind": str, "err_fatal": bool,
+              "code": int|None, "pay_hint": str}]
+              # level 为实际生效档（内部降级 128 时为 standard）；
+              # err 为接口/鉴权级失败原因（日志用）；
+              # err_kind 为 reason_code（分类依据），err_fatal 决定是否终止降档；
+              # code 为上游 result 码；pay_hint 为需单独购买时的价格说明（可选）
         """
         quality = QUALITY_LEVEL.get(level, 12)
         play_url = self._fetch_play_url(songmids, quality)
@@ -719,10 +763,62 @@ class QqClient:
                 "is_trial": False,
                 "level": item_level,
                 # 失败原因（非空=接口/鉴权级失败，空串=无可用音源），
-                # 供 task_manager 生成「取流失败[...]」并据此换号
+                # 供 task_manager 日志留痕
                 "err": item.get("err") or "",
+                # 结构化诊断（0.8.5）：err_kind 是分类唯一依据；
+                # err_fatal=False 表示该诊断不终止音质降档（缺省 True）
+                "err_kind": item.get("err_kind") or "",
+                "err_fatal": item.get("err_fatal", True),
+                # 上游 result 码：文案需携带具体码值（如 104003）
+                "code": item.get("code"),
             })
+
+        # 付费单曲细化：取流响应只有 mid/filename/purl/vkey/ekey/result，
+        # 「需单独购买」与「VIP 权益不足」同为 104003，只能借曲目元数据的
+        # pay 区分（price_track/price_album>0 = 需单独购买）。仅对 104003
+        # 失败项补查，成功曲目零额外请求；同批合并为一次 query_song。
+        pending = [str(m) for m, o in zip(songmids, out)
+                   if o.get("err_kind") == "fetch.no_right"]
+        if pending:
+            pays = self._fetch_pay_map(pending)
+            for m, o in zip(songmids, out):
+                if o.get("err_kind") != "fetch.no_right":
+                    continue
+                hint = _pay_hint(pays.get(str(m)))
+                if hint:
+                    # 需单独购买：会员权益不覆盖，换号同样拿不到 → 终态
+                    o["err_kind"] = "fetch.paid_only"
+                    o["err_fatal"] = True
+                    o["pay_hint"] = hint
         return out
+
+    def _fetch_pay_map(self, songmids: list[str]) -> dict:
+        """批量取曲目 pay 对象（/song/query_song），返回 {mid: pay}
+
+        仅在「104003 且未取到直链」时调用，用于区分「需单独购买」与
+        「VIP 权益不足」。查询失败只记日志并返回已取到的部分（调用方据此
+        不改判），不得影响主流程。结果进实例缓存，避免降档链重复查询。
+        """
+        todo = [str(m) for m in songmids if str(m) not in self._pay_cache]
+        for i in range(0, len(todo), _DETAIL_BATCH_SIZE):
+            batch = todo[i:i + _DETAIL_BATCH_SIZE]
+            try:
+                result = self._request("/song/query_song", body={
+                    "query_info": [{"mid": m} for m in batch],
+                }, timeout=10)
+            except Exception as e:      # 连接失败时 _request 抛 RuntimeError
+                logger.warning("QQ 曲目付费属性查询失败（忽略，按原诊断处理）: %s", e)
+                continue
+            for t in (result.get("tracks") or []):
+                if not isinstance(t, dict):
+                    continue
+                mid = str(t.get("mid") or "")
+                if not mid:
+                    continue
+                pay = t.get("pay")
+                self._pay_cache[mid] = pay if isinstance(pay, dict) else {}
+        return {str(m): self._pay_cache[str(m)] for m in songmids
+                if str(m) in self._pay_cache}
 
     def _get_cdn_base(self) -> str:
         """取 CDN 域名（/song/get_cdn_dispatch，公开接口服务端缓存 60s）
@@ -734,7 +830,7 @@ class QqClient:
         return sip[0] if sip else "http://aqqmusic.tc.qq.com/"
 
     def _fetch_play_url(self, songmids: list[str], quality: int) -> dict:
-        """批量取播放链接，返回 {mid: {url, err}}
+        """批量取播放链接，返回 {mid: {url, err, err_kind, err_fatal}}
 
         result=0 且 purl 非空视为成功；其余（104003 无权限/104004 vkey
         失败/104013 设备受限/purl 空）视为取链失败，url=None。
@@ -755,11 +851,24 @@ class QqClient:
             purl = it.get("purl") or ""
             code = _safe_int(it.get("result"))
             ok = code == _URL_RESULT_OK and purl
+            if ok:
+                err, kind, fatal = "", "", False
+            elif code == _URL_RESULT_OK:
+                # result=0 但 purl 为空：真无可用链接（非接口/鉴权失败），
+                # 该档无链不终止降档
+                err, kind, fatal = "", "fetch.no_url", False
+            else:
+                # 非 0 码携带具体原因：err 供日志，err_kind 供分类
+                err = _url_err_text(code)
+                kind = _url_err_kind(code)
+                fatal = code in _URL_RESULT_FATAL
             out[mid] = {
                 "url": (cdn + purl) if ok else None,
-                # 非 0 码携带具体原因，供上层区分无权限/登录态/设备受限；
-                # result=0 但 purl 为空属「真无可用链接」，err 留空
-                "err": _url_err_text(code),
+                "err": err,
+                "err_kind": kind,
+                "err_fatal": fatal,
+                # result 码随条目带出：文案需显示具体码值（如 104003）
+                "code": code,
             }
         return out
 

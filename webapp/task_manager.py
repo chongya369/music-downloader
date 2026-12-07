@@ -42,13 +42,19 @@ from models import (
 from core.downloader import (
     DownloadAborted,
     Downloader,
-    SizeMismatchError,
     build_filename,
     sanitize_filename,
 )
 from core.metadata import write_tags
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
+from failure_reasons import (
+    ReasonCode,
+    TERMINAL_REASONS,
+    classify_fetch,
+    classify_transfer,
+    render,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,22 +120,17 @@ def _safe_int(value, default: int) -> int:
         return default
 
 
-def _describe_download_failure(downloader, tried_n: int) -> str:
-    """downloader.download() 返回 None 时的失败文案
+def _describe_download_failure(downloader, tried_n: int) -> tuple[str, str]:
+    """downloader.download() 返回 None 时的 (reason_code, 失败文案)
 
     download() 重试耗尽只返回 None，末次原因在 downloader.last_error。
-    大小不足单独归类：酷狗对非 VIP 账号的 VIP 歌会返回「声称完整
-    fileSize、实际仅 60 秒试听」的直链且 is_trial 恒为 False，只能在
-    下载阶段靠大小校验发现。其余失败把末次错误附在固定前缀之后。
+    分类与文案统一由 ``failure_reasons`` 生成（方案 0.8.5）：
+    大小不足、HTTP 状态、超时、连接中断、本地写入等各自成码，
+    本地写入（transfer.local_io）为终态，调用方据此不换号。
     """
-    suffix = f"（已尝试 {tried_n} 个账号）"
     err = getattr(downloader, "last_error", None)   # 旧打桩对象无此属性
-    if isinstance(err, SizeMismatchError):
-        return f"试听片段或音源不完整（常见原因：会员未生效或权益不足）{suffix}"
-    detail = str(err or "").strip()
-    if detail:
-        return f"下载失败（重试耗尽）[{detail}]{suffix}"
-    return f"下载失败（重试耗尽）{suffix}"
+    code, detail = classify_transfer(err)
+    return code, render(code, detail, tried_n=tried_n)
 
 
 def _fetch_meta_with_retry(client, sid: str, write_lyric: bool, retries: int = 1):
@@ -422,6 +423,10 @@ class TaskManager:
         # 撞同一歌单时才互斥）。_sync_locks_guard 只保护字典本身的并发创建。
         self._sync_locks_guard = threading.Lock()
         self._sync_locks: dict[tuple[str, int], threading.Lock] = {}
+        # 当前任务所处阶段（schedule/fetch/meta/transfer），仅单 worker 线程读写；
+        # 阶段边界在 _process_task/_download_with_account 内更新，
+        # worker 兜底失败文案据此给出「阶段」而不外显 None（B19）
+        self._cur_stage: str = "internal"
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -1164,6 +1169,9 @@ class TaskManager:
                 pk = self._task_queue.get(timeout=1)
             except queue.Empty:
                 continue
+            # 阶段默认值：_process_task 内会按边界改写；异常发生在阶段更新
+            # 之前时按 internal 归因，避免沿用上一个任务的阶段（B19）
+            self._cur_stage = "internal"
             try:
                 self._process_task(pk)
             except DownloadAborted:
@@ -1172,11 +1180,16 @@ class TaskManager:
                 # _mark_failed_by_pk，把 paused 任务错误地改写为 failed
                 logger.info("任务 %s 已被用户中止", pk)
             except Exception as e:
-                logger.exception("处理任务 %s 异常: %s", pk, e)
+                logger.exception("处理任务 %s 时中断: %s", pk, e)
+                stage = self._cur_stage or "internal"
                 try:
-                    self._mark_failed_by_pk(pk, f"处理异常: {e}")
+                    self._mark_failed_by_pk(
+                        pk,
+                        render(ReasonCode.INTERNAL_UNEXPECTED,
+                               {"stage": stage, "type": type(e).__name__}),
+                    )
                 except Exception:
-                    logger.exception("标记任务 %s 失败状态时再次异常", pk)
+                    logger.exception("标记任务 %s 失败状态时再次出错", pk)
             finally:
                 self._task_queue.task_done()
 
@@ -1236,6 +1249,8 @@ class TaskManager:
 
     def _process_task(self, task_pk: int) -> None:
         """处理单个下载任务（支持多账号）"""
+        # 阶段 1/4：调度（选号/额度判定，尚未进入取流）
+        self._cur_stage = "schedule"
         task = models.get_task(task_pk)
         if not task:
             # 任务行已消失（已被删除）：丢弃本 pk 的残留中止登记。必须清理：
@@ -1311,12 +1326,13 @@ class TaskManager:
                 # ② 有月额度未满账号但小时限额满 → 等待恢复后自动继续
                 # ③ 其余（无账号/月额度满且无小时限满账号）→ 失败
                 if not self._account_selector.any_monthly_available(platform=platform):
-                    self._mark_failed_by_pk(task_pk, "全部账号月额度已满，请跨月后重试或调整账号额度配置")
+                    self._mark_failed_by_pk(task_pk, render(ReasonCode.ACC_MONTHLY_FULL))
                     return
                 if self._account_selector.all_hourly_limited(platform=platform):
                     self._wait_for_hourly_quota(task_pk, platform)
                     return
-                self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name, "无可用账号（全部达额度或未配置）", platform=platform)
+                self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
+                                  render(ReasonCode.ACC_NONE), platform=platform)
                 return
 
             if mode == "round_robin":
@@ -1365,7 +1381,7 @@ class TaskManager:
             with db_conn(write=True) as conn:
                 models.update_task(
                     conn, task_pk, status="pending", progress=0,
-                    error_msg="所有账号小时限额已满，等待恢复后自动继续",
+                    error_msg=render(ReasonCode.ACC_HOURLY_FULL),
                 )
 
         deadline = time.time() + _HOURLY_PAUSE_SECONDS
@@ -1452,6 +1468,8 @@ class TaskManager:
             return
 
         # 获取下载链接（quality_fallback 开启时沿音质链逐档回退，取实际生效档）
+        # 阶段 2/4：取流
+        self._cur_stage = "fetch"
         if quality_fallback:
             url_info, actual_level = client.get_song_url_with_fallback(str(sid), level)
         else:
@@ -1464,20 +1482,13 @@ class TaskManager:
         # 视同取流失败处理（换更高权益账号可能拿到完整音源）；
         # QQ/酷狗 is_trial 恒为 False，不受影响
         if not url or url_info.get("is_trial"):
-            # 失败原因分类（诊断字段经 _transform 透传）：
-            # err 非空=接口/鉴权级失败；code=-110=真无音源；is_trial=试听片段
-            err = url_info.get("err") or ""
-            code = url_info.get("code")
-            if err:
-                reason = f"取流失败[{err}]"
-            elif code == -110:
-                reason = "无音源（已下架或版权限制）"
-            elif url_info.get("is_trial"):
-                reason = "试听片段（会员未生效或权益不足）"
-            else:
-                reason = "无可用音源"
-            if code == -110 and not err:
-                # 无音源与账号/音质均无关：换号重试无意义，直接终态
+            # 分类依据为 provider 输出的 err_kind（err 仅日志），
+            # 轨迹取首个 fatal 作主因（多档失败、末档非 fatal 不覆盖）
+            reason_code, detail = classify_fetch(url_info)
+            reason = render(reason_code, detail, tried_n=len(tried),
+                            trace=url_info.get("fallback_trace"))
+            if reason_code in TERMINAL_REASONS:
+                # 无音源 / 需单独付费：与账号、音质均无关，换号重试无意义
                 self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
                                   reason, account_id=account.id, platform=account.platform)
                 return
@@ -1487,7 +1498,8 @@ class TaskManager:
                     account.id, prefer_non_vip, fee,
                     platform=account.platform or "netease", exclude=tried)
                 if next_acc and next_acc.id != account.id:
-                    logger.info("账号 %s 失败(%s)，切换到 %s 重试", account.name, reason, next_acc.name)
+                    logger.info("账号 %s 未取到直链(%s)，切换到 %s 重试",
+                                account.name, reason_code, next_acc.name)
                     self._download_with_account(task_pk, next_acc, sid, sname, artists, pl_id, pl_name,
                                                 level, write_meta, write_lyric, switch_on_fail=True,
                                                 prefer_non_vip=prefer_non_vip, fee=fee, tried=tried,
@@ -1495,7 +1507,7 @@ class TaskManager:
                                                 abort_check=abort_check)
                     return
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              f"{reason}（已尝试 {len(tried)} 个账号）", account_id=account.id, platform=account.platform)
+                              reason, account_id=account.id, platform=account.platform)
             return
 
         # 只有有 url 时才取扩展名和大小
@@ -1509,6 +1521,8 @@ class TaskManager:
             return
 
         # 获取歌曲详情与歌词（空结果瞬时重试兜底）
+        # 阶段 3/4：元数据
+        self._cur_stage = "meta"
         meta, lyric, tlyric = _fetch_meta_with_retry(client, str(sid), write_lyric)
         cover_url = meta.get("cover_url", "")
         album_name = meta.get("album", "")
@@ -1530,7 +1544,7 @@ class TaskManager:
         # 传 sname or "" / artists or ""：语义明确（真正的数据防御在 _mark_failed 入口归一）。
         if not (sname or "").strip():
             self._mark_failed(task_pk, sid, sname or "", artists or "",
-                              pl_id, pl_name, "上游返回值为空，下载失败",
+                              pl_id, pl_name, render(ReasonCode.META_EMPTY_TITLE),
                               account_id=account.id, platform=account.platform)
             return
 
@@ -1575,6 +1589,8 @@ class TaskManager:
                     )
 
         try:
+            # 阶段 4/4：传输
+            self._cur_stage = "transfer"
             outcome = downloader.download(
                 url=url,
                 sub_dir=primary_artist,
@@ -1589,9 +1605,14 @@ class TaskManager:
             self._consume_abort(task_pk, e.part_path)
             return
         except OSError as e:
-            logger.error("下载 %s - %s 时 [Errno %d]: %s", artists, sname, e.errno or 0, e)
+            # 本地写入/路径/权限/磁盘：终态（D4），本分支原本即不换号，
+            # 此处仅把文案并入统一分类
+            logger.error("下载 %s - %s 时本地写入未完成 [Errno %d]: %s",
+                         artists, sname, e.errno or 0, e)
+            code, detail = classify_transfer(e)
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              f"下载异常 [Errno {e.errno}]: {e}", account_id=account.id, platform=account.platform)
+                              render(code, detail), account_id=account.id,
+                              platform=account.platform)
             return
 
         path = outcome.path if outcome else None
@@ -1600,12 +1621,20 @@ class TaskManager:
         produced = outcome.produced if outcome else False
 
         if not path:
+            fail_code, reason = _describe_download_failure(downloader, len(tried))
+            if fail_code == ReasonCode.TRANSFER_LOCAL_IO:
+                # D4：本地写入/路径/权限/磁盘问题与账号无关，换号无意义
+                logger.warning("任务 %s 本地写入未完成，不切换账号: %s", task_pk, reason)
+                self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
+                                  reason, account_id=account.id, platform=account.platform)
+                return
             if switch_on_fail:
                 next_acc = self._account_selector.switch_to_next(
                     account.id, prefer_non_vip, fee,
                     platform=account.platform or "netease", exclude=tried)
                 if next_acc and next_acc.id != account.id:
-                    logger.info("账号 %s 下载失败，切换到 %s 重试", account.name, next_acc.name)
+                    logger.info("账号 %s 未完成传输(%s)，切换到 %s 重试",
+                                account.name, fail_code, next_acc.name)
                     self._download_with_account(task_pk, next_acc, sid, sname, artists, pl_id, pl_name,
                                                 level, write_meta, write_lyric, switch_on_fail=True,
                                                 prefer_non_vip=prefer_non_vip, fee=fee, tried=tried,
@@ -1613,8 +1642,7 @@ class TaskManager:
                                                 abort_check=abort_check)
                     return
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              _describe_download_failure(downloader, len(tried)),
-                              account_id=account.id, platform=account.platform)
+                              reason, account_id=account.id, platform=account.platform)
             return
 
         # 写入元数据
@@ -1624,24 +1652,38 @@ class TaskManager:
         # write_meta 单点门控，导致只勾「嵌入歌词」不勾「写入元数据」时歌词
         # 永远进不了文件；且 write_lyric 在落盘阶段从未被引用（它只作用于
         # _fetch_meta_with_retry 的取词门控）。
+        #
+        # D5（0.8.5）：write_tags 内部已吞异常且返回 False，用户此前零感知。
+        # 此处以返回值判定：写不进去时任务仍按成功收尾，但在任务行写提示
+        # （meta.tag_write 不是失败原因，不参与分类与换号）。防御性 try/except
+        # 防未来写入器改动或 mutagen 极端路径抛错，行为与返回 False 一致。
+        tag_hint = ""
         if write_meta or write_lyric:
-            write_tags(
-                path,
-                {
-                    "title": sname,
-                    "artist": artists,
-                    "album": album_name,
-                    "year": year,
-                    "cover_url": cover_url,
-                    "lyric": lyric,
-                    "tlyric": tlyric,
-                    "track_no": meta.get("track_no", 0),
-                    "disc_no": meta.get("disc_no", 0),
-                    "albumartist": meta.get("albumartist", ""),
-                },
-                write_lyric=write_lyric,
-                write_meta=write_meta,
-            )
+            try:
+                ok = write_tags(
+                    path,
+                    {
+                        "title": sname,
+                        "artist": artists,
+                        "album": album_name,
+                        "year": year,
+                        "cover_url": cover_url,
+                        "lyric": lyric,
+                        "tlyric": tlyric,
+                        "track_no": meta.get("track_no", 0),
+                        "disc_no": meta.get("disc_no", 0),
+                        "albumartist": meta.get("albumartist", ""),
+                    },
+                    write_lyric=write_lyric,
+                    write_meta=write_meta,
+                )
+            except Exception:
+                ok = False
+                logger.exception("写入标签时抛出异常（按未写入提示处理）: %s", path)
+            if ok is False:
+                tag_hint = render(ReasonCode.META_TAG_WRITE,
+                                  {"ext": path.suffix or ""})
+                logger.warning("标签未写入，任务仍按成功收尾: %s（%s）", path, tag_hint)
 
         # 标记成功（记录 account_id 用于额度统计）
         # 整段落在一个写事务内：删除竞态终检 → 删失败记录 → upsert → 更新任务行
@@ -1686,6 +1728,10 @@ class TaskManager:
             # 歌单任务原名可能是合并串），仅在不等时写，保持原条件
             task_fields: dict = {"status": "done", "progress": 100,
                                  "account_id": account.id}
+            # B18：标签未写入的提示只落在任务行（成功态附提示），
+            # songs.error_msg 保持空串，避免被当作失败记录
+            if tag_hint:
+                task_fields["error_msg"] = tag_hint
             cur_name = conn.execute("SELECT song_name FROM download_tasks WHERE pk = ?",
                                     (task_pk,)).fetchone()["song_name"]
             if cur_name != sname:
@@ -1788,7 +1834,7 @@ class TaskManager:
             self._clear_abort(pk)
             return False, f"任务当前状态（{task.status}）不可暂停"
         # progress 刻意保留：让用户看到任务停在哪里；
-        # error_msg 清空：原提示（如"小时限额已满，等待恢复后自动继续"）
+        # error_msg 清空：原提示（如「全部账号本小时下载额度已满，等待恢复后自动继续」）
         # 在暂停后已不成立，留着会误导
         with db_conn(write=True) as conn:
             models.update_task(conn, pk, status="paused", error_msg="")
