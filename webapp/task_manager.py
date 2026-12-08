@@ -1529,10 +1529,11 @@ class TaskManager:
         duration_ms = meta.get("duration_ms", 0)
         year = meta.get("year", "")
 
-        # 歌名权威化：详情接口的 title 是纯歌名（酷狗歌单上游 name 为
+        # 歌名权威化：详情接口的 title 是权威曲名（酷狗歌单上游 name 为
         # 「歌手 - 歌名」合并串，实测 /krm/audio 返回纯歌名），非空时
         # 覆盖任务记录——文件名/标签/Song 入库随之统一（零额外请求，
-        # 详情本来就要取封面；QQ 无单曲详情接口时 title 为空自然回退）
+        # 详情本来就要取封面；QQ 详情 title 经 _song_display_name 取完整
+        # 显示名（含「(伴奏)/(Live)」版本后缀），非空时同样覆盖任务记录）
         if (meta.get("title") or "").strip():
             sname = meta["title"].strip()
 
@@ -1552,7 +1553,7 @@ class TaskManager:
         # （三平台均含全部歌手；分隔符不统一：网易云/QQ 用 '/'，酷狗
         # 搜索链路用 '、'，故按 [/、] 拆分），取不到回退 meta.artist
         # （酷狗为 '、' 连接的全部歌手，同样拆第一个），再回退 群星
-        # （QQ 无单曲详情接口时 meta 为空占位，不回退会全落 群星/）
+        # （详情接口取不到歌手时 meta 为空占位，不回退会全落 群星/）
         _source_artists = artists or (meta.get("artist") or "")
         primary_artist = re.split(r"[/、]", _source_artists)[0].strip() \
             if _source_artists.strip() else ""

@@ -199,6 +199,49 @@ def _first_singer(singer) -> str:
     return ""
 
 
+_HTML_TAG = re.compile(r"<[^>]*>")
+
+
+# 版本后缀**仅接受括号类**起始分隔形态。803 条上游样本中带版本后缀的
+# 228 条全部为括号类；「-」「–」「—」「/」形态实测 0 例，保留它们只会让
+# 「舍得 - 李克勤」这类非版本文本被误采纳。上游若出现新形态，由
+# .workbuddy/probes/probe_qq_title_forms.py 回归发现后再加回。
+_VERSION_SEPS = ("(", "（", "[", "【", "〔")
+
+
+def _song_display_name(raw: dict) -> str:
+    """取 QQ 歌曲的完整显示名（含版本后缀）
+
+    QQ 同一首歌的不同版本（伴奏 / 和声伴奏 / 1.1x DJ / Live / 粤语）在
+    songInfo 与 query_song 里共享同一个 name（纯歌名），版本后缀只出现在
+    title（实测：name=舍得，title=舍得 (伴奏)）。优先取 name 会把多个版本
+    归一成同名，导致任务记录同名、落盘同路径被"已存在跳过"误判为成功。
+
+    取值规则（保守，不发明上游没给的文本）：
+    - title 为空 → name
+    - name 为空 → title
+    - 二者相等 → name
+    - title = name + 后缀，且后缀以 _VERSION_SEPS 中任一字符开头 → title
+    - 其余（title 变短、无包含关系、后缀形态不认识）→ name，并记 WARNING
+      （WARNING 而非 debug：留可观测证据，便于上游改格式后第一时间发现）
+
+    name / title 均先去 <em> 等标签：search_songs 未传 highlight，上游若改
+    默认值就可能带回高亮标签（803 样本当前 0 例，属防御性处理）。
+    """
+    name = _HTML_TAG.sub("", str(raw.get("name") or "")).strip()
+    title = _HTML_TAG.sub("", str(raw.get("title") or "")).strip()
+    if not title:
+        return name
+    if not name or title == name:
+        return name or title
+    if title.startswith(name):
+        rest = title[len(name):].strip()
+        if rest.startswith(_VERSION_SEPS):
+            return title
+    logger.warning("QQ title 形态未识别，回退 name: %r / %r", name, title)
+    return name
+
+
 def _year_from_date(date_str) -> str:
     """'2003-07-31' → '2003'（无有效日期返回空串）"""
     m = re.match(r"(\d{4})", str(date_str or ""))
@@ -608,8 +651,10 @@ class QqClient:
                 continue
             out.append({
                 "id": s.get("mid"),
-                # title 含 <em> 高亮标记，优先取 name
-                "name": s.get("name") or s.get("title") or "",
+                # 取完整显示名（含「(伴奏)/(Live)」等版本后缀）：版本后缀只在
+                # title，优先取 name 会把同一首歌的多版本归一成同名（→ 同名
+                # 落盘被"已存在跳过"误判为成功），规则见 _song_display_name
+                "name": _song_display_name(s),
                 "artists": _singers_text(s.get("singer")),
                 "album": ((s.get("album") or {}).get("name") or "")
                 if isinstance(s.get("album"), dict) else "",
@@ -700,7 +745,7 @@ class QqClient:
             for s in songs:
                 tracks.append({
                     "id": s.get("mid"),
-                    "name": s.get("name") or s.get("title") or "",
+                    "name": _song_display_name(s),
                     "artists": _singers_text(s.get("singer")),
                     "fee": 1 if ((s.get("pay") or {}).get("pay_play")) == 1 else 0,
                 })
@@ -898,7 +943,7 @@ class QqClient:
             item = mapping.get(str(mid)) or {}
             album = item.get("album") or {}
             out.append({
-                "title": item.get("name") or item.get("title") or "",
+                "title": _song_display_name(item),
                 "artist": _singers_text(item.get("singer")),
                 "album": (album.get("name") or "") if isinstance(album, dict) else "",
                 "year": _year_from_date(item.get("time_public")),
@@ -1088,7 +1133,7 @@ class QqClient:
                     break
                 tracks.append({
                     "id": s.get("mid"),
-                    "name": s.get("name") or s.get("title") or "",
+                    "name": _song_display_name(s),
                     "artists": _singers_text(s.get("singer")),
                     "fee": 1 if ((s.get("pay") or {}).get("pay_play")) == 1 else 0,
                 })
@@ -1126,7 +1171,7 @@ class QqClient:
                     break
                 tracks.append({
                     "id": s.get("mid"),
-                    "name": s.get("name") or s.get("title") or "",
+                    "name": _song_display_name(s),
                     "artists": _singers_text(s.get("singer")),
                     "fee": 1 if ((s.get("pay") or {}).get("pay_play")) == 1 else 0,
                 })
