@@ -7,6 +7,36 @@ let taskPerPage = 50;          // 下载任务每页条数（与服务端默认�
 let _lastTaskFetchAt = 0;      // 上次成功拉取任务列表的时间（10s 兜底用）
 let _lastCountsKey = "";       // 上次任务计数快照（变化才重拉列表）
 
+// ============================================================
+// 下载历史批量操作：选择集（pk → {status, name, songId}）
+// ============================================================
+let _selected = new Map();
+
+// 在途状态：不可勾选（后端另有预检 + 锁内复检兜底）
+const NON_SELECTABLE_STATUSES = ["pending", "downloading", "paused"];
+
+// 同步批量操作栏：计数文案、按钮可用态、「全选/取消全选」文案
+function updateBatchBar() {
+    const n = _selected.size;
+    document.getElementById("batch-count").textContent = `已选 ${n} 项`;
+    document.getElementById("btn-batch-delete").disabled = n === 0;
+    document.getElementById("btn-batch-redownload").disabled = n === 0;
+    // 当前页全部可选行均已勾选 → 显示「取消全选」，否则「全选」
+    const boxes = Array.from(
+        document.querySelectorAll("#song-tbody .row-check:not(:disabled)"));
+    const allChecked = boxes.length > 0 && boxes.every(b => b.checked);
+    document.getElementById("btn-select-all").innerHTML = allChecked
+        ? '<i class="bi bi-square"></i> 取消全选'
+        : '<i class="bi bi-check2-square"></i> 全选';
+}
+
+// 请求进行中禁用批量相关按钮，避免重复提交
+function setBatchBusy(busy) {
+    document.getElementById("btn-select-all").disabled = busy;
+    document.getElementById("btn-batch-delete").disabled = busy || _selected.size === 0;
+    document.getElementById("btn-batch-redownload").disabled = busy || _selected.size === 0;
+}
+
 // 子标签页切换
 document.querySelectorAll("#download-tabs .nav-link").forEach(el => {
     el.addEventListener("click", function() {
@@ -232,6 +262,11 @@ async function loadSongs(page = 1) {
         const tbody = document.getElementById("song-tbody");
         const list = data.data;
 
+        // 列表数据成功返回后、重绘之前清空选择：请求失败时表格未重绘，
+        // 若在函数开头清空会出现复选框仍勾选而选择集已空的不一致
+        _selected.clear();
+        updateBatchBar();
+
         const retryBar = document.getElementById("retry-bar");
         // retry-bar 显示逻辑：只要数据库存在失败记录就显示（不依赖当前筛选状态），
         // 让用户在任何视图下都能看到并清除失败记录
@@ -248,8 +283,9 @@ async function loadSongs(page = 1) {
         }
 
         if (!list || list.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted">无记录</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="10" class="text-center text-muted">无记录</td></tr>';
             renderPagination(document.getElementById("pagination"), 0, 1, 1, p => loadSongs(p));
+            updateBatchBar();
             return;
         }
 
@@ -268,9 +304,16 @@ async function loadSongs(page = 1) {
         tbody.innerHTML = list.map(s => {
             const time = s.downloaded_at || "--";
             const size = formatSize(s.file_size);
-            
-            // 平台信息
             const platform = s.platform || 'netease';
+
+            // 行复选框：在途任务禁用（后端亦有预检 + 锁内复检兜底）
+            const selectable = !NON_SELECTABLE_STATUSES.includes(s.status);
+            const checkCell = `<input type="checkbox" class="form-check-input row-check"
+                data-pk="${s.pk}" data-status="${s.status}"
+                data-song="${escapeHtml(s.id)}" data-platform="${escapeHtml(platform)}"
+                data-name="${escapeHtml(s.name)}"${selectable ? "" : ' disabled title="任务进行中，无法操作"'}>`;
+
+            // 平台信息
             const platformName = s.platform_name || platformNames[platform] || platform;
             const platformStyle = platformStyles[platform] || 'background-color: #6c757d; color: white;';
             
@@ -299,6 +342,7 @@ async function loadSongs(page = 1) {
                 data-artists="${escapeHtml(s.artists)}"><i class="bi bi-trash"></i></button>`);
             return `
                 <tr>
+                    <td>${checkCell}</td>
                     <td><span class="badge" style="${platformStyle}">${escapeHtml(platformName)}</span></td>
                     <td>${escapeHtml(s.name)}</td>
                     <td>${escapeHtml(s.artists)}</td>
@@ -315,6 +359,7 @@ async function loadSongs(page = 1) {
         renderPagination(document.getElementById("pagination"), data.total, data.pages,
                          currentPage, p => loadSongs(p));
         bindSongEvents();
+        updateBatchBar();
     } catch (e) {
         showToast(e.message, "错误");
     }
@@ -495,6 +540,149 @@ document.getElementById("btn-clear-failed").addEventListener("click", async func
 document.getElementById("filter-keyword").addEventListener("keypress", e => {
     if (e.key === "Enter") loadSongs(1);
 });
+
+// ============================================================
+// 下载历史批量操作（行选择 / 全选 / 批量删除 / 批量重下）
+// ============================================================
+// 行选择：事件委托绑定一次（列表每次重绘，逐行绑定会重复或丢失）
+document.getElementById("song-tbody").addEventListener("change", e => {
+    const box = e.target.closest(".row-check");
+    if (!box) return;
+    if (box.checked) {
+        _selected.set(box.dataset.pk, {
+            status: box.dataset.status,
+            name: box.dataset.name,
+            songId: box.dataset.song,
+            platform: box.dataset.platform,
+        });
+    } else {
+        _selected.delete(box.dataset.pk);
+    }
+    updateBatchBar();
+});
+
+// 全选 / 取消全选当前页（跳过禁用行）
+document.getElementById("btn-select-all").addEventListener("click", () => {
+    const boxes = Array.from(
+        document.querySelectorAll("#song-tbody .row-check:not(:disabled)"));
+    if (boxes.length === 0) return;
+    const allChecked = boxes.every(b => b.checked);
+    boxes.forEach(b => {
+        b.checked = !allChecked;
+        if (b.checked) {
+            _selected.set(b.dataset.pk, {
+                status: b.dataset.status,
+                name: b.dataset.name,
+                songId: b.dataset.song,
+                platform: b.dataset.platform,
+            });
+        } else {
+            _selected.delete(b.dataset.pk);
+        }
+    });
+    updateBatchBar();
+});
+
+// 批量删除：全部状态都经过弹窗确认（级联删文件不只影响成功记录，
+// 失败记录所在的歌同样可能删文件）
+document.getElementById("btn-batch-delete").addEventListener("click", () => {
+    const n = _selected.size;
+    if (n === 0) return;
+    // 与后端一致按 (song_id, platform) 去重：Song 是复合主键，
+    // 仅按 songId 去重会把跨平台撞号的两首歌算成一首
+    const songs = new Set(Array.from(_selected.values())
+        .map(v => `${v.platform || "netease"}:${v.songId}`));
+    document.getElementById("batch-delete-summary").textContent =
+        `已选中 ${n} 条记录，涉及 ${songs.size} 首歌曲`;
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("batch-delete-modal")).show();
+});
+
+document.getElementById("btn-batch-record-only").addEventListener("click", () => {
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("batch-delete-modal")).hide();
+    runBatchDelete(false);
+});
+
+document.getElementById("btn-batch-with-file").addEventListener("click", () => {
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("batch-delete-modal")).hide();
+    runBatchDelete(true);
+});
+
+// 批量重新下载：保留 / 删除本地文件二选一
+document.getElementById("btn-batch-redownload").addEventListener("click", () => {
+    const n = _selected.size;
+    if (n === 0) return;
+    document.getElementById("batch-redownload-summary").textContent =
+        `已选中 ${n} 条记录`;
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("batch-redownload-modal")).show();
+});
+
+document.getElementById("btn-redownload-keep-file").addEventListener("click", () => {
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("batch-redownload-modal")).hide();
+    runRedownload(false);
+});
+
+document.getElementById("btn-redownload-delete-file").addEventListener("click", () => {
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("batch-redownload-modal")).hide();
+    runRedownload(true);
+});
+
+async function runBatchDelete(deleteFile) {
+    const pks = Array.from(_selected.keys());
+    if (pks.length === 0) return;
+    setBatchBusy(true);
+    try {
+        // 逐条处理且删文件分支含文件 IO：500 条上限下默认 15s 不够，
+        // 与同步类长请求同款给 120s（服务端不因前端中止而中断）
+        const data = await api("/api/songs/batch-delete", {
+            method: "POST",
+            body: JSON.stringify({ pks, delete_file: deleteFile }),
+            timeout: 120000,
+        });
+        const d = data.data || {};
+        let msg = data.msg || "已删除";
+        if (d.failed > 0 && Array.isArray(d.details) && d.details.length > 0) {
+            const first = d.details.slice(0, 3)
+                .map(x => `${x.msg}（pk=${x.pk}）`).join("；");
+            msg += `；失败示例：${first}`;
+        }
+        showToast(msg, "批量删除");
+        await loadSongs(currentPage);
+    } catch (e) {
+        showToast(e.message, "错误");
+    } finally {
+        setBatchBusy(false);
+        updateBatchBar();
+    }
+}
+
+async function runRedownload(deleteFile) {
+    const pks = Array.from(_selected.keys());
+    if (pks.length === 0) return;
+    setBatchBusy(true);
+    try {
+        // 删文件在服务端同一请求内先执行再入队（不借助 batch-delete，
+        // 后者删文件分支会级联删除任务行导致无记录可重下）
+        // 逐条删文件 + 入队：500 条上限下默认 15s 不够，给 120s
+        const data = await api("/api/songs/redownload", {
+            method: "POST",
+            body: JSON.stringify({ pks, delete_file: deleteFile }),
+            timeout: 120000,
+        });
+        showToast(data.msg || "已重新加入下载队列", "重新下载");
+        await loadSongs(currentPage);
+    } catch (e) {
+        showToast(e.message, "错误");
+    } finally {
+        setBatchBusy(false);
+        updateBatchBar();
+    }
+}
 
 // escapeHtml / formatSize / statusBadge 已收敛至全局 app.js（L8），
 // 此处不再定义本地副本。

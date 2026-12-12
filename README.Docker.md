@@ -44,9 +44,9 @@ docker compose logs -f
 
 | 挂载点              | 用途                                     |
 | ---------------- | -------------------------------------- |
-| `/data`          | SQLite（账号/歌单/任务/设置）+ 日志 + ncm-api 临时缓存 |
+| `/data`          | SQLite（账号/歌单/任务/设置）、`secret_key`、API 服务日志（`logs/`）与 ncm-api 临时缓存（`tmp/`） |
 | `/app/downloads` | 下载的音乐文件                                |
-| `/app/logs`      | 日志webapp.log                           |
+| `/app/logs`      | Web 服务日志 `webapp.log`                  |
 
 如需把下载目录落到宿主机可见位置，编辑 `docker-compose.yml`：
 

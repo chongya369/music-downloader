@@ -803,6 +803,67 @@ class NeteaseClient:
             })
         return playlists, total
 
+    def get_user_playlists(self, uid, limit: int = 100, offset: int = 0) -> dict:
+        """获取用户歌单（自建 + 收藏；/user/playlist）
+
+        Args:
+            uid: 用户 ID（/user/account 的 account.id）
+            limit: 单次返回数量
+            offset: 偏移量
+
+        Returns:
+            {"items": [{"id","name","track_count","creator","subscribed","privacy",
+                        "cover_img_url","play_count","description"}],
+             "has_more": bool}
+            上游 code != 200 时返回 {"items": [], "has_more": False}
+        """
+        if uid is None or str(uid).strip() == "":
+            return {"items": [], "has_more": False}
+        # timestamp 防 CDN/代理缓存（与 create_qr_login 同款）
+        result = self._request(
+            "/user/playlist",
+            params={"uid": uid, "limit": limit, "offset": offset,
+                    "timestamp": int(time.time() * 1000)},
+            timeout=15,
+        )
+        if result.get("code") != 200:
+            logger.warning("获取用户歌单失败: %s", result.get("msg"))
+            return {"items": [], "has_more": False}
+
+        items: list[dict] = []
+        for item in result.get("playlist") or []:
+            if not isinstance(item, dict):
+                continue
+            # id 缺失时不能落库：str(None) 会被当成歌单 ID
+            if item.get("id") is None:
+                logger.warning("网易云用户歌单条目缺少 id，已跳过: %r", item.get("name"))
+                continue
+            creator = item.get("creator")
+            items.append({
+                "id": item.get("id"),
+                "name": item.get("name") or "",
+                "track_count": _to_int(item.get("trackCount")),
+                "creator": ((creator or {}).get("nickname") or "")
+                if isinstance(creator, dict) else "",
+                # privacy: 0=普通歌单 / 10=隐私歌单（参考项目 module/playlist_create.js:7）；
+                # 字段缺失或其他值由 _to_int 归一为 0（按公开处理）
+                "privacy": _to_int(item.get("privacy")),
+                "subscribed": bool(item.get("subscribed", False)),
+                "cover_img_url": (
+                    item.get("coverImgUrl")
+                    or item.get("picUrl")
+                    or item.get("coverUrl")
+                    or ""
+                ),
+                "play_count": _to_int(item.get("playCount")),
+                "description": item.get("description") or "",
+            })
+
+        # has_more：上游给出布尔型 more 时以其为准，否则按「本批是否取满」推断
+        more = result.get("more")
+        has_more = more if isinstance(more, bool) else (len(items) >= limit)
+        return {"items": items, "has_more": has_more}
+
     def get_playlist_categories(self) -> list[dict]:
         """获取所有歌单分类（/playlist/catlist）
 

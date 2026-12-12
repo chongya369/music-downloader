@@ -585,6 +585,23 @@ class TaskManager:
         p.set_custom_base_url(custom_url)
         return p
 
+    def _get_client_for_playlist(self, pl) -> NeteaseProvider:
+        """按歌单绑定的账号取客户端，未绑定/绑定失效时回退默认账号
+
+        绑定账号存在且平台一致 → 用其 Cookie（被禁用仍用：启用开关管的是下载
+        选号，与歌单可见性无关）；账号已删除或平台不一致 → 默认账号 + 警告。
+        """
+        platform = (pl.platform or "netease") if pl else "netease"
+        aid = getattr(pl, "account_id", None) if pl else None
+        if aid:
+            acc = models.get_account(aid)
+            if acc and (acc.platform or "netease") == platform:
+                return self._get_client_for_account(acc)
+            logger.warning(
+                "歌单 [%s] 绑定的账号 %s 不存在或平台不一致，回退默认账号",
+                getattr(pl, "name", "") if pl else "", aid)
+        return self._get_client_default(platform=platform)
+
     def _get_downloader(self) -> tuple[Downloader, bool]:
         """构建下载器与文件名专辑开关
 
@@ -623,15 +640,17 @@ class TaskManager:
         if not playlists:
             logger.info("没有已启用的歌单，跳过同步")
             return
-        pl_list = [(p.id, p.name, p.platform or "netease") for p in playlists]
 
-        # 按平台分组同步，每组用对应平台的默认客户端（不需要鉴权，歌单详情公开）
-        groups: dict[str, list[tuple[int, str]]] = {}
-        for pl_id, pl_name, pl_platform in pl_list:
-            groups.setdefault(pl_platform, []).append((pl_id, pl_name))
-        for platform, group in groups.items():
-            client = self._get_client_default(platform=platform)
-            for pl_id, pl_name in group:
+        # 按 (平台, 绑定账号) 分组同步：绑定账号的歌单用该账号 Cookie，
+        # 未绑定（account_id 为空）的歌单沿用平台默认账号（0 仅作分组占位）
+        groups: dict[tuple[str, int], list] = {}
+        for pl in playlists:
+            groups.setdefault((pl.platform or "netease", pl.account_id or 0),
+                              []).append(pl)
+        for (platform, _aid), group in groups.items():
+            client = self._get_client_for_playlist(group[0])
+            for pl in group:
+                pl_id, pl_name = pl.id, pl.name
                 # 与手动同步互斥：同一歌单正在同步时跳过本轮（无人值守路径不排队，
                 # 避免两次同步叠加；下一轮定时同步自会补上）
                 lock = self._acquire_sync_lock(platform, pl_id)
@@ -826,7 +845,10 @@ class TaskManager:
         if lock is None:
             raise SyncBusyError(f"歌单 {playlist_id} 正在同步中")
         try:
-            client = self._get_client_default(platform=platform)
+            # 歌单绑定了账号时用该账号 Cookie，否则沿用默认账号；
+            # 歌单记录不存在时保持原默认客户端行为
+            client = (self._get_client_for_playlist(pl) if pl
+                      else self._get_client_default(platform=platform))
             return self._sync_playlist(client, playlist_id, platform=platform,
                                        errors=errors)
         finally:
@@ -845,17 +867,19 @@ class TaskManager:
             新增到下载队列的歌曲总数
         """
         playlists = models.list_playlists(only_enabled=True)
-        pl_list = [(p.id, p.name, p.platform or platform or "netease") for p in playlists]
-        if not pl_list:
+        if not playlists:
             return 0
-        # 按平台分组，每组用对应平台的默认客户端
-        groups: dict[str, list[tuple[int, str]]] = {}
-        for pl_id, pl_name, pl_platform in pl_list:
-            groups.setdefault(pl_platform, []).append((pl_id, pl_name))
+        # 按 (平台, 绑定账号) 分组，每组用该歌单绑定账号的客户端（未绑定用默认账号）
+        groups: dict[tuple[str, int], list] = {}
+        for pl in playlists:
+            groups.setdefault(
+                (pl.platform or platform or "netease", pl.account_id or 0),
+                []).append(pl)
         total = 0
-        for plat, group in groups.items():
-            client = self._get_client_default(platform=plat)
-            for pl_id, pl_name in group:
+        for (plat, _aid), group in groups.items():
+            client = self._get_client_for_playlist(group[0])
+            for pl in group:
+                pl_id, pl_name = pl.id, pl.name
                 # 互斥：忙碌歌单跳过并上报（等待会在前端制造第二个长请求，
                 # 与「已超时但仍后台执行」叠加成并发同步）
                 lock = self._acquire_sync_lock(plat, pl_id)
@@ -1158,6 +1182,76 @@ class TaskManager:
 
         logger.info("重试 %d 首失败歌曲", count)
         return count
+
+    def redownload(self, pks: list[int]) -> dict:
+        """按 download_tasks.pk 重新下载历史记录（全部状态均可）
+
+        语义：删除选中的历史行 → 删除该歌的 songs 行 → 以原歌曲信息重新入队。
+        同一 (song_id, platform) 被选中多条记录时：只入队一条任务，但被选中的
+        历史行全部删除（不分组时后续 pk 会命中刚插入的 pending 任务被跳过，
+        残留为「未被替换的旧行」，与「选中的记录行被删除并由新任务取代」不符）。
+        不应用排除关键字过滤（与 download_single_song 一致，属用户显式行为）。
+        本方法不处理本地文件（文件删除由路由层在调用前完成）。
+
+        Returns: {"enqueued": int, "skipped_active": int, "missing": int}
+                enqueued 按「歌曲」计（同歌多条记录只算一条），skipped_active /
+                missing 按记录计
+        """
+        enqueued = 0
+        skipped_active = 0
+        missing = 0
+        # 先逐 pk 取任务行（此时尚未插入任何新任务，查重结果不被自身污染），
+        # 按 (song_id, platform) 分组并保留组内首条任务行的歌曲信息
+        groups: dict[tuple[str, str], list[int]] = {}
+        first_task: dict[tuple[str, str], DownloadTask] = {}
+        for pk in pks:
+            task = models.get_task(pk)
+            if not task:
+                missing += 1
+                continue
+            key = (task.song_id, task.platform or "netease")
+            groups.setdefault(key, []).append(pk)
+            first_task.setdefault(key, task)
+
+        for (sid, plat), group_pks in groups.items():
+            # 在途任务不可重下，避免与 worker 竞态（锁内还会复检一次）
+            if models.find_active_task(sid, plat):
+                skipped_active += len(group_pks)
+                continue
+            task = first_task[(sid, plat)]
+            # 保留原 playlist_id/playlist_name/fee：fee 丢失会导致 VIP 歌选错
+            # 账号（与 retry_failed 同理）；account_id 不保留，由 worker 重新选号
+            new_task = DownloadTask(
+                platform=plat,
+                song_id=sid,
+                song_name=task.song_name or "",
+                artists=task.artists or "",
+                playlist_id=task.playlist_id,
+                playlist_name=task.playlist_name or "",
+                status="pending",
+                fee=task.fee or 0,
+            )
+            with _enqueue_lock:
+                with db_conn(write=True) as conn:
+                    if models.find_active_task(sid, plat, conn=conn):
+                        skipped_active += len(group_pks)
+                        continue
+                    # 组内被选中的历史行全部删除，再入队一条新任务
+                    for pk in group_pks:
+                        models.delete_task(conn, pk)
+                    # 一律删除 songs 行：清除「已下载」去重依据，并使重下成功后
+                    # downloaded_at 为当前时间（从而计入本月额度）
+                    models.delete_song(conn, sid, plat)
+                    new_pk = models.insert_task(conn, new_task)
+                # pk 为 rowid 别名、可复用：清残留中止登记，防误伤新任务
+                self._clear_abort(new_pk)
+                self._task_queue.put(new_pk)
+            enqueued += 1
+
+        logger.info("重新下载 %d 首（跳过在途记录 %d 条，记录不存在 %d 条）",
+                    enqueued, skipped_active, missing)
+        return {"enqueued": enqueued, "skipped_active": skipped_active,
+                "missing": missing}
 
     # ------------------------------------------------------------------
     # 下载工作线程

@@ -191,10 +191,15 @@ function bindPlaylistEvents() {
 }
 
 // 添加歌单（我的歌单弹窗使用）
-async function addPlaylist(source, type, limit, platform = "netease") {
+// accountId 仅收藏歌单弹窗传入（记录添加时所用账号，供同步使用）
+async function addPlaylist(source, type, limit, platform = "netease", accountId = null) {
+    const body = { source, type, limit, platform };
+    if (accountId !== null && accountId !== undefined && accountId !== "") {
+        body.account_id = parseInt(accountId, 10) || 0;
+    }
     return await api("/api/playlists", {
         method: "POST",
-        body: JSON.stringify({ source, type, limit, platform }),
+        body: JSON.stringify(body),
     });
 }
 
@@ -223,6 +228,222 @@ document.getElementById("btn-add-confirm").addEventListener("click", async funct
 });
 
 // ==================================================================
+// 获取收藏歌单（网易云；账号全部歌单 = 自建 + 收藏，本地分页 100 行/页）
+// ==================================================================
+let _favState = { platform: "", accountId: "", page: 1, pages: 0, total: 0 };
+// 已勾选歌单：id → {name}（跨页保留，便于多页勾选后一次添加）
+const _favSelected = new Map();
+// 请求序号：切页/关弹窗时递增，响应回来若序号已变则丢弃（防旧响应覆盖）
+let _favSeq = 0;
+// 批量添加在途标记（期间禁止重复提交）
+let _favAdding = false;
+
+function _favTypeBadge(p) {
+    if (Number(p.privacy) === 10) return '<span class="badge bg-danger">私密</span>';
+    if (p.subscribed) return '<span class="badge bg-info">收藏</span>';
+    return '<span class="badge bg-secondary">自建</span>';
+}
+
+function updateFavSelection() {
+    document.getElementById("fav-count").textContent = `已选 ${_favSelected.size} 项`;
+    document.getElementById("btn-fav-add").disabled =
+        _favAdding || _favSelected.size === 0;
+}
+
+// 平台切换 → 重拉该平台账号别名
+async function loadFavAccounts() {
+    const platform = document.getElementById("fav-platform").value;
+    const sel = document.getElementById("fav-account");
+    const btn = document.getElementById("btn-fav-load");
+    _favState.platform = platform;
+    sel.innerHTML = '<option value="">加载中...</option>';
+    btn.disabled = true;
+    try {
+        const data = await api("/api/accounts?" + new URLSearchParams({ platform }));
+        const list = data.data || [];
+        if (list.length === 0) {
+            sel.innerHTML = '<option value="">该平台暂无账号</option>';
+            btn.disabled = true;
+            return;
+        }
+        // 显示「别名」（Account.name）
+        sel.innerHTML = list.map(a =>
+            `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join("");
+        sel.value = String(list[0].id);
+        btn.disabled = false;
+    } catch (e) {
+        sel.innerHTML = '<option value="">加载失败</option>';
+        btn.disabled = true;
+        console.error("加载平台账号失败:", e);
+    }
+}
+
+// 打开弹窗并加载第 1 页
+document.getElementById("btn-fav-load").addEventListener("click", function() {
+    const platform = document.getElementById("fav-platform").value;
+    // QQ / 酷狗仅前端拦截（本次后端不实现）
+    if (platform !== "netease") {
+        showToast("暂仅支持网易云账号获取歌单");
+        return;
+    }
+    const sel = document.getElementById("fav-account");
+    const accountId = sel.value;
+    if (!accountId) { showToast("请先选择账户"); return; }
+
+    _favState.platform = platform;
+    _favState.accountId = accountId;
+    _favState.page = 1;
+    _favSelected.clear();
+    updateFavSelection();
+    const accName = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text : "";
+    document.getElementById("fav-modal-sub").textContent =
+        `${platformName(platform)} · ${accName}`;
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById("fav-modal")).show();
+    loadFavPlaylists(1);
+});
+
+// 加载指定页（每页 100 行）
+async function loadFavPlaylists(page) {
+    const seq = ++_favSeq;
+    const accountId = _favState.accountId;
+    const tbody = document.getElementById("fav-tbody");
+    tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted"><span class="loading-spinner"></span> 加载中...</td></tr>';
+    try {
+        const qs = new URLSearchParams({ page, per_page: 100 });
+        // 上游全量拉取 + 本地分页，服务端可能较慢，放宽到 60s
+        const data = await api(`/api/accounts/${accountId}/playlists?` + qs.toString(),
+                               { timeout: 60000 });
+        if (seq !== _favSeq) return;   // 过期响应：丢弃
+
+        const d = data.data || {};
+        const items = d.items || [];
+        const total = d.total || 0;
+        const pages = d.pages || 0;
+        const curPage = d.page || 1;
+        _favState.page = curPage;
+        _favState.pages = pages;
+        _favState.total = total;
+
+        if (items.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">该账号暂无歌单</td></tr>';
+        } else {
+            tbody.innerHTML = items.map(p => {
+                const id = String(p.id);
+                const added = _addedMap.has(_addedKey("netease", id));
+                const checked = _favSelected.has(id) ? " checked" : "";
+                const disabledAttr = added ? ' disabled title="已存在于我的歌单"' : "";
+                const addedBadge = added
+                    ? ' <span class="badge bg-success">已添加</span>' : "";
+                return `
+                    <tr>
+                        <td><input type="checkbox" class="form-check-input fav-check"
+                            data-id="${escapeHtml(id)}" data-name="${escapeHtml(p.name)}"${checked}${disabledAttr}></td>
+                        <td>${escapeHtml(p.name)}${addedBadge}</td>
+                        <td>${_favTypeBadge(p)}</td>
+                        <td>${p.track_count || 0}</td>
+                        <td><small class="text-muted">${escapeHtml(p.creator || "--")}</small></td>
+                    </tr>
+                `;
+            }).join("");
+        }
+
+        const info = document.getElementById("fav-page-info");
+        info.textContent = `第 ${curPage} 页 / 共 ${pages} 页（总 ${total} 个）`;
+        document.getElementById("btn-fav-prev").disabled = curPage <= 1;
+        document.getElementById("btn-fav-next").disabled =
+            pages === 0 || curPage >= pages;
+        updateFavSelection();
+    } catch (e) {
+        if (seq !== _favSeq) return;
+        tbody.innerHTML = `<tr><td colspan="5" class="text-center text-danger">加载失败：${escapeHtml(e.message)}</td></tr>`;
+        showToast(e.message, "收藏歌单");
+    }
+}
+
+// 勾选：事件委托绑定一次（列表每次重绘）
+document.getElementById("fav-tbody").addEventListener("change", e => {
+    const box = e.target.closest(".fav-check");
+    if (!box) return;
+    if (box.checked) {
+        _favSelected.set(box.dataset.id, { name: box.dataset.name });
+    } else {
+        _favSelected.delete(box.dataset.id);
+    }
+    updateFavSelection();
+});
+
+// 全选本页（跳过已添加；包含私密歌单）
+document.getElementById("btn-fav-select-all").addEventListener("click", () => {
+    const boxes = Array.from(
+        document.querySelectorAll("#fav-tbody .fav-check:not(:disabled)"));
+    if (boxes.length === 0) return;
+    const allChecked = boxes.every(b => b.checked);
+    boxes.forEach(b => {
+        b.checked = !allChecked;
+        if (b.checked) {
+            _favSelected.set(b.dataset.id, { name: b.dataset.name });
+        } else {
+            _favSelected.delete(b.dataset.id);
+        }
+    });
+    updateFavSelection();
+});
+
+// 翻页（_favSelected 跨页保留）
+document.getElementById("btn-fav-prev").addEventListener("click", () => {
+    if (_favState.page > 1) loadFavPlaylists(_favState.page - 1);
+});
+document.getElementById("btn-fav-next").addEventListener("click", () => {
+    if (_favState.page < _favState.pages) loadFavPlaylists(_favState.page + 1);
+});
+
+// 批量添加：逐条顺序添加（避免并发打上游）
+document.getElementById("btn-fav-add").addEventListener("click", async function() {
+    if (_favAdding || _favSelected.size === 0) return;
+    const entries = Array.from(_favSelected.entries());
+    const btn = this;
+    const total = entries.length;
+    _favAdding = true;
+    updateFavSelection();
+    let added = 0, existed = 0, failed = 0;
+    let i = 0;
+    for (const [id, meta] of entries) {
+        i++;
+        btn.textContent = `添加中 ${i}/${total}`;
+        try {
+            // type 固定 user（自定义歌单；official 仅用于榜单）
+            await addPlaylist(String(id), "user", defaultPlaylistLimit, "netease",
+                              _favState.accountId);
+            added++;
+            _addedMap.set(_addedKey("netease", id), true);
+        } catch (e) {
+            if (/已存在/.test(e.message)) existed++;
+            else failed++;
+        }
+    }
+    _favAdding = false;
+    btn.textContent = "添加选中";
+    updateFavSelection();
+    showToast(`成功添加${added} 个，已存在${existed} 个，失败${failed} 个`, "收藏歌单");
+    _favSelected.clear();
+    await loadPlaylists();                 // 刷新我的歌单 + 重建 _addedMap
+    await loadFavPlaylists(_favState.page); // 刷新弹窗内「已添加」标记
+});
+
+// 平台切换
+document.getElementById("fav-platform").addEventListener("change", () => {
+    loadFavAccounts();
+});
+
+// 关闭弹窗：作废在途请求 + 清空勾选
+document.getElementById("fav-modal").addEventListener("hidden.bs.modal", () => {
+    ++_favSeq;
+    _favSelected.clear();
+    updateFavSelection();
+});
+
+// ==================================================================
 // 歌曲搜索（三平台共用一套界面，平台由下拉框选择）
 // ==================================================================
 
@@ -230,7 +451,7 @@ document.getElementById("btn-add-confirm").addEventListener("click", async funct
 let _searchState = {
     platform: document.getElementById("search-platform").value || "netease",
     keyword: "",
-    type: "song",     // song | artist | album
+    type: "song",     // song | album
     limit: 50,
     page: 1,
 };
@@ -436,6 +657,10 @@ async function loadSearchResults() {
                         <td>${a.size || "—"}</td>
                         <td><small class="text-muted">${pubTime}</small></td>
                         <td>
+                            <button class="btn btn-sm btn-outline-info btn-preview-album"
+                                data-id="${a.id}" data-name="${escapeHtml(a.name)}">
+                                <i class="bi bi-eye"></i> 预览
+                            </button>
                             <button class="btn btn-sm btn-success btn-dl-album"
                                 data-id="${a.id}" data-name="${escapeHtml(a.name)}">
                                 <i class="bi bi-cloud-arrow-down"></i> 下载专辑
@@ -444,6 +669,7 @@ async function loadSearchResults() {
                     </tr>
                 `;
             }).join("");
+            bindAlbumPreview(platform);
             bindAlbumDownload(platform);
         } else {
             tbody.innerHTML = list.map((s, idx) => {
@@ -568,11 +794,58 @@ function bindAlbumDownload(platform) {
     });
 }
 
+// 专辑预览请求序号：连续点击不同专辑时丢弃过期响应（与 _searchSeq 同款）
+let _previewSeq = 0;
+
+// 专辑预览（只读展示，不下载、不应用排除过滤）
+// platform 取自渲染这批结果的平台，不读当前下拉值（防「切换平台后点旧行」）
+function bindAlbumPreview(platform) {
+    document.querySelectorAll(".btn-preview-album").forEach(el => {
+        el.addEventListener("click", async function() {
+            const albumId = this.dataset.id;
+            const albumName = this.dataset.name || "";
+            const tbody = document.getElementById("album-preview-tbody");
+            const countEl = document.getElementById("album-preview-count");
+            const seq = ++_previewSeq;
+
+            document.getElementById("album-preview-title").textContent =
+                `专辑预览：${albumName}`;
+            countEl.textContent = "";
+            tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted"><span class="loading-spinner"></span> 加载中...</td></tr>';
+            bootstrap.Modal.getOrCreateInstance(
+                document.getElementById("album-preview-modal")).show();
+
+            try {
+                const qs = new URLSearchParams({ album_id: albumId, platform });
+                // QQ 专辑需分页聚合，默认 15s 预算不足
+                const data = await api("/api/discover/album-songs?" + qs.toString(),
+                                       { timeout: 60000 });
+                if (seq !== _previewSeq) return;   // 过期响应：丢弃
+                const items = (data.data && data.data.items) || [];
+                if (items.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted">未获取到曲目（专辑可能为空或上游获取失败）</td></tr>';
+                } else {
+                    tbody.innerHTML = items.map((t, idx) => `
+                        <tr>
+                            <td>${idx + 1}</td>
+                            <td>${escapeHtml(t.name)}</td>
+                            <td>${escapeHtml(t.artists)}</td>
+                        </tr>
+                    `).join("");
+                }
+                countEl.textContent = `共 ${items.length} 首`;
+            } catch (e) {
+                if (seq !== _previewSeq) return;
+                tbody.innerHTML = `<tr><td colspan="3" class="text-center text-danger">获取失败：${escapeHtml(e.message)}</td></tr>`;
+            }
+        });
+    });
+}
+
 // ==================================================================
 // 发现子页（官方排行榜 / 热门歌单）——挂在「歌曲搜索」标签内
 // 与搜索子页共用平台下拉；懒加载按平台隔离，切平台同步清空网格
 // ==================================================================
-
 // 发现页状态：子页、热门页码与筛选条件（不按平台记忆，服从「表单即状态」）
 let _discoverState = {
     subtab: "search",     // search | toplists | hot
@@ -885,6 +1158,7 @@ document.getElementById("btn-hot-next").addEventListener("click", () => {
     loadHotPlaylists();
 });
 
-// 初始化：加载我的歌单 + 默认下载数量
+// 初始化：加载我的歌单 + 默认下载数量 + 收藏歌单账号下拉
 loadPlaylists();
 loadDefaultPlaylistLimit();
+loadFavAccounts();

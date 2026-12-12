@@ -120,6 +120,10 @@ class NeteaseProvider(MusicProvider):
         """获取歌单分类（旁路代理）"""
         return self._ensure_client().get_playlist_categories(*args, **kwargs)
 
+    def get_user_playlists(self, *args, **kwargs):
+        """获取用户歌单（旁路代理）"""
+        return self._ensure_client().get_user_playlists(*args, **kwargs)
+
     def search_albums(self, *args, **kwargs):
         """搜索专辑（旁路代理）"""
         return self._ensure_client().search_albums(*args, **kwargs)

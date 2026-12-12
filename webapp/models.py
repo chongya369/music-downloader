@@ -295,6 +295,7 @@ class Playlist(_Model):
     type: official(官方榜单) / user(用户自定义歌单)
     enabled: 是否启用自动下载
     platform: 平台标识（netease / qq / kugou）
+    account_id: 添加该歌单时所用账号（可空；空=同步时沿用默认账号）
     """
     _FIELDS = (
         ("id", None),                       # 平台歌单/榜单 ID
@@ -306,10 +307,11 @@ class Playlist(_Model):
         ("last_synced_at", None),
         ("track_count", 0),
         ("created_at", datetime.now),
+        ("account_id", None),               # 添加时所用账号（空=默认账号）
     )
     _DT_FIELDS = ("last_synced_at", "created_at")
     _BOOL_FIELDS = ("enabled",)
-    _INT_FIELDS = ("id", "limit_count", "track_count")
+    _INT_FIELDS = ("id", "limit_count", "track_count", "account_id")
 
     def to_dict(self) -> dict:
         return {
@@ -323,6 +325,7 @@ class Playlist(_Model):
             "last_synced_at": self.last_synced_at.strftime("%Y-%m-%d %H:%M:%S") if self.last_synced_at else None,
             "track_count": self.track_count,
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
+            "account_id": self.account_id,
         }
 
 
@@ -634,7 +637,7 @@ _ACCOUNT_COLS = ("id", "platform", "name", "cookie", "nickname", "vip_type",
                  "vip_expire_at", "quota_limit", "sort_order", "enabled",
                  "last_check_at", "created_at")
 _PLAYLIST_COLS = ("id", "platform", "name", "type", "enabled", "limit_count",
-                  "last_synced_at", "track_count", "created_at")
+                  "last_synced_at", "track_count", "created_at", "account_id")
 _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "quality", "file_path", "file_size", "playlist_id",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
@@ -1473,6 +1476,8 @@ def clear_account_refs(conn: sqlite3.Connection, aid: int) -> None:
     会把 account_id 写回，此刻清空既丢失归属又会产生"已删除账号"的悬空引用。
     """
     conn.execute("UPDATE songs SET account_id = NULL WHERE account_id = ?", (aid,))
+    # 歌单绑定的账号被删除后回退默认账号（0.9.0）：account_id 为空即默认账号
+    conn.execute("UPDATE playlists SET account_id = NULL WHERE account_id = ?", (aid,))
     conn.execute(
         f"UPDATE download_tasks SET account_id = NULL, updated_at = ? "
         f"WHERE account_id = ? AND status NOT IN "
@@ -1600,6 +1605,7 @@ CREATE TABLE IF NOT EXISTS playlists (
     last_synced_at DATETIME,
     track_count INTEGER,
     created_at DATETIME,
+    account_id INTEGER,
     PRIMARY KEY (id)
 )
 """
@@ -1888,6 +1894,9 @@ def init_db(app, db_path: str = "downloads.db") -> None:
             conn.execute("ALTER TABLE download_tasks ADD COLUMN platform VARCHAR(20) DEFAULT 'netease' NOT NULL")
         if _table_exists(conn, "playlists") and "platform" not in _column_names(conn, "playlists"):
             conn.execute("ALTER TABLE playlists ADD COLUMN platform VARCHAR(20) DEFAULT 'netease' NOT NULL")
+        # 歌单绑定账号（0.9.0）：可空，存量歌单为空表示沿用默认账号
+        if _table_exists(conn, "playlists") and "account_id" not in _column_names(conn, "playlists"):
+            conn.execute("ALTER TABLE playlists ADD COLUMN account_id INTEGER")
 
     # 3) songs.id / download_tasks.song_id Integer → VARCHAR(64)
     #    （QQ songmid 字符串化，须在补列迁移之后执行）

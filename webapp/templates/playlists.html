@@ -21,7 +21,22 @@
 
 <!-- Tab 1: 我的歌单 -->
 <div id="tab-mine">
-    <div class="d-flex justify-content-end mb-3">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            <label class="small text-muted mb-0" for="fav-platform">平台：</label>
+            <select class="form-select form-select-sm w-auto" id="fav-platform">
+                {% for p in platforms %}
+                <option value="{{ p.key }}">{{ p.name }}</option>
+                {% endfor %}
+            </select>
+            <label class="small text-muted mb-0" for="fav-account">账户：</label>
+            <select class="form-select form-select-sm w-auto" id="fav-account">
+                <option value="">加载中...</option>
+            </select>
+            <button class="btn btn-outline-primary" id="btn-fav-load">
+                <i class="bi bi-cloud-download"></i> 获取收藏歌单
+            </button>
+        </div>
         <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#add-modal">
             <i class="bi bi-plus-circle"></i> 添加歌单
         </button>
@@ -106,8 +121,7 @@
                     <div class="col-md-2">
                         <label class="form-label small">类型</label>
                         <select class="form-select form-select-sm" id="search-type">
-                            <option value="song">歌曲名</option>
-                            <option value="artist">歌手</option>
+                            <option value="song">歌曲 / 歌手</option>
                             <option value="album">专辑</option>
                         </select>
                     </div>
@@ -128,7 +142,7 @@
                 <div class="d-flex justify-content-between align-items-center mt-2 flex-wrap gap-2">
                     <div class="form-text mb-0">
                         <i class="bi bi-info-circle"></i>
-                        "全部下载"应用排除关键字过滤（仅歌曲模式显示）；专辑模式点击行内"下载专辑"按钮直接下载整张专辑
+                        "全部下载"应用排除关键字过滤（仅歌曲/歌手模式显示）；专辑模式点击行内"下载专辑"按钮直接下载整张专辑
                     </div>
                     <button class="btn btn-success btn-sm" id="btn-search-download-all">
                         <i class="bi bi-cloud-arrow-down"></i> 全部下载
@@ -172,7 +186,7 @@
                             <th>专辑名</th>
                             <th width="100">歌曲数</th>
                             <th width="120">发行时间</th>
-                            <th width="120">操作</th>
+                            <th width="180">操作</th>
                         </tr>
                     </thead>
                     <tbody id="search-tbody-album">
@@ -255,6 +269,78 @@
                 <button class="btn btn-outline-secondary btn-sm" id="btn-hot-next" disabled>
                     下一页 <i class="bi bi-chevron-right"></i>
                 </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 专辑预览弹窗 -->
+<div class="modal fade" id="album-preview-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-music-note-list"></i> <span id="album-preview-title">专辑预览</span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="table-responsive">
+          <table class="table table-sm table-hover align-middle">
+            <thead><tr><th width="60">#</th><th>歌曲</th><th>歌手</th></tr></thead>
+            <tbody id="album-preview-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="text-muted small me-auto" id="album-preview-count"></span>
+        <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 收藏歌单弹窗（100 行/页，可勾选批量添加） -->
+<div class="modal fade" id="fav-modal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">
+                    <i class="bi bi-cloud-download"></i> 获取收藏歌单
+                    <small class="text-muted" id="fav-modal-sub"></small>
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover align-middle">
+                        <thead>
+                            <tr>
+                                <th width="40"></th>
+                                <th>歌单名称</th>
+                                <th width="80">类型</th>
+                                <th width="100">歌曲数</th>
+                                <th width="160">创建者</th>
+                            </tr>
+                        </thead>
+                        <tbody id="fav-tbody">
+                            <tr><td colspan="5" class="text-center text-muted">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <div class="d-flex align-items-center gap-2 me-auto flex-wrap">
+                    <small class="text-muted" id="fav-page-info">第 1 页 / 共 0 页（总 0 个）</small>
+                    <button class="btn btn-outline-secondary btn-sm" id="btn-fav-prev" disabled>
+                        <i class="bi bi-chevron-left"></i> 上一页
+                    </button>
+                    <button class="btn btn-outline-secondary btn-sm" id="btn-fav-next" disabled>
+                        下一页 <i class="bi bi-chevron-right"></i>
+                    </button>
+                </div>
+                <button class="btn btn-outline-secondary btn-sm" id="btn-fav-select-all">全选本页</button>
+                <small class="text-muted" id="fav-count">已选 0 项</small>
+                <button class="btn btn-primary" id="btn-fav-add" disabled>添加选中</button>
+                <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
             </div>
         </div>
     </div>
