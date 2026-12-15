@@ -203,6 +203,7 @@ def run_pyinstaller(py: str) -> None:
         "auth",
         "version",
         "db_migrate",
+        "announcement",
         "routes",
         "routes.api",
         "routes.views",
@@ -291,7 +292,7 @@ def builtin_api_dir() -> Path:
 # webapp/ 下按顶层名互相导入的模块，产物 PYZ 中必须齐全
 REQUIRED_PYZ_MODULES = (
     "models", "task_manager", "failure_reasons", "auth", "version", "db_migrate",
-    "routes", "routes.api", "routes.views", "core",
+    "routes", "routes.api", "routes.views", "core", "announcement",
 )
 
 

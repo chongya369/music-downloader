@@ -131,6 +131,9 @@ def login():
             session.pop("sso_optout", None)
             session.pop("fnos_uid", None)
             session.pop("fnos_username", None)
+            # 防御性清除「本次登录已展示的公告日期」：确保每次登录成功都重新弹
+            # 公告（session.clear() 已在 logout 做过，此处兜住残留边角）
+            session.pop("ann_shown_date", None)
             last_login_at = datetime.now()
             # F4 存量默认口令补置：仅 admin 账号——口令仍为公开默认值时补置
             # 首登强制改密（覆盖升级前从未改密的存量管理员）。置位一次后靠

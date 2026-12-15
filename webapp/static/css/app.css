@@ -119,3 +119,54 @@ body {
     background: transparent;
     border-top: 1px solid #f0f0f0;
 }
+
+/* 弹窗公告正文（0.9.1）：仅作用于 .ann-md，避免污染 Bootstrap */
+.ann-md {
+    font-size: 0.95rem;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+}
+
+.ann-md h2 { font-size: 1.15rem; margin-top: 1rem; }
+
+.ann-md h3 { font-size: 1rem; margin-top: 0.75rem; margin-bottom: 0.5rem; }
+
+.ann-md h4 { font-size: 0.95rem; margin-top: 0.6rem; }
+
+.ann-md p { margin-bottom: 0.6rem; }
+
+.ann-md ul,
+.ann-md ol { padding-left: 1.4rem; margin-bottom: 0.6rem; }
+
+.ann-md li { margin-bottom: 0.25rem; }
+
+.ann-md code {
+    background: rgba(0, 0, 0, 0.05);
+    padding: 0.1rem 0.3rem;
+    border-radius: 0.2rem;
+}
+
+.ann-md pre {
+    background: rgba(0, 0, 0, 0.05);
+    padding: 0.6rem 0.8rem;
+    border-radius: 0.3rem;
+    overflow-x: auto;
+}
+
+.ann-md pre code { background: none; padding: 0; }
+
+.ann-md blockquote {
+    border-left: 3px solid #adb5bd;
+    padding-left: 0.8rem;
+    color: #6c757d;
+    margin-bottom: 0.6rem;
+}
+
+.ann-md table { width: 100%; margin-bottom: 0.6rem; border-collapse: collapse; }
+
+.ann-md th,
+.ann-md td { border: 1px solid rgba(0, 0, 0, 0.15); padding: 0.35rem 0.5rem; }
+
+.ann-md hr { margin: 0.8rem 0; }
+
+.ann-md-plain { white-space: pre-wrap; }

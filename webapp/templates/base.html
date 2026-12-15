@@ -110,8 +110,43 @@
         </div>
     </div>
 
+    <!-- 弹窗公告（0.9.1）：内容由服务端抓取并判定是否展示，前端只负责渲染
+         唯一出口是 footer 的「知道了」：遮罩(static) / ESC(keyboard=false) / × 均不可关闭 -->
+    <div class="modal fade" id="announcement-modal" tabindex="-1" aria-hidden="true"
+         data-bs-backdrop="static" data-bs-keyboard="false">
+        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+            <div class="modal-content border-info" id="announcement-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">
+                        <i class="bi bi-megaphone"></i>
+                        <span id="announcement-title">公告</span>
+                    </h5>
+                    <!-- 右上角（原 × 位置）：重新抓取源站并刷新弹窗内容；所有登录用户可用 -->
+                    <button type="button" class="btn btn-outline-primary btn-sm ms-auto text-nowrap"
+                            id="announcement-refresh-btn">
+                        <i class="bi bi-arrow-clockwise"></i>
+                        <span id="announcement-refresh-label">获取最新公告</span>
+                    </button>
+                </div>
+                <div class="modal-body">
+                    <div id="announcement-body" class="ann-md"></div>
+                </div>
+                <div class="modal-footer">
+                    <div class="form-check me-auto">
+                        <input class="form-check-input" type="checkbox" id="announcement-never">
+                        <label class="form-check-label small" for="announcement-never">不再显示此广告</label>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" id="announcement-ok">知道了</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script src="{{ url_for('static', filename='vendor/bootstrap/5.3.2/bootstrap.bundle.min.js') }}"></script>
     <script src="{{ static_v('js/app.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/marked/18.4.1/marked.umd.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/dompurify/3.5.1/purify.min.js') }}"></script>
+    <script src="{{ static_v('js/announcement.js') }}"></script>
     {% block scripts %}{% endblock %}
 </body>
 </html>

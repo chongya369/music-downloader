@@ -27,6 +27,10 @@
 - GET    /api/stats               获取统计数据（总览页用）
 - GET    /api/settings            获取配置
 - PUT    /api/settings            保存配置
+- GET    /api/announcement        获取应展示的公告（最新一期；?force=1 绕过已读与本次登录已展示）
+- POST   /api/announcement/dismiss 记录「不再提示」（按公告日期）
+- GET    /api/announcement/status 公告抓取状态（仅管理员）
+- POST   /api/announcement/refresh 弹窗【获取最新公告】重新抓取（所有登录用户；全局 60s 节流）
 - GET    /api/ncm/status          获取内置网易云API服务状态
 - POST   /api/ncm/start           启动内置网易云API服务
 - POST   /api/ncm/stop            停止内置网易云API服务
@@ -43,6 +47,7 @@
 import logging
 import os
 import sys
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 import json as _json
@@ -968,9 +973,13 @@ def redownload_songs():
     })
 
 
-def _resolve_output_dir() -> Path:
-    """解析下载输出目录（与 task_manager._get_downloader 同款逻辑）"""
-    output_dir = Setting.get("output_dir", "downloads")
+def _resolve_output_dir(output_dir: str | None = None) -> Path:
+    """解析下载输出目录（与 task_manager._get_downloader 同款逻辑）
+
+    ``output_dir`` 为 None 时读取当前配置；传入候选值用于保存配置前校验。
+    """
+    if output_dir is None:
+        output_dir = Setting.get("output_dir", "downloads")
     p = Path(output_dir)
     if not p.is_absolute():
         if getattr(sys, "frozen", False):
@@ -980,6 +989,45 @@ def _resolve_output_dir() -> Path:
             root = Path(__file__).resolve().parent.parent.parent
         p = root / output_dir
     return p.resolve()
+
+
+# 保存配置时下载目录读写校验的统一提示（前端直接 toast 展示）
+_OUTPUT_DIR_PERM_MSG = "当前设置下载目录无读写权限，请检查"
+
+
+def _check_output_dir_writable(output_dir: str) -> str:
+    """校验候选下载目录可用（仅当保存配置且 output_dir 被修改时调用）
+
+    权限判定不能依赖 os.access（Windows 只检查只读属性、不检查 ACL），
+    改为实际创建目录并写入/读回探针文件，结果与 worker 运行时一致。
+    清理探针失败不作为权限判定依据（Windows 下杀毒/索引器瞬时占用会
+    导致删除报错，不应误拦保存）。
+
+    Returns:
+        空串表示通过；否则返回用户可见错误提示
+    """
+    path = _resolve_output_dir(output_dir)
+    tmp = None
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            return _OUTPUT_DIR_PERM_MSG
+        fd, tmp = tempfile.mkstemp(prefix=".deen_rw_", dir=str(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("ok")
+        with open(tmp, "r", encoding="utf-8") as f:
+            if f.read() != "ok":
+                return _OUTPUT_DIR_PERM_MSG
+    except (OSError, ValueError) as e:
+        logger.warning("下载目录读写校验未通过: %s (%s)", path, e)
+        return _OUTPUT_DIR_PERM_MSG
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError as e:
+                logger.warning("下载目录探针文件清理失败: %s (%s)", tmp, e)
+    return ""
 
 
 def _delete_song_file(file_path: str) -> tuple[bool, str]:
@@ -1285,6 +1333,17 @@ def save_settings():
             return jsonify({"code": 1,
                             "msg": "酷狗音乐API服务运行中，请先停止服务再修改端口"}), 400
 
+    # 下载目录校验：仅当提交值与当前值不同时检查新目录可读写（默认目录不变；
+    # 未修改时跳过，避免存量不可写目录阻断其它设置项的保存）。必须在任何
+    # Setting.set 之前执行，校验失败时不落库任何字段。
+    if "output_dir" in data:
+        cur_out = Setting.get("output_dir", DEFAULT_SETTINGS["output_dir"])
+        new_out = str(data.get("output_dir") or "").strip()
+        if new_out != str(cur_out or "").strip():
+            out_err = _check_output_dir_writable(new_out)
+            if out_err:
+                return jsonify({"code": 1, "msg": out_err}), 400
+
     port_changed = False
     warns = []
     for key, value in data.items():
@@ -1321,6 +1380,112 @@ def save_settings():
     if warns:
         msg += "；" + "；".join(warns)
     return jsonify({"code": 0, "msg": msg})
+
+
+# ======================================================================
+# 弹窗公告（0.9.1）
+# ======================================================================
+@api_bp.route("/announcement")
+def get_announcement():
+    """获取应展示的公告（最新一期）；不展示时 data 为 null
+
+    展示节奏由服务端 session 控制（每次登录一次）：返回公告时写
+    session["ann_shown_date"]，同一 session 内再次请求即返回 null。
+
+    ?force=1（总览页【查看最新公告】）绕过「已读」与「本次登录已展示」
+    标记，且**不写** session 标记——按钮查看不影响「每次登录只弹一次」。
+    """
+    user = current_user()
+    if not user:
+        return jsonify({"code": 401, "msg": "未登录或登录已过期"}), 401
+    from announcement import get_service
+    force = (request.args.get("force") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    dismissed = models.get_announcement_dismissed(user.id)
+    data = get_service().get_payload(
+        dismissed, current_app.config.get("APP_VERSION", ""), force=force
+    )
+    if data is None:
+        # 空结果不写标记：避免「没展示却记成已展示」
+        return jsonify({"code": 0, "data": None})
+    if not force:
+        if str(session.get("ann_shown_date") or "") == str(data["date"]):
+            return jsonify({"code": 0, "data": None})   # 本次登录已展示过
+        session["ann_shown_date"] = str(data["date"])
+    return jsonify({"code": 0, "data": data})
+
+
+@api_bp.route("/announcement/dismiss", methods=["POST"])
+def dismiss_announcement():
+    """记录「不再提示」
+
+    日期一律取服务端当前公告的 date，不接受前端传参——否则前端可提交
+    未来日期（如 9999-12-31）永久屏蔽所有后续公告。
+    """
+    user = current_user()
+    if not user:
+        return jsonify({"code": 401, "msg": "未登录或登录已过期"}), 401
+    from announcement import get_service
+    ann = get_service().get_current()
+    if not ann or not ann.get("date"):
+        return jsonify({"code": 0, "msg": "当前没有可屏蔽的公告"})
+    if not models.set_announcement_dismissed(user.id, ann["date"]):
+        return jsonify({"code": 1, "msg": "记录失败，请稍后重试"}), 500
+    return jsonify({"code": 0, "msg": "已设置为不再提示"})
+
+
+@api_bp.route("/announcement/status")
+def announcement_status():
+    """公告抓取状态（仅管理员；只读内存，不触发网络请求）"""
+    err = _require_admin()
+    if err:
+        return err
+    from announcement import get_service
+    return jsonify({"code": 0, "data": get_service().status()})
+
+
+@api_bp.route("/announcement/refresh", methods=["POST"])
+def refresh_announcement():
+    """弹窗【获取最新公告】：重新抓取一次（所有登录用户；服务端全局 60s 节流）
+
+    节流：announcement.manual_refresh() 锁内先占位再抓取，冷却期内返回
+    HTTP 429 + retry_after（不发起上游请求、也不阻塞等待）。
+    成功后返回最新公告快照（force 语义：已读/已展示标记不拦截），并把
+    session["ann_shown_date"] 更新为该日期——弹窗已展示这一期，关闭后
+    切页不会再自动重弹；失败时 announcement 为 null（保留旧缓存）。
+    """
+    user = current_user()
+    if not user:
+        return jsonify({"code": 401, "msg": "未登录或登录已过期"}), 401
+    from announcement import get_service, MANUAL_REFRESH_INTERVAL_SECONDS
+    svc = get_service()
+    status, retry_after = svc.manual_refresh()
+    if status == "throttled":
+        return jsonify({
+            "code": 1,
+            "msg": f"操作过于频繁，请 {retry_after} 秒后再试",
+            "retry_after": retry_after,
+        }), 429
+    ok = status == "ok"
+    payload = None
+    if ok:
+        dismissed = models.get_announcement_dismissed(user.id)
+        payload = svc.get_payload(
+            dismissed, current_app.config.get("APP_VERSION", ""), force=True
+        )
+        if payload:
+            session["ann_shown_date"] = str(payload["date"])
+    return jsonify({
+        "code": 0,
+        "msg": "刷新成功" if ok else "刷新失败，详见日志",
+        "data": {
+            "ok": ok,
+            "retry_after": MANUAL_REFRESH_INTERVAL_SECONDS,
+            "announcement": payload,
+            "status": svc.status(),
+        },
+    })
 
 
 # ======================================================================

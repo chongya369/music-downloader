@@ -1582,6 +1582,46 @@ def delete_user(conn: sqlite3.Connection, uid: int) -> int:
     return conn.execute("DELETE FROM users WHERE id = ?", (uid,)).rowcount
 
 
+def _is_iso_date(value: str) -> bool:
+    """YYYY-MM-DD 且为真实日期"""
+    parts = str(value or "").split("-")
+    if len(parts) != 3 or [len(x) for x in parts] != [4, 2, 2]:
+        return False
+    if not all(x.isdigit() for x in parts):
+        return False
+    try:
+        datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return False
+    return True
+
+
+def get_announcement_dismissed(uid: int) -> str:
+    """读取用户「不再提示」的公告日期（ISO YYYY-MM-DD；未设置/旧库无列返回空串）"""
+    with db_conn() as conn:
+        if "announcement_dismissed_date" not in _column_names(conn, "users"):
+            return ""
+        row = conn.execute(
+            "SELECT announcement_dismissed_date FROM users WHERE id = ?", (uid,)
+        ).fetchone()
+    return str(row["announcement_dismissed_date"] or "") if row else ""
+
+
+def set_announcement_dismissed(uid: int, value: str) -> bool:
+    """记录「不再提示」：仅接受 ISO YYYY-MM-DD，非法值忽略并返回 False"""
+    text = str(value or "").strip()
+    if not _is_iso_date(text):
+        return False
+    with db_conn(write=True) as conn:
+        if "announcement_dismissed_date" not in _column_names(conn, "users"):
+            return False
+        conn.execute(
+            "UPDATE users SET announcement_dismissed_date = ? WHERE id = ?",
+            (text, uid),
+        )
+    return True
+
+
 # ======================================================================
 # 建表 DDL（与现库 sqlite_master 逐列一致）
 # ----------------------------------------------------------------------
@@ -1689,6 +1729,7 @@ CREATE TABLE IF NOT EXISTS users (
     last_login_at DATETIME,
     must_change_password BOOLEAN NOT NULL,
     fnos_uid VARCHAR(32),
+    announcement_dismissed_date VARCHAR(10),
     PRIMARY KEY (id),
     UNIQUE (username)
 )
@@ -1941,6 +1982,10 @@ def init_db(app, db_path: str = "downloads.db") -> None:
                              "BOOLEAN DEFAULT 0 NOT NULL")
             if "fnos_uid" not in cols:
                 conn.execute("ALTER TABLE users ADD COLUMN fnos_uid VARCHAR(32)")
+            # 弹窗公告「不再提示」（0.9.1）：可空，NULL/空串=未读
+            if "announcement_dismissed_date" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN "
+                             "announcement_dismissed_date VARCHAR(10)")
         # 一个飞牛账号只能绑定一个宿主账号；SQLite 唯一索引允许多个 NULL（未绑定）
         if _table_exists(conn, "users") and "fnos_uid" in _column_names(conn, "users"):
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_fnos_uid "

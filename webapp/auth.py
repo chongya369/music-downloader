@@ -149,6 +149,8 @@ def gateway_auto_login() -> bool:
     session["auth_source"] = "gateway"
     session["fnos_uid"] = userid
     session["fnos_username"] = username
+    # 新建会话即新一次登录：清掉可能残留的「本次登录已展示的公告日期」
+    session.pop("ann_shown_date", None)
     logger.info("网关免密登录：fnOS 用户 %s(uid=%s) -> 宿主账号 %s（匹配方式: %s）",
                 username, userid, user.username, matched)
     return True

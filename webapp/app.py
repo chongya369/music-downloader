@@ -64,6 +64,7 @@ from core.providers.kugou import bridge as kugou_bridge
 from core.providers.netease import bridge
 from core.providers.qq import bridge as qq_bridge
 from routes.api import api_bp
+from announcement import CACHE_FILENAME, get_service as get_announcement_service
 from routes.views import views_bp
 from version import get_version
 
@@ -252,6 +253,11 @@ app.register_blueprint(api_bp, url_prefix="/api")
 task_manager = TaskManager()
 app.config["TASK_MANAGER"] = task_manager
 
+# 弹窗公告服务（0.9.1）：缓存落数据目录；线程只在 main() 内 start()，
+# import 阶段不起线程、不读网络（测试友好）
+announcement_service = get_announcement_service()
+announcement_service.configure(DB_PATH.parent / CACHE_FILENAME)
+
 
 @app.after_request
 def _no_cache_html(resp):
@@ -413,6 +419,7 @@ def main() -> None:
     ).start()
     logger.info("API 服务转后台启动，Web 服务先行就绪")
     task_manager.start()
+    announcement_service.start()   # 首抓延迟 20s，之后每 12 小时一次
     logger.info("=" * 50)
     logger.info("Deen音乐下载器 Web 服务启动 (v%s)", __version__)
     if GATEWAY_SOCKET:
@@ -424,6 +431,7 @@ def main() -> None:
         serve(app, GATEWAY_SOCKET, GATEWAY_PREFIX, host, port)
     finally:
         task_manager.stop()
+        announcement_service.stop()
         ncm_bridge.stop()          # 主程序退出 -> 自动关闭 API 服务
         qq_bridge_inst.stop()      # 主程序退出 -> 自动关闭 QQ音乐API 服务
         kugou_bridge_inst.stop()   # 主程序退出 -> 自动关闭 酷狗音乐API 服务
