@@ -2,6 +2,31 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.10.0（2026-12-16）
+
+### 重大变更
+
+- **Apple Music 集成（AMDL）**：内置 `api/amdl`（Linux）/`api/amdl.exe`（Windows）子进程桥（`AmdlBridge` + `core/apple/client.py`），设置页新增 Apple 区块与管理员登录代理（含两步验证），状态接口 `GET /api/apple/status`
+- **Apple 目录搜索与预览**：搜索支持 Apple Music 平台与歌单类型（按 `has_more`/`next_offset` 翻页，响应带 `url`）；专辑/歌单预览支持 `kind=album|playlist`；列表不显示总数
+- **Apple 下载桥**：单曲/专辑/歌单下载经 AMDL 作业，缓存到 `<output_dir>/.apple-cache` 后按 Deen 命名规则搬运（移动）、大小校验、落库歌曲与任务状态，搬运后清理 AMDL 记录
+- **Apple 歌单关注与同步**：支持目录歌单链接/`pl.` ID；新增 `playlists.external_id` 与合成 id（`8000000000000` 起）；同步复用既有判定顺序并经 `AppleManager` 入队
+- **未知平台严格校验**：8 个发现页端点改为空串回落 netease、非空未知值 400；Apple 在榜单/热门/分类返回「暂不支持」；`test_discover_routes` T6 同步更新
+- **Apple 独立失败原因**：新增 13 个 `apple.*` reason_code 与文案（`apple.not_enabled` 随开关移除）；任务以 `platform='apple'`、`account_id=NULL` 复用
+- **Apple 账号统一管理**：账号管理页新增「Apple Music」页签与只读卡片，账号落 `accounts` 表（`external_id`/`region`），AMDL 为真相源支持登录/对账/启停/设为默认/测试/登出/删除，写操作仅管理员
+- **Apple 服务设置对齐**：设置页删除「启用 Apple Music」开关与登录区块（`apple_enabled`/`apple.not_enabled` 移除），改为 AMDL 服务端口与启停（运行中禁改端口）；状态与账号列表全员只读
+
+### 修复
+
+- **Apple 单曲任务永久卡 `pending`**：AMDL 单曲解析为专辑记录后不再返回 pending 条目，原逻辑按 `q=<song_id>` 查记录恒为空且无超时；现改为 `album_hint` 直读记录、pending 消失后按 5→10→20→30s 退避重提交原 URL 换取权威资源，180s 未收敛则以 `apple.pending_failed` 终态，可重试
+
+### 其他
+
+- 新增 `apple_jobs` 旁表与 `playlists.external_id` 自动补列迁移；不新增 `level_apple`，Apple 音质使用独立设置键
+- 新增 8 个 `apple_*` 设置键（启用/自动启动/端口 45604/storefront/无损格式/音质优先级/超时/缓存目录）
+- 打包/CI/Dockerfile 纳入 AMDL 二进制与执行位；`DEEN_BUILD_WITHOUT_AMDL=1` 可跳过内置（AGPL-3.0 合规开关）；`api/readme.txt` 补充来源与许可
+- 新增测试：`test_apple_client/bridge/mover/manager/playlist/routes/accounts.py`
+- 导入/导出账号自动跳过/排除 Apple 行（Apple 账号无 Cookie 可导出）；`accounts` 表新增列由 `init_db` 自动补列迁移，旧库原地可用
+
 ## 0.9.1（2026-12-14）
 
 ### 重大变更

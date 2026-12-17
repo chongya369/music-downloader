@@ -17,6 +17,9 @@
 
 provider 侧以字面量写 ``err_kind``（core 不反向依赖 webapp），
 ``test_failure_reasons.py`` 会断言两侧取值一致，避免漂移。
+
+``apple.*`` 原因码由 AppleManager 状态映射直接产生，不经 provider ``err_kind``
+（Apple Music 走 AMDL 下载桥，不走三平台直链管线）。
 """
 
 import logging
@@ -73,6 +76,21 @@ class ReasonCode:
     # ---- 元数据 ----
     META_EMPTY_TITLE = "meta.empty_title"
     META_TAG_WRITE = "meta.tag_write"
+
+    # ---- Apple Music（AMDL 下载桥） ----
+    APPLE_UNREACHABLE = "apple.unreachable"
+    APPLE_ACCOUNT_MISSING = "apple.account_missing"
+    APPLE_REGION_MISMATCH = "apple.region_mismatch"
+    APPLE_RATE_LIMITED = "apple.rate_limited"
+    APPLE_CATALOG_NOT_FOUND = "apple.catalog_not_found"
+    APPLE_UPSTREAM_TIMEOUT = "apple.upstream_timeout"
+    APPLE_UPSTREAM_ERROR = "apple.upstream_error"
+    APPLE_QUEUE_FULL = "apple.queue_full"
+    APPLE_INVALID_URL = "apple.invalid_url"
+    APPLE_ALREADY_DOWNLOADED = "apple.already_downloaded"
+    APPLE_ITEM_FAILED = "apple.item_failed"
+    APPLE_MOVE_FAILED = "apple.move_failed"
+    APPLE_PENDING_FAILED = "apple.pending_failed"
 
     # ---- 兜底 ----
     INTERNAL_UNEXPECTED = "internal.unexpected"
@@ -145,6 +163,33 @@ REASON_TEXT: dict[str, str] = {
         "全部账号本月下载额度已满｜请跨月后重试或调整额度",
     ReasonCode.ACC_HOURLY_FULL:
         "全部账号本小时下载额度已满，等待恢复后自动继续",
+    # ---------------- Apple Music（AMDL） ----------------
+    ReasonCode.APPLE_UNREACHABLE:
+        "Apple 服务未就绪（{msg}）｜请检查内置服务状态与端口占用",
+    ReasonCode.APPLE_ACCOUNT_MISSING:
+        "未登录 Apple Music 账号｜请管理员在账号管理页完成登录（含两步验证）",
+    ReasonCode.APPLE_REGION_MISMATCH:
+        "账号区域不覆盖该曲目区域（{msg}）｜请更换账号或改用账号区域内的链接",
+    ReasonCode.APPLE_RATE_LIMITED:
+        "Apple 接口限流｜请稍后重试（等待时长见服务日志）",
+    ReasonCode.APPLE_CATALOG_NOT_FOUND:
+        "该区域目录中不存在此资源｜请确认链接或切换区域",
+    ReasonCode.APPLE_UPSTREAM_TIMEOUT:
+        "Apple 目录响应超时｜请稍后重试",
+    ReasonCode.APPLE_UPSTREAM_ERROR:
+        "Apple 接口暂不可用（{msg}）｜请稍后重试或查看服务日志",
+    ReasonCode.APPLE_QUEUE_FULL:
+        "Apple 下载队列已满｜稍后自动重试",
+    ReasonCode.APPLE_INVALID_URL:
+        "链接不受支持（需带区域；不支持音乐视频与直播电台）｜请使用搜索结果给出的链接",
+    ReasonCode.APPLE_ALREADY_DOWNLOADED:
+        "该曲目在 Apple 侧已完成｜如需重下请使用「重新下载」",
+    ReasonCode.APPLE_ITEM_FAILED:
+        "Apple 侧未完成该曲目（{msg}）｜可在下载历史重试",
+    ReasonCode.APPLE_MOVE_FAILED:
+        "文件搬运未完成（{msg}）｜请检查下载目录权限与磁盘空间",
+    ReasonCode.APPLE_PENDING_FAILED:
+        "Apple 侧解析未完成（{msg}）｜可重试或更换链接",
     # ---------------- 兜底 ----------------
     ReasonCode.INTERNAL_UNEXPECTED:
         "任务处理中断（阶段={stage}，类型={type}）｜请反馈该信息",

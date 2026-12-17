@@ -127,7 +127,8 @@ COPY --chown=deen:deen webapp/ /app/webapp/
 # PATH symlink is needed.
 RUN chmod +x /app/api/ncm-api-linux-x64 \
               /app/api/qqmusic-api-linux-x64 \
-              /app/api/kugou_api_linux
+              /app/api/kugou_api_linux \
+              /app/api/amdl
 
 # Grant the runtime `deen` user write access to /app. The app writes:
 #   - /app/logs/webapp.log             (Flask logger via webapp/app.py)

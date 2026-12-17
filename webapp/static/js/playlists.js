@@ -2,10 +2,14 @@
 
 let defaultPlaylistLimit = 50;  // 添加歌单时的默认下载数量（来自设置）
 
-// 平台列表（模板注入的 window._AVAILABLE_PLATFORMS，配置驱动）
-const _PLATFORMS = Array.isArray(window._AVAILABLE_PLATFORMS) ? window._AVAILABLE_PLATFORMS : [];
+// 平台列表（模板注入：三平台 + 搜索平台 Apple Music）
+const _AVAILABLE = Array.isArray(window._AVAILABLE_PLATFORMS) ? window._AVAILABLE_PLATFORMS : [];
+const _SEARCH_EXTRA = Array.isArray(window._SEARCH_PLATFORMS) ? window._SEARCH_PLATFORMS : [];
+const _PLATFORMS = _AVAILABLE.concat(
+    _SEARCH_EXTRA.filter(x => !_AVAILABLE.some(y => y.key === x.key)));
 
 function platformName(key) {
+    if (key === "apple") return "Apple Music";
     const p = _PLATFORMS.find(x => x.key === key);
     return p ? p.name : key;
 }
@@ -84,7 +88,7 @@ async function loadPlaylists() {
             const checked = p.enabled ? "checked" : "";
             const syncTime = p.last_synced_at || "从未同步";
             const platformBadge = p.platform_name
-                ? `<span class="badge-platform badge ${p.platform === 'qq' ? 'bg-info' : 'bg-primary'}">${escapeHtml(p.platform_name)}</span> `
+                ? `<span class="badge-platform badge ${p.platform === 'qq' ? 'bg-info' : (p.platform === 'apple' ? 'bg-danger' : 'bg-primary')}">${escapeHtml(p.platform_name)}</span> `
                 : "";
             return `
                 <tr>
@@ -451,9 +455,10 @@ document.getElementById("fav-modal").addEventListener("hidden.bs.modal", () => {
 let _searchState = {
     platform: document.getElementById("search-platform").value || "netease",
     keyword: "",
-    type: "song",     // song | album
+    type: "song",     // song | album | playlist（仅 apple）
     limit: 50,
     page: 1,
+    offset: 0,
 };
 
 // 请求序号：切换平台/重复搜索时递增，响应回来若序号已变则丢弃（防旧平台
@@ -463,7 +468,7 @@ let _searchSeq = 0;
 let _searchBusy = false;
 // 最近一次分页数据（单一数据源：忙碌态切换后据此重算按钮禁用态，
 // 避免「请求结束时 updateSearchPagination 已按忙碌态算过一次」导致翻页永久禁用）
-let _pageState = { curPage: 1, pages: 0, total: 0 };
+let _pageState = { curPage: 1, pages: 0, total: 0, hasMore: null, nextOffset: null };
 
 function _setSearchBusy(busy) {
     _searchBusy = busy;
@@ -471,8 +476,38 @@ function _setSearchBusy(busy) {
     document.getElementById("btn-search-download-all").disabled = busy;
     const prev = document.getElementById("btn-search-prev");
     const next = document.getElementById("btn-search-next");
+    const moreMode = _pageState.hasMore !== null && _pageState.hasMore !== undefined;
     prev.disabled = busy || _pageState.curPage <= 1;
-    next.disabled = busy || _pageState.curPage >= _pageState.pages || _pageState.pages === 0;
+    next.disabled = busy || (moreMode ? !_pageState.hasMore
+        : (_pageState.curPage >= _pageState.pages || _pageState.pages === 0));
+}
+
+// Apple 平台 UI 切换：显示歌单类型；隐藏榜单/热门子页与「全部下载」
+function _syncSearchPlatformUI(platform) {
+    const isApple = platform === "apple";
+    const plOpt = document.getElementById("search-type-playlist");
+    if (plOpt) plOpt.style.display = isApple ? "" : "none";
+    const typeSel = document.getElementById("search-type");
+    if (!isApple && typeSel && typeSel.value === "playlist") {
+        typeSel.value = "song";
+        _searchState.type = "song";
+    }
+    document.querySelectorAll("#search-subtabs .nav-link").forEach(n => {
+        if (n.dataset.subtab !== "search") n.classList.toggle("d-none", isApple);
+    });
+    if (isApple && typeof _discoverState !== "undefined" && _discoverState.subtab !== "search") {
+        _switchSubtabs("search");
+    }
+    _syncDownloadAllVisibility();
+}
+
+function _syncDownloadAllVisibility() {
+    const btn = document.getElementById("btn-search-download-all");
+    if (!btn) return;
+    const type = document.getElementById("search-type").value;
+    const platform = document.getElementById("search-platform").value || _searchState.platform;
+    const hide = type === "album" || type === "playlist" || platform === "apple";
+    btn.style.display = hide ? "none" : "";
 }
 
 // 清空结果区（同步执行，不等新响应）：切换平台/类型时立即调用，
@@ -498,6 +533,9 @@ document.getElementById("search-platform").addEventListener("change", function()
     if (platform === _searchState.platform) return;
     _searchState.platform = platform;
     _searchState.page = 1;
+    _searchState.offset = 0;
+    _searchState.type = document.getElementById("search-type").value || "song";
+    _syncSearchPlatformUI(platform);
     _invalidateSearch();
     _resetSearchView();
     document.getElementById("search-title").textContent = `搜索结果（${platformName(platform)}）`;
@@ -511,6 +549,7 @@ document.getElementById("search-platform").addEventListener("change", function()
 document.getElementById("search-limit").addEventListener("change", function() {
     _searchState.limit = parseInt(this.value) || 50;
     _searchState.page = 1;
+    _searchState.offset = 0;
 });
 
 // 搜索按钮（以表单当前值提交）
@@ -523,6 +562,7 @@ document.getElementById("btn-search").addEventListener("click", () => {
     _searchState.limit = parseInt(document.getElementById("search-limit").value) || 50;
     _searchState.keyword = kw;
     _searchState.page = 1;
+    _searchState.offset = 0;
     loadSearchResults();
 });
 
@@ -538,11 +578,12 @@ document.getElementById("search-keyword").addEventListener("keypress", function(
 document.getElementById("search-type").addEventListener("change", function() {
     _searchState.type = this.value;
     _searchState.page = 1;
-    const isAlbum = this.value === "album";
-    document.getElementById("search-result-song").classList.toggle("d-none", isAlbum);
-    document.getElementById("search-result-album").classList.toggle("d-none", !isAlbum);
+    _searchState.offset = 0;
+    const isCollection = this.value === "album" || this.value === "playlist";
+    document.getElementById("search-result-song").classList.toggle("d-none", isCollection);
+    document.getElementById("search-result-album").classList.toggle("d-none", !isCollection);
     // "全部下载"按钮仅歌曲/歌手模式显示
-    document.getElementById("btn-search-download-all").style.display = isAlbum ? "none" : "";
+    _syncDownloadAllVisibility();
     _invalidateSearch();
     _resetSearchView();
 });
@@ -554,7 +595,7 @@ document.getElementById("btn-search-download-all").addEventListener("click", asy
     if (_searchBusy) return;
     const platform = _searchState.platform;
     const limit = _searchState.limit;
-    const offset = (_searchState.page - 1) * limit;
+    const offset = _searchState.offset || ((_searchState.page - 1) * limit);
     if (!confirm(`将在【${platformName(platform)}】下载当前页搜索结果（第 ${_searchState.page} 页），并应用排除关键字过滤。确定继续？`)) return;
     const btn = this;
     btn.disabled = true;
@@ -588,16 +629,29 @@ document.getElementById("btn-search-download-all").addEventListener("click", asy
 // 分页：上一页
 document.getElementById("btn-search-prev").addEventListener("click", () => {
     if (_searchBusy) return;
-    if (_searchState.page > 1) {
+    const limit = _searchState.limit;
+    if (_searchState.offset > 0) {
+        _searchState.offset = Math.max(0, _searchState.offset - limit);
+        _searchState.page = Math.floor(_searchState.offset / limit) + 1;
+        loadSearchResults();
+    } else if (_searchState.page > 1) {
         _searchState.page--;
         loadSearchResults();
     }
 });
 
-// 分页：下一页
+// 分页：下一页（Apple 按 next_offset 翻页，保持 limit 不变）
 document.getElementById("btn-search-next").addEventListener("click", () => {
     if (_searchBusy) return;
-    _searchState.page++;
+    const limit = _searchState.limit;
+    if (_pageState.hasMore !== null && _pageState.hasMore !== undefined) {
+        if (!_pageState.hasMore || _pageState.nextOffset === null || _pageState.nextOffset === undefined) return;
+        _searchState.offset = _pageState.nextOffset;
+        _searchState.page = Math.floor(_searchState.offset / limit) + 1;
+    } else {
+        _searchState.page++;
+        _searchState.offset = (_searchState.page - 1) * limit;
+    }
     loadSearchResults();
 });
 
@@ -607,21 +661,23 @@ async function loadSearchResults() {
     const type = _searchState.type;
     const limit = _searchState.limit;
     const platform = _searchState.platform;
-    const page = _searchState.page;
-    const offset = (page - 1) * limit;
+    const offset = _searchState.offset || 0;
+    const page = Math.floor(offset / limit) + 1;
     const isAlbum = type === "album";
+    const isPlaylist = type === "playlist";
+    const isCollection = isAlbum || isPlaylist;
     const seq = ++_searchSeq;
 
     // 同步下拉框状态（防止外部调用未同步）
     document.getElementById("search-type").value = type;
-    document.getElementById("search-result-song").classList.toggle("d-none", isAlbum);
-    document.getElementById("search-result-album").classList.toggle("d-none", !isAlbum);
-    document.getElementById("btn-search-download-all").style.display = isAlbum ? "none" : "";
+    document.getElementById("search-result-song").classList.toggle("d-none", isCollection);
+    document.getElementById("search-result-album").classList.toggle("d-none", !isCollection);
+    _syncDownloadAllVisibility();
 
-    const tbody = document.getElementById(isAlbum ? "search-tbody-album" : "search-tbody-song");
-    const titleEl = document.getElementById(isAlbum ? "search-title-album" : "search-title");
+    const tbody = document.getElementById(isCollection ? "search-tbody-album" : "search-tbody-song");
+    const titleEl = document.getElementById(isCollection ? "search-title-album" : "search-title");
     titleEl.textContent = `搜索结果: ${keyword}（${platformName(platform)} · 第 ${page} 页）`;
-    const colspan = isAlbum ? 6 : 7;
+    const colspan = isCollection ? 6 : 7;
     tbody.innerHTML = `<tr><td colspan="${colspan}" class="text-center text-muted"><span class="loading-spinner"></span> 搜索中...</td></tr>`;
     _setSearchBusy(true);
 
@@ -635,35 +691,40 @@ async function loadSearchResults() {
         const list = d.items || [];
         const total = d.total || 0;
         const pages = d.pages || 0;
-        const curPage = d.page || 1;
+        const curPage = d.page || page;
+        const hasMore = (typeof d.has_more === "boolean") ? d.has_more : null;
+        const nextOffset = (d.next_offset !== undefined && d.next_offset !== null)
+            ? d.next_offset : null;
         _searchState.page = curPage;  // 同步后端返回的实际页码
 
         if (list.length === 0) {
             tbody.innerHTML = `<tr><td colspan="${colspan}" class="text-center text-muted">无搜索结果</td></tr>`;
-            updateSearchPagination(curPage, pages, total);
+            updateSearchPagination(curPage, pages, total, hasMore, nextOffset);
             return;
         }
 
-        if (isAlbum) {
+        if (isCollection) {
+            const kind = isPlaylist ? "playlist" : "album";
+            const kindLabel = isPlaylist ? "歌单" : "专辑";
             tbody.innerHTML = list.map((a, idx) => {
                 const pubTime = a.publish_time
                     ? new Date(a.publish_time).toLocaleDateString("zh-CN")
                     : "—";
                 return `
                     <tr>
-                        <td>${(curPage - 1) * limit + idx + 1}</td>
+                        <td>${offset + idx + 1}</td>
                         <td>${escapeHtml(a.artist)}</td>
                         <td>${escapeHtml(a.name)}</td>
                         <td>${a.size || "—"}</td>
                         <td><small class="text-muted">${pubTime}</small></td>
                         <td>
                             <button class="btn btn-sm btn-outline-info btn-preview-album"
-                                data-id="${a.id}" data-name="${escapeHtml(a.name)}">
+                                data-id="${escapeHtml(String(a.id))}" data-kind="${kind}" data-name="${escapeHtml(a.name)}">
                                 <i class="bi bi-eye"></i> 预览
                             </button>
                             <button class="btn btn-sm btn-success btn-dl-album"
-                                data-id="${a.id}" data-name="${escapeHtml(a.name)}">
-                                <i class="bi bi-cloud-arrow-down"></i> 下载专辑
+                                data-id="${escapeHtml(String(a.id))}" data-kind="${kind}" data-name="${escapeHtml(a.name)}">
+                                <i class="bi bi-cloud-arrow-down"></i> 下载${kindLabel}
                             </button>
                         </td>
                     </tr>
@@ -682,7 +743,7 @@ async function loadSearchResults() {
                 const btnDisabled = s.downloaded ? "disabled" : "";
                 return `
                     <tr>
-                        <td>${(curPage - 1) * limit + idx + 1}</td>
+                        <td>${offset + idx + 1}</td>
                         <td>${escapeHtml(s.name)}</td>
                         <td>${escapeHtml(s.artists)}</td>
                         <td><small class="text-muted">${escapeHtml(s.album || "—")}</small></td>
@@ -690,8 +751,9 @@ async function loadSearchResults() {
                         <td>${statusText}</td>
                         <td>
                             <button class="btn btn-sm btn-outline-primary btn-dl-single" ${btnDisabled}
-                                data-id="${s.id}" data-name="${escapeHtml(s.name)}"
-                                data-artists="${escapeHtml(s.artists)}" data-fee="${s.fee}">
+                                data-id="${escapeHtml(String(s.id))}" data-name="${escapeHtml(s.name)}"
+                                data-artists="${escapeHtml(s.artists)}" data-fee="${s.fee}"
+                                data-url="${escapeHtml(s.url || "")}">
                                 <i class="bi bi-download"></i>
                             </button>
                         </td>
@@ -700,7 +762,7 @@ async function loadSearchResults() {
             }).join("");
             bindSingleDownload(platform);
         }
-        updateSearchPagination(curPage, pages, total);
+        updateSearchPagination(curPage, pages, total, hasMore, nextOffset);
     } catch (e) {
         if (seq !== _searchSeq) return;   // 过期请求的错误同样忽略
         tbody.innerHTML = `<tr><td colspan="${colspan}" class="text-center text-danger">搜索失败: ${escapeHtml(e.message)}</td></tr>`;
@@ -711,14 +773,20 @@ async function loadSearchResults() {
 }
 
 // 更新搜索分页控件（同时记录分页数据，供忙碌态切换后重算）
-function updateSearchPagination(curPage, totalPages, total) {
-    _pageState = { curPage, pages: totalPages, total };
+function updateSearchPagination(curPage, totalPages, total, hasMore = null, nextOffset = null) {
+    _pageState = { curPage, pages: totalPages, total, hasMore, nextOffset };
     const info = document.getElementById("search-page-info");
     const prev = document.getElementById("btn-search-prev");
     const next = document.getElementById("btn-search-next");
-    info.textContent = `第 ${curPage} 页 / 共 ${totalPages} 页（总 ${total} 个）`;
+    if (hasMore !== null && hasMore !== undefined) {
+        // Apple：AMDL 不返回总数，按 has_more / next_offset 翻页
+        info.textContent = `第 ${curPage} 页（本页 ${total} 个${hasMore ? "，还有下一页" : ""}）`;
+    } else {
+        info.textContent = `第 ${curPage} 页 / 共 ${totalPages} 页（总 ${total} 个）`;
+    }
     prev.disabled = _searchBusy || curPage <= 1;
-    next.disabled = _searchBusy || curPage >= totalPages || totalPages === 0;
+    next.disabled = _searchBusy || (hasMore !== null && hasMore !== undefined
+        ? !hasMore : (curPage >= totalPages || totalPages === 0));
 }
 
 // 单首下载（不受排除过滤限制）；platform 取自渲染这批结果的平台，
@@ -731,21 +799,24 @@ function bindSingleDownload(platform) {
             const name = this.dataset.name;
             const artists = this.dataset.artists;
             const fee = parseInt(this.dataset.fee) || 0;
+            const url = this.dataset.url || "";
             this.disabled = true;
             this.innerHTML = '<span class="loading-spinner"></span>';
             try {
+                const body = { song_id: songId, name, artists, fee, platform };
+                if (url) body.url = url;
                 const data = await api("/api/discover/download-song", {
                     method: "POST",
-                    body: JSON.stringify({ song_id: songId, name, artists, fee, platform }),
+                    body: JSON.stringify(body),
                 });
                 showToast(data.msg, "下载");
                 // 更新按钮状态
                 this.className = "btn btn-sm btn-secondary btn-dl-single";
                 this.innerHTML = '<i class="bi bi-check2"></i>';
                 this.disabled = true;
-                // 更新状态徽章（歌曲模式：第 5 列为状态）
+                // 更新状态徽章（歌曲模式：状态列索引不变）
                 const statusCell = this.closest("tr").children[5];
-                statusCell.innerHTML = '<span class="badge bg-info">下载中</span>';
+                if (statusCell) statusCell.innerHTML = '<span class="badge bg-info">下载中</span>';
             } catch (e) {
                 showToast(e.message, "错误");
                 this.disabled = false;
@@ -755,24 +826,26 @@ function bindSingleDownload(platform) {
     });
 }
 
-// 专辑下载（下载整张专辑，应用排除过滤）
+// 专辑/歌单下载（下载整张专辑或歌单，应用排除过滤）
 function bindAlbumDownload(platform) {
     document.querySelectorAll(".btn-dl-album").forEach(el => {
         el.addEventListener("click", async function() {
             if (this.disabled) return;
             const albumId = this.dataset.id;
             const albumName = this.dataset.name;
-            if (!confirm(`确定下载专辑「${albumName}」内的全部歌曲吗？\n（将应用排除关键字过滤）`)) return;
+            const kind = this.dataset.kind || "album";
+            const kindLabel = kind === "playlist" ? "歌单" : "专辑";
+            if (!confirm(`确定下载${kindLabel}「${albumName}」内的全部歌曲吗？\n（将应用排除关键字过滤）`)) return;
             this.disabled = true;
             const originalHtml = this.innerHTML;
             this.innerHTML = '<span class="loading-spinner"></span> 下载中...';
             try {
                 const data = await api("/api/discover/album-download", {
                     method: "POST",
-                    body: JSON.stringify({ album_id: albumId, album_name: albumName, platform }),
+                    body: JSON.stringify({ album_id: albumId, album_name: albumName, platform, kind }),
                     timeout: 180000,
                 });
-                showToast(data.msg, "专辑下载");
+                showToast(data.msg, kindLabel + "下载");
                 this.className = "btn btn-sm btn-secondary btn-dl-album";
                 this.innerHTML = '<i class="bi bi-check2"></i> 已入队';
                 this.disabled = true;
@@ -797,33 +870,35 @@ function bindAlbumDownload(platform) {
 // 专辑预览请求序号：连续点击不同专辑时丢弃过期响应（与 _searchSeq 同款）
 let _previewSeq = 0;
 
-// 专辑预览（只读展示，不下载、不应用排除过滤）
+// 专辑/歌单预览（只读展示，不下载、不应用排除过滤）
 // platform 取自渲染这批结果的平台，不读当前下拉值（防「切换平台后点旧行」）
 function bindAlbumPreview(platform) {
     document.querySelectorAll(".btn-preview-album").forEach(el => {
         el.addEventListener("click", async function() {
             const albumId = this.dataset.id;
             const albumName = this.dataset.name || "";
+            const kind = this.dataset.kind || "album";
+            const kindLabel = kind === "playlist" ? "歌单" : "专辑";
             const tbody = document.getElementById("album-preview-tbody");
             const countEl = document.getElementById("album-preview-count");
             const seq = ++_previewSeq;
 
             document.getElementById("album-preview-title").textContent =
-                `专辑预览：${albumName}`;
+                `${kindLabel}预览：${albumName}`;
             countEl.textContent = "";
             tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted"><span class="loading-spinner"></span> 加载中...</td></tr>';
             bootstrap.Modal.getOrCreateInstance(
                 document.getElementById("album-preview-modal")).show();
 
             try {
-                const qs = new URLSearchParams({ album_id: albumId, platform });
+                const qs = new URLSearchParams({ album_id: albumId, platform, kind });
                 // QQ 专辑需分页聚合，默认 15s 预算不足
                 const data = await api("/api/discover/album-songs?" + qs.toString(),
                                        { timeout: 60000 });
                 if (seq !== _previewSeq) return;   // 过期响应：丢弃
                 const items = (data.data && data.data.items) || [];
                 if (items.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted">未获取到曲目（专辑可能为空或上游获取失败）</td></tr>';
+                    tbody.innerHTML = `<tr><td colspan="3" class="text-center text-muted">未获取到曲目（${kindLabel}可能为空或上游获取失败）</td></tr>`;
                 } else {
                     tbody.innerHTML = items.map((t, idx) => `
                         <tr>
@@ -1159,6 +1234,7 @@ document.getElementById("btn-hot-next").addEventListener("click", () => {
 });
 
 // 初始化：加载我的歌单 + 默认下载数量 + 收藏歌单账号下拉
+_syncSearchPlatformUI(document.getElementById("search-platform").value || "netease");
 loadPlaylists();
 loadDefaultPlaylistLimit();
 loadFavAccounts();

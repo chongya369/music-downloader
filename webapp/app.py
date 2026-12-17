@@ -58,11 +58,13 @@ def _parse_data_dir_arg(argv=None):
 
 from flask import Flask, request, session
 
-from models import init_db, Setting
+from models import DEFAULT_SETTINGS, init_db, Setting
 from task_manager import TaskManager
 from core.providers.kugou import bridge as kugou_bridge
 from core.providers.netease import bridge
 from core.providers.qq import bridge as qq_bridge
+from core.apple import bridge as apple_bridge
+from apple_manager import AppleManager
 from routes.api import api_bp
 from announcement import CACHE_FILENAME, get_service as get_announcement_service
 from routes.views import views_bp
@@ -253,6 +255,11 @@ app.register_blueprint(api_bp, url_prefix="/api")
 task_manager = TaskManager()
 app.config["TASK_MANAGER"] = task_manager
 
+# Apple Music（AMDL）任务桥：线程只在 main() 内 start()，import 阶段不启线程
+apple_manager = AppleManager()
+app.config["APPLE_MANAGER"] = apple_manager
+task_manager.set_apple_manager(apple_manager)
+
 # 弹窗公告服务（0.9.1）：缓存落数据目录；线程只在 main() 内 start()，
 # import 阶段不起线程、不读网络（测试友好）
 announcement_service = get_announcement_service()
@@ -392,6 +399,19 @@ def main() -> None:
             kugou_api_port = int(Setting.get("kugou_api_port", "45603"))
         except (TypeError, ValueError):
             kugou_api_port = 45603
+        apple_auto_start = Setting.get("apple_api_auto_start", "true") == "true"
+        try:
+            apple_api_port = int(Setting.get("apple_api_port", "45604"))
+        except (TypeError, ValueError):
+            apple_api_port = 45604
+        try:
+            apple_timeout = float(Setting.get("apple_timeout_seconds", "20") or 20)
+        except (TypeError, ValueError):
+            apple_timeout = 20.0
+        apple_settings = {k: Setting.get(k, v) for k, v in
+                          DEFAULT_SETTINGS.items()
+                          if k.startswith("apple_") or k in
+                          ("output_dir", "overwrite_existing", "filename_include_album")}
     ncm_bridge = bridge.get_bridge(auto_start=auto_start, port=ncm_api_port)
     # atexit 注册必须写在 main() 内（此时单例已用真实 auto_start 创建）；
     # 若放模块顶层会在 import 时以默认 auto_start=True 先建单例，忽略用户配置
@@ -400,6 +420,10 @@ def main() -> None:
     atexit.register(qq_bridge_inst.stop)
     kugou_bridge_inst = kugou_bridge.get_bridge(auto_start=kugou_auto_start, port=kugou_api_port)
     atexit.register(kugou_bridge_inst.stop)
+    apple_bridge_inst = apple_bridge.get_bridge(auto_start=apple_auto_start, port=apple_api_port)
+    apple_bridge_inst.set_settings(apple_settings, timeout_seconds=apple_timeout)
+    atexit.register(apple_bridge_inst.stop)
+    apple_manager.set_bridge(apple_bridge_inst)
     # API 桥接后台异步启动：同步启动曾在 serve() 之前阻塞最长 6×60s，
     # 撞上飞牛启动脚本 60s socket 等待窗口导致应用启动失败（见
     # 《修复方案-API桥接后台异步启动-2026-09-27.md》§1）。
@@ -410,6 +434,7 @@ def main() -> None:
             ("网易云", ncm_bridge),
             ("QQ音乐", qq_bridge_inst),
             ("酷狗音乐", kugou_bridge_inst),
+            ("Apple Music", apple_bridge_inst),
         ],),
         name="api-bridge-starter",
         # daemon=True 是方案成立的关键：主进程退出时该线程被强制带走，
@@ -419,6 +444,7 @@ def main() -> None:
     ).start()
     logger.info("API 服务转后台启动，Web 服务先行就绪")
     task_manager.start()
+    apple_manager.start()
     announcement_service.start()   # 首抓延迟 20s，之后每 12 小时一次
     logger.info("=" * 50)
     logger.info("Deen音乐下载器 Web 服务启动 (v%s)", __version__)
@@ -430,11 +456,13 @@ def main() -> None:
     try:
         serve(app, GATEWAY_SOCKET, GATEWAY_PREFIX, host, port)
     finally:
+        apple_manager.stop()
         task_manager.stop()
         announcement_service.stop()
         ncm_bridge.stop()          # 主程序退出 -> 自动关闭 API 服务
         qq_bridge_inst.stop()      # 主程序退出 -> 自动关闭 QQ音乐API 服务
         kugou_bridge_inst.stop()   # 主程序退出 -> 自动关闭 酷狗音乐API 服务
+        apple_bridge_inst.stop()   # 主程序退出 -> 自动关闭 Apple Music(AMDL) 服务
 
 
 if __name__ == "__main__":

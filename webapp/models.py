@@ -39,13 +39,27 @@ logger = logging.getLogger("webapp")
 # 会被补置首登强制改密（routes/views.py login），避免公开默认口令长期存续
 DEFAULT_ADMIN_PASSWORD = "admin123"
 
-# 支持的音乐平台
+# 支持的音乐平台（账号/歌单类型/音质键/收藏歌单仍仅三平台）
 PLATFORMS = ["netease", "qq", "kugou"]
+# Apple Music（AMDL 桥接）：账号落 accounts 表但仅用于只读展示/账号页管理，
+# 不参与下载选号、额度与排序；音质使用独立设置键
+APPLE_PLATFORM = "apple"
 PLATFORM_NAMES = {
     "netease": "网易云",
     "qq": "QQ音乐",
     "kugou": "酷狗音乐",
+    "apple": "Apple Music",
 }
+# 搜索可用平台（三平台 + Apple）
+SEARCH_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
+# 歌单关注可用平台（三平台 + Apple）
+PLAYLIST_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
+# 收藏歌单导入仍仅三平台
+FAV_PLATFORMS = list(PLATFORMS)
+# 账号读写白名单（三平台 + Apple）；PLATFORMS 自身保持三平台不变
+ACCOUNT_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
+# Apple 歌单合成主键起点（正整数、小于 2^53，避开三平台现有数字 id 区间）
+APPLE_PLAYLIST_ID_BASE = 8_000_000_000_000
 
 
 def vip_text_for(platform: str, vip_type: int) -> str:
@@ -62,6 +76,8 @@ def vip_text_for(platform: str, vip_type: int) -> str:
         return f"绿钻VIP Lv.{vip_type}" if vip_type > 0 else "非会员"
     if platform == "kugou":
         return "VIP会员" if vip_type > 0 else "非会员"
+    if platform == "apple":
+        return "订阅有效" if vip_type > 0 else "无有效订阅"
     return {0: "非会员", 11: "黑胶VIP", 12: "SVIP"}.get(vip_type, f"vipType={vip_type}")
 
 
@@ -265,6 +281,8 @@ class Account(_Model):
         ("enabled", True),
         ("last_check_at", None),            # 上次登录校验时间
         ("created_at", datetime.now),
+        ("external_id", None),              # AMDL account id（Apple 账号同步键）
+        ("region", None),                   # Apple 账号区域（展示用）
     )
     _DT_FIELDS = ("vip_expire_at", "last_check_at", "created_at")
     _BOOL_FIELDS = ("enabled",)
@@ -286,6 +304,8 @@ class Account(_Model):
             "enabled": self.enabled,
             "last_check_at": self.last_check_at.strftime("%Y-%m-%d %H:%M:%S") if self.last_check_at else None,
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
+            "external_id": self.external_id,
+            "region": self.region,
         }
 
 
@@ -308,6 +328,7 @@ class Playlist(_Model):
         ("track_count", 0),
         ("created_at", datetime.now),
         ("account_id", None),               # 添加时所用账号（空=默认账号）
+        ("external_id", None),              # 平台真实歌单 ID（Apple 为 pl.xxx）
     )
     _DT_FIELDS = ("last_synced_at", "created_at")
     _BOOL_FIELDS = ("enabled",)
@@ -326,6 +347,7 @@ class Playlist(_Model):
             "track_count": self.track_count,
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
             "account_id": self.account_id,
+            "external_id": self.external_id,
         }
 
 
@@ -576,6 +598,14 @@ DEFAULT_SETTINGS = {
     "exclude_keywords": "",
     # 排除过滤应用范围：逗号分隔，如 "playlist,search"（两者都应用）/ "playlist" / "search" / ""（都不应用）
     "exclude_scope": "playlist,search",
+    # Apple Music（AMDL 桥接）
+    "apple_api_auto_start": "true",
+    "apple_api_port": "45604",
+    "apple_storefront": "",
+    "apple_lossless_format": "alac",
+    "apple_quality_priority": "alac,aac",
+    "apple_timeout_seconds": "20",
+    "apple_cache_dir": "",
 }
 
 
@@ -635,9 +665,10 @@ def get_api_base_url(platform: str) -> str:
 
 _ACCOUNT_COLS = ("id", "platform", "name", "cookie", "nickname", "vip_type",
                  "vip_expire_at", "quota_limit", "sort_order", "enabled",
-                 "last_check_at", "created_at")
+                 "last_check_at", "created_at", "external_id", "region")
 _PLAYLIST_COLS = ("id", "platform", "name", "type", "enabled", "limit_count",
-                  "last_synced_at", "track_count", "created_at", "account_id")
+                  "last_synced_at", "track_count", "created_at", "account_id",
+                  "external_id")
 _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "quality", "file_path", "file_size", "playlist_id",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
@@ -815,6 +846,28 @@ def update_playlist(conn: sqlite3.Connection, pid: int, **fields) -> int:
     return conn.execute(sql, params).rowcount
 
 
+def get_playlist_by_external_id(platform: str, external_id: str) -> Playlist | None:
+    """按平台 + 外部真实歌单 ID 取歌单（Apple 合成主键场景）"""
+    with db_conn() as conn:
+        row = conn.execute(
+            f'SELECT {_select_list(_PLAYLIST_COLS)} FROM playlists '
+            "WHERE platform = ? AND external_id = ?", (platform, external_id),
+        ).fetchone()
+    return _row_to(Playlist, row) if row else None
+
+
+def allocate_apple_playlist_id(conn: sqlite3.Connection) -> int:
+    """分配 Apple 歌单合成主键（>= APPLE_PLAYLIST_ID_BASE，避开既有行）"""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), ?) FROM playlists WHERE id >= ?",
+        (APPLE_PLAYLIST_ID_BASE - 1, APPLE_PLAYLIST_ID_BASE),
+    ).fetchone()
+    nid = _to_int(row[0], APPLE_PLAYLIST_ID_BASE - 1) + 1
+    while conn.execute("SELECT 1 FROM playlists WHERE id = ?", (nid,)).fetchone():
+        nid += 1
+    return nid
+
+
 def delete_playlist(conn: sqlite3.Connection, pid: int) -> int:
     return conn.execute("DELETE FROM playlists WHERE id = ?", (pid,)).rowcount
 
@@ -825,6 +878,94 @@ def count_playlists(only_enabled: bool = False) -> int:
         sql += " WHERE enabled = 1"
     with db_conn() as conn:
         return _to_int(conn.execute(sql).fetchone()[0], 0)
+
+
+# ======================================================================
+# apple_jobs（Apple 下载桥旁表，不动 download_tasks 列）
+# ======================================================================
+
+_APPLE_JOB_COLS = ("task_pk", "song_id", "platform", "storefront", "url",
+                   "resource_kind", "resource_id", "amdl_job_id", "pending_id",
+                   "state", "last_error", "created_at", "updated_at")
+_APPLE_JOB_UPDATE_COLS = frozenset(_APPLE_JOB_COLS) - {"task_pk"}
+APPLE_JOB_ACTIVE_STATES = ("submitted", "pending", "running", "moving")
+APPLE_JOB_FINAL_STATES = ("done", "failed", "cancelled")
+
+
+def _apple_job_row(row) -> dict:
+    return {c: row[c] for c in _APPLE_JOB_COLS}
+
+
+def get_apple_job(task_pk: int) -> dict | None:
+    with db_conn() as conn:
+        row = conn.execute(
+            f'SELECT {_select_list(_APPLE_JOB_COLS)} FROM apple_jobs WHERE task_pk = ?',
+            (task_pk,),
+        ).fetchone()
+    return _apple_job_row(row) if row else None
+
+
+def list_apple_jobs(states: Iterable[str] | None = None,
+                    resource_kind: str | None = None,
+                    resource_id: str | None = None,
+                    platform: str | None = None) -> list[dict]:
+    where, params = [], []
+    if states:
+        st = tuple(states)
+        where.append(f"state IN ({_in_clause(len(st))})")
+        params.extend(st)
+    if resource_kind is not None:
+        where.append("resource_kind = ?")
+        params.append(resource_kind)
+    if resource_id is not None:
+        where.append("resource_id = ?")
+        params.append(resource_id)
+    if platform is not None:
+        where.append("platform = ?")
+        params.append(platform)
+    sql = f'SELECT {_select_list(_APPLE_JOB_COLS)} FROM apple_jobs'
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at, task_pk"
+    with db_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_apple_job_row(r) for r in rows]
+
+
+def upsert_apple_job(conn: sqlite3.Connection, job: dict) -> None:
+    """写入/更新 apple_jobs 行（缺省列按默认值，时间自动补齐）"""
+    now = datetime.now()
+    data = {c: job.get(c) for c in _APPLE_JOB_COLS}
+    data["platform"] = data.get("platform") or APPLE_PLATFORM
+    data["song_id"] = str(data.get("song_id") or "")
+    data["url"] = str(data.get("url") or "")
+    data["created_at"] = data.get("created_at") or now
+    data["updated_at"] = data.get("updated_at") or now
+    cols = list(_APPLE_JOB_COLS)
+    updates = [c for c in cols if c not in ("task_pk", "created_at")]
+    sql = (f'INSERT INTO apple_jobs ({_select_list(cols)}) '
+           f'VALUES ({", ".join("?" * len(cols))}) '
+           "ON CONFLICT(task_pk) DO UPDATE SET "
+           + ", ".join(f'"{c}" = excluded."{c}"' for c in updates))
+    conn.execute(sql, tuple(_sql_value(data.get(c)) for c in cols))
+
+
+def create_apple_job(job: dict) -> None:
+    with db_conn(write=True) as conn:
+        upsert_apple_job(conn, job)
+
+
+def update_apple_job(conn: sqlite3.Connection, task_pk: int, **fields) -> int:
+    fields.setdefault("updated_at", datetime.now())
+    sql, params = _build_update("apple_jobs", _APPLE_JOB_UPDATE_COLS,
+                                "task_pk = ?", fields)
+    params.append(task_pk)
+    return conn.execute(sql, params).rowcount
+
+
+def delete_apple_job(conn: sqlite3.Connection, task_pk: int) -> int:
+    return conn.execute("DELETE FROM apple_jobs WHERE task_pk = ?",
+                        (task_pk,)).rowcount
 
 
 # ======================================================================
@@ -1250,15 +1391,29 @@ def update_tasks_where(conn: sqlite3.Connection, pks: Iterable[int], **fields) -
 
 
 def delete_task(conn: sqlite3.Connection, pk: int) -> int:
+    # 同步清理 Apple 旁表，避免 SQLite 复用 rowid 时残留登记套到新任务
+    if _table_exists(conn, "apple_jobs"):
+        conn.execute("DELETE FROM apple_jobs WHERE task_pk = ?", (pk,))
     return conn.execute("DELETE FROM download_tasks WHERE pk = ?", (pk,)).rowcount
 
 
 def delete_tasks_by_song(conn: sqlite3.Connection, sid: str, platform: str) -> int:
+    if _table_exists(conn, "apple_jobs"):
+        conn.execute(
+            "DELETE FROM apple_jobs WHERE task_pk IN "
+            "(SELECT pk FROM download_tasks WHERE song_id = ? AND platform = ?)",
+            (str(sid), platform),
+        )
     return conn.execute("DELETE FROM download_tasks WHERE song_id = ? AND platform = ?",
                         (str(sid), platform)).rowcount
 
 
 def delete_failed_tasks(conn: sqlite3.Connection) -> int:
+    if _table_exists(conn, "apple_jobs"):
+        conn.execute(
+            "DELETE FROM apple_jobs WHERE task_pk IN "
+            "(SELECT pk FROM download_tasks WHERE status = 'failed')"
+        )
     return conn.execute("DELETE FROM download_tasks WHERE status = 'failed'").rowcount
 
 
@@ -1315,19 +1470,23 @@ def claim_task(pk: int) -> tuple[int, str | None]:
     return claimed, left
 
 
-def recover_runnable_tasks() -> tuple[list[int], int]:
+def recover_runnable_tasks(exclude_platforms: Iterable[str] = ()) -> tuple[list[int], int]:
     """启动恢复：取需推进的任务 pk（按 created_at），并把 downloading 回退为 pending
 
     paused 刻意排除（用户显式状态，重启后等用户点「继续」）。
+    exclude_platforms 中的平台不参与 worker 恢复（Apple 由 AppleManager 自行恢复）。
     返回 (按 created_at 升序的 pk 列表, 被回退为 pending 的数量)。
     """
+    excl = tuple(str(x) for x in (exclude_platforms or ()) if x)
     with db_conn(write=True) as conn:
-        rows = conn.execute(
-            f'SELECT {_select_list(_TASK_COLS)} FROM download_tasks '
-            f"WHERE status IN ({_in_clause(len(RUNNABLE_TASK_STATUSES))}) "
-            "ORDER BY created_at",
-            RUNNABLE_TASK_STATUSES,
-        ).fetchall()
+        sql = (f'SELECT {_select_list(_TASK_COLS)} FROM download_tasks '
+               f"WHERE status IN ({_in_clause(len(RUNNABLE_TASK_STATUSES))}) ")
+        params = list(RUNNABLE_TASK_STATUSES)
+        if excl:
+            sql += f"AND platform NOT IN ({_in_clause(len(excl))}) "
+            params.extend(excl)
+        sql += "ORDER BY created_at"
+        rows = conn.execute(sql, params).fetchall()
         tasks = [_row_to(DownloadTask, r) for r in rows]
         reset_pks = [t.pk for t in tasks if t.status == "downloading"]
         if reset_pks:
@@ -1646,6 +1805,7 @@ CREATE TABLE IF NOT EXISTS playlists (
     track_count INTEGER,
     created_at DATETIME,
     account_id INTEGER,
+    external_id TEXT,
     PRIMARY KEY (id)
 )
 """
@@ -1664,6 +1824,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     enabled BOOLEAN,
     last_check_at DATETIME,
     created_at DATETIME,
+    external_id TEXT,
+    region TEXT,
     PRIMARY KEY (id)
 )
 """
@@ -1710,6 +1872,25 @@ CREATE TABLE IF NOT EXISTS download_tasks (
 )
 """
 
+_DDL_APPLE_JOBS = """
+CREATE TABLE IF NOT EXISTS apple_jobs (
+    task_pk INTEGER NOT NULL,
+    song_id VARCHAR(64) NOT NULL DEFAULT '',
+    platform VARCHAR(20) NOT NULL DEFAULT 'apple',
+    storefront VARCHAR(10),
+    url TEXT NOT NULL DEFAULT '',
+    resource_kind VARCHAR(20),
+    resource_id VARCHAR(64),
+    amdl_job_id VARCHAR(64),
+    pending_id INTEGER,
+    state VARCHAR(20) NOT NULL,
+    last_error TEXT,
+    created_at DATETIME,
+    updated_at DATETIME,
+    PRIMARY KEY (task_pk)
+)
+"""
+
 _DDL_SETTING = """
 CREATE TABLE IF NOT EXISTS setting (
     "key" VARCHAR(100) NOT NULL,
@@ -1740,6 +1921,7 @@ _DDL_TABLE_ORDER = (
     ("accounts", _DDL_ACCOUNTS),
     ("songs", _DDL_SONGS),
     ("download_tasks", _DDL_DOWNLOAD_TASKS),
+    ("apple_jobs", _DDL_APPLE_JOBS),
     ("setting", _DDL_SETTING),
     ("users", _DDL_USERS),
 )
@@ -1938,6 +2120,14 @@ def init_db(app, db_path: str = "downloads.db") -> None:
         # 歌单绑定账号（0.9.0）：可空，存量歌单为空表示沿用默认账号
         if _table_exists(conn, "playlists") and "account_id" not in _column_names(conn, "playlists"):
             conn.execute("ALTER TABLE playlists ADD COLUMN account_id INTEGER")
+        # Apple 歌单外部真实 ID（0.10.0）：可空，三平台歌单为空
+        if _table_exists(conn, "playlists") and "external_id" not in _column_names(conn, "playlists"):
+            conn.execute("ALTER TABLE playlists ADD COLUMN external_id TEXT")
+        # Apple 账号同步键与区域（0.10.0）：三平台账号为空
+        if _table_exists(conn, "accounts") and "external_id" not in _column_names(conn, "accounts"):
+            conn.execute("ALTER TABLE accounts ADD COLUMN external_id TEXT")
+        if _table_exists(conn, "accounts") and "region" not in _column_names(conn, "accounts"):
+            conn.execute("ALTER TABLE accounts ADD COLUMN region TEXT")
 
     # 3) songs.id / download_tasks.song_id Integer → VARCHAR(64)
     #    （QQ songmid 字符串化，须在补列迁移之后执行）
@@ -1972,6 +2162,10 @@ def init_db(app, db_path: str = "downloads.db") -> None:
                      "ON download_tasks (platform, song_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_tasks_status "
                      "ON download_tasks (status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_apple_jobs_state "
+                     "ON apple_jobs (state)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_apple_jobs_resource "
+                     "ON apple_jobs (resource_kind, resource_id)")
 
     # 8) users 补列 + 唯一索引
     with db_conn(write=True) as conn:

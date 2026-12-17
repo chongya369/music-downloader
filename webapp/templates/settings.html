@@ -151,6 +151,63 @@
         </div>
     </div>
 
+    <!-- Apple Music（AMDL） -->
+    <div class="col-12">
+        <div class="card">
+            <div class="card-header"><i class="bi bi-apple"></i> Apple Music（内置 AMDL 服务）</div>
+            <div class="card-body">
+                <div class="d-flex align-items-center mb-3">
+                    <label class="form-label mb-0 me-2">状态:</label>
+                    <span id="apple-status-badge" class="badge bg-secondary me-3">未知</span>
+                    <span id="apple-status-detail" class="text-muted small"></span>
+                </div>
+                <!-- 端口 + 自动启动 + 启停按钮（同一行） -->
+                <div id="apple-builtin-section">
+                    <div class="d-flex align-items-center flex-wrap gap-2 mb-3">
+                        <div class="d-flex align-items-center">
+                            <label class="form-label mb-0 me-1 small">端口</label>
+                            <input type="number" class="form-control" name="apple_api_port" min="1024" max="65535" value="45604" style="width:100px;">
+                        </div>
+                        <div class="form-check">
+                            <input type="checkbox" class="form-check-input" name="apple_api_auto_start" id="apple-auto-start" value="true">
+                            <label class="form-check-label small" for="apple-auto-start">随程序启动自动启动</label>
+                        </div>
+                        {% if is_admin %}
+                        <button type="button" id="btn-apple-start" class="btn btn-sm btn-success">
+                            <i class="bi bi-play"></i> 启动
+                        </button>
+                        <button type="button" id="btn-apple-stop" class="btn btn-sm btn-danger">
+                            <i class="bi bi-stop"></i> 停止
+                        </button>
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="row g-3 align-items-end">
+                    <div class="col-md-2">
+                        <label class="form-label small">区域（storefront）</label>
+                        <input type="text" class="form-control form-control-sm" name="apple_storefront" placeholder="跟随账号/默认 cn" maxlength="2">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">无损格式</label>
+                        <select class="form-select form-select-sm" name="apple_lossless_format">
+                            <option value="alac">ALAC</option>
+                            <option value="flac">FLAC</option>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small">音质优先级（逗号分隔）</label>
+                        <input type="text" class="form-control form-control-sm" name="apple_quality_priority" placeholder="alac,aac">
+                    </div>
+                    <div class="col-md-9">
+                        <label class="form-label small">缓存目录（留空 = 下载目录/.apple-cache）</label>
+                        <input type="text" class="form-control form-control-sm" name="apple_cache_dir" placeholder="留空使用 下载目录/.apple-cache">
+                    </div>
+                </div>
+                <div class="form-text mt-2">Apple Music 功能依赖 AGPL-3.0 组件 AMDL（独立进程运行）；下载先落缓存目录，再按 Deen 命名规则搬运到下载目录。Apple 账号登录与账号管理已迁移至「账号管理」页的 Apple Music 页签。</div>
+            </div>
+        </div>
+    </div>
+
     <!-- 下载设置 -->
     <div class="col-12">
         <div class="card">

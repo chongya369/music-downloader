@@ -29,6 +29,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 import models
 from models import (
     ACTIVE_TASK_STATUSES,
+    APPLE_PLATFORM,
     PLATFORMS,
     RUNNABLE_TASK_STATUSES,
     Account,
@@ -48,6 +49,7 @@ from core.downloader import (
 from core.metadata import write_tags
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
+from core.apple.playlist_adapter import ApplePlaylistAdapter
 from failure_reasons import (
     ReasonCode,
     TERMINAL_REASONS,
@@ -427,6 +429,12 @@ class TaskManager:
         # 阶段边界在 _process_task/_download_with_account 内更新，
         # worker 兜底失败文案据此给出「阶段」而不外显 None（B19）
         self._cur_stage: str = "internal"
+        # Apple Music 下载桥（由 app.py 注入；Apple 任务不进入 worker 队列）
+        self._apple_manager = None
+
+    def set_apple_manager(self, apple_manager) -> None:
+        """注入 AppleManager（测试可注入桩对象）。"""
+        self._apple_manager = apple_manager
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -473,12 +481,14 @@ class TaskManager:
         """
         # 批量 UPDATE：downloading 回退为 pending（paused 刻意排除），
         # 同一写事务内完成，updated_at 由 update_tasks_where 自动补
-        pks, reset = models.recover_runnable_tasks()
+        pks, reset = models.recover_runnable_tasks(
+            exclude_platforms=(APPLE_PLATFORM,))
         for pk in pks:
             self._task_queue.put(pk)
         if pks:
             logger.info(
-                "启动恢复：重新入队 %d 个任务（其中 %d 个中断任务回退为 pending）",
+                "启动恢复：重新入队 %d 个任务（其中 %d 个中断任务回退为 pending；"
+                "Apple 任务由 AppleManager 恢复）",
                 len(pks), reset,
             )
 
@@ -592,6 +602,13 @@ class TaskManager:
         选号，与歌单可见性无关）；账号已删除或平台不一致 → 默认账号 + 警告。
         """
         platform = (pl.platform or "netease") if pl else "netease"
+        if platform == APPLE_PLATFORM:
+            if self._apple_manager is None:
+                raise RuntimeError("Apple Music 服务未初始化")
+            ext = str(getattr(pl, "external_id", "") or "") or str(getattr(pl, "id", "") or "")
+            sf = str(Setting.get("apple_storefront", "") or "").strip().lower() or None
+            return ApplePlaylistAdapter(self._apple_manager.client(), ext,
+                                        storefront=sf)
         aid = getattr(pl, "account_id", None) if pl else None
         if aid:
             acc = models.get_account(aid)
@@ -648,7 +665,9 @@ class TaskManager:
             groups.setdefault((pl.platform or "netease", pl.account_id or 0),
                               []).append(pl)
         for (platform, _aid), group in groups.items():
-            client = self._get_client_for_playlist(group[0])
+            client = None
+            if platform != APPLE_PLATFORM:
+                client = self._get_client_for_playlist(group[0])
             for pl in group:
                 pl_id, pl_name = pl.id, pl.name
                 # 与手动同步互斥：同一歌单正在同步时跳过本轮（无人值守路径不排队，
@@ -658,7 +677,9 @@ class TaskManager:
                     logger.info("歌单 [%s] 正在同步中，本轮定时同步跳过", pl_name)
                     continue
                 try:
-                    self._sync_playlist(client, pl_id, platform=platform)
+                    cur_client = (self._get_client_for_playlist(pl)
+                                  if platform == APPLE_PLATFORM else client)
+                    self._sync_playlist(cur_client, pl_id, platform=platform)
                 except Exception as e:
                     logger.exception("同步歌单 %s 失败: %s", pl_name, e)
                 finally:
@@ -775,7 +796,7 @@ class TaskManager:
             if sid in seen_pending:
                 continue
             seen_pending.add(sid)
-            pending_tasks.append(DownloadTask(
+            _task_obj = DownloadTask(
                 platform=platform,
                 song_id=sid,
                 song_name=_tname,
@@ -784,7 +805,10 @@ class TaskManager:
                 playlist_name=pl_name,
                 status="pending",
                 fee=t.get("fee", 0),
-            ))
+            )
+            # 仅内存暂存：Apple 平台提交 AMDL 需要曲目链接（不写 download_tasks）
+            _task_obj._apple_url = t.get("url") or ""
+            pending_tasks.append(_task_obj)
 
         # 单事务批量落库（0.8.3）：skipped + pending 一次性提交（原为逐首一次
         # BEGIN IMMEDIATE/COMMIT，200 首约 1.2 s）；update_playlist 并入同一事务
@@ -796,7 +820,7 @@ class TaskManager:
             # 空批次也要落 update_playlist（同步时间/曲目数），故按 max(1) 切片
             for start in range(0, max(len(jobs), 1), _SYNC_BATCH_ROWS):
                 chunk = jobs[start:start + _SYNC_BATCH_ROWS]
-                pks: list[int] = []
+                pks: list[tuple] = []
                 with db_conn(write=True) as conn:
                     if not meta_written:
                         # 歌单同步时间/曲目数必须显式 UPDATE 落库（直连后原地赋值不会落库）
@@ -812,11 +836,27 @@ class TaskManager:
                         if kind == "pending" and models.find_active_task(
                                 task.song_id, platform, conn=conn):
                             continue
-                        pks.append(models.insert_task(conn, task))
+                        pks.append((models.insert_task(conn, task), kind, task))
                 # 逐批「先提交后入队」：worker 收到 pk 时该行必然已可查；若后续
                 # 批次失败，本批已提交的行仍会入队，不会留下无人处理的 pending
-                for pk in pks:
-                    self._task_queue.put(pk)
+                for pk, kind, task in pks:
+                    if platform == APPLE_PLATFORM:
+                        # Apple 任务不进 self._task_queue，由 AppleManager 提交 AMDL
+                        if kind != "pending":
+                            continue
+                        am = self._apple_manager
+                        if am is None:
+                            logger.error("Apple 歌单同步任务 %s 无法提交：AppleManager 未初始化", pk)
+                            continue
+                        sf = str(Setting.get("apple_storefront", "") or "").strip().lower() or None
+                        am.enqueue_task(
+                            pk, getattr(task, "_apple_url", "") or "",
+                            storefront=sf,
+                            task={"song_id": task.song_id, "song_name": task.song_name,
+                                  "artists": task.artists, "playlist_id": task.playlist_id,
+                                  "playlist_name": task.playlist_name})
+                    else:
+                        self._task_queue.put(pk)
 
         logger.info("歌单 [%s] 新增 %d 首到下载队列（排除 %d 首，曾失败跳过 %d 首）",
                     pl_name, len(pending_tasks), excluded_count, failed_skipped)
@@ -877,7 +917,9 @@ class TaskManager:
                 []).append(pl)
         total = 0
         for (plat, _aid), group in groups.items():
-            client = self._get_client_for_playlist(group[0])
+            client = None
+            if plat != APPLE_PLATFORM:
+                client = self._get_client_for_playlist(group[0])
             for pl in group:
                 pl_id, pl_name = pl.id, pl.name
                 # 互斥：忙碌歌单跳过并上报（等待会在前端制造第二个长请求，
@@ -891,7 +933,9 @@ class TaskManager:
                 # 单歌单容错：一个坏歌单不得让「同步全部」整批中断，
                 # 后排歌单仍能正常入库（与 _sync_all_playlists 的 per-item except 对齐）
                 try:
-                    total += self._sync_playlist(client, pl_id, platform=plat,
+                    cur_client = (self._get_client_for_playlist(pl)
+                                  if plat == APPLE_PLATFORM else client)
+                    total += self._sync_playlist(cur_client, pl_id, platform=plat,
                                                  errors=errors)
                 except Exception as e:
                     logger.exception("同步歌单 %s 失败: %s", pl_name, e)
@@ -1098,7 +1142,76 @@ class TaskManager:
         )
         return {"enqueued": enqueued, "excluded": excluded, "skipped": skipped, "total": total}
 
-    def download_single_song(self, song_id: str, name: str, artists: str, fee: int = 0, platform: str = "netease") -> bool:
+    def enqueue_apple_task(self, song_id: str, name: str, artists: str, url: str,
+                           *, storefront: str | None = None,
+                           resource_kind: str | None = None,
+                           resource_id: str | None = None,
+                           playlist_id: int | None = None,
+                           playlist_name: str = "", fee: int = 0,
+                           skip_existing: bool = True,
+                           skip_failed: bool = False) -> tuple[bool, str]:
+        """Apple 下载入队：写 download_tasks + 登记 apple_jobs 并提交 AMDL。
+
+        返回 (是否入队, 失败原因文案)。skip_existing=True 时按既有语义跳过
+        已下载/在途（以及可选的本命名空间 failed 终态）。
+        """
+        song_id = str(song_id or "").strip()
+        if not song_id:
+            return False, "缺少歌曲 ID"
+        url = str(url or "").strip()
+        if not url:
+            return False, "缺少 Apple 曲目链接（请从搜索结果点击下载）"
+        if skip_existing:
+            if models.get_success_song(song_id, APPLE_PLATFORM):
+                return False, ""
+            if models.find_active_task(song_id, APPLE_PLATFORM):
+                return False, ""
+            if skip_failed and models.find_task(song_id, APPLE_PLATFORM,
+                                                playlist_id=playlist_id, status="failed"):
+                return False, ""
+        task = DownloadTask(
+            platform=APPLE_PLATFORM,
+            song_id=song_id,
+            song_name=name or "",
+            artists=artists or "",
+            playlist_id=playlist_id,
+            playlist_name=playlist_name or "",
+            status="pending",
+            fee=fee or 0,
+        )
+        with _enqueue_lock:
+            with db_conn(write=True) as conn:
+                if skip_existing:
+                    if models.get_success_song(song_id, APPLE_PLATFORM) is not None:
+                        return False, ""
+                    if models.find_active_task(song_id, APPLE_PLATFORM, conn=conn):
+                        return False, ""
+                    if skip_failed and models.find_task(
+                            song_id, APPLE_PLATFORM, playlist_id=playlist_id,
+                            status="failed", conn=conn):
+                        return False, ""
+                new_pk = models.insert_task(conn, task)
+            am = self._apple_manager
+            if am is not None:
+                try:
+                    am.enqueue_task(
+                        new_pk, url, storefront=storefront,
+                        resource_kind=resource_kind, resource_id=resource_id,
+                        task={"song_id": song_id, "song_name": name or "",
+                              "artists": artists or "", "playlist_id": playlist_id,
+                              "playlist_name": playlist_name or ""})
+                except Exception as e:
+                    logger.exception("Apple 任务 %s 登记 apple_jobs 未完成: %s", new_pk, e)
+                    return False, f"Apple 服务登记未完成: {e}"
+            else:
+                logger.error("AppleManager 未初始化，任务 %s 仅落库未提交", new_pk)
+                return False, "Apple Music 服务未初始化"
+        logger.info("Apple 单曲入队: %s - %s (id=%s)", artists, name, song_id)
+        return True, ""
+
+    def download_single_song(self, song_id: str, name: str, artists: str, fee: int = 0,
+                             platform: str = "netease", url: str | None = None,
+                             storefront: str | None = None) -> bool:
         """下载单首歌曲（用户主动选择，不应用排除过滤）
 
         Args:
@@ -1111,11 +1224,21 @@ class TaskManager:
         Returns:
             True=已入队，False=已存在或失败
         """
-        # 白名单收敛（防御绕过路由直达本方法的调用方）：脏平台值不落库
+        # 白名单收敛（防御绕过路由直达本方法的调用方）：脏平台值不落库 + 告警
         platform = platform or "netease"
-        if platform not in PLATFORMS:
-            platform = "netease"
         song_id = str(song_id)
+        if platform == APPLE_PLATFORM:
+            if not url:
+                logger.warning("Apple 单曲下载缺少链接，已拒绝: song_id=%s", song_id)
+                return False
+            ok, _reason = self.enqueue_apple_task(
+                song_id, name, artists, url,
+                storefront=storefront, playlist_name="搜索单曲",
+                fee=fee, skip_existing=True)
+            return ok
+        if platform not in PLATFORMS:
+            logger.warning("未知平台 %r，download_single_song 回落 netease", platform)
+            platform = "netease"
         with _enqueue_lock:
             if models.get_success_song(song_id, platform):
                 return False
@@ -1143,6 +1266,21 @@ class TaskManager:
     # ------------------------------------------------------------------
     # 重试
     # ------------------------------------------------------------------
+    def _find_apple_retry_source(self, sid: str, playlist_id) -> dict | None:
+        """取该歌曲旧失败/跳过任务关联的 apple_jobs 行（重试需复用原始 URL）。"""
+        where = ["t.song_id = ?", "t.platform = ?", "t.status IN ('failed', 'skipped')"]
+        params: list = [str(sid), APPLE_PLATFORM]
+        if playlist_id is None:
+            where.append("t.playlist_id IS NULL")
+        else:
+            where.append("t.playlist_id = ?")
+            params.append(playlist_id)
+        sql = ("SELECT aj.* FROM download_tasks t JOIN apple_jobs aj ON aj.task_pk = t.pk "
+               "WHERE " + " AND ".join(where) + " ORDER BY t.pk DESC LIMIT 1")
+        with db_conn() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return {c: row[c] for c in models._APPLE_JOB_COLS} if row else None
+
     def retry_failed(self, song_ids: list[str] | None = None, platform: str | None = None) -> int:
         """重试失败歌曲
 
@@ -1157,6 +1295,12 @@ class TaskManager:
         count = 0
         for song in failed_songs:
             plat = song.platform or "netease"
+            apple_src = None
+            if plat == APPLE_PLATFORM:
+                apple_src = self._find_apple_retry_source(song.id, song.playlist_id)
+                if not apple_src or not str(apple_src.get("url") or "").strip():
+                    logger.warning("Apple 失败记录缺少原始链接，跳过重试: %s", song.id)
+                    continue
             # 入队原子性（#17）：单首「查重 → 取 fee → 删旧记录 → 插入」同一写事务
             task = DownloadTask(
                 platform=plat,
@@ -1175,9 +1319,39 @@ class TaskManager:
                     # （下载历史按 download_tasks 展示，旧失败行不删会与新建任务并存）
                     # 删除前先取原 fee，重试任务保留 VIP 标记（丢 fee 会导致 VIP 歌选错账号）
                     task.fee = models.get_task_fee(song.id, plat, song.playlist_id)
+                    if plat == APPLE_PLATFORM:
+                        # Apple 旁表按 task_pk 关联：删 task 行前必须同步删旧 apple_jobs，
+                        # 否则 SQLite 复用 rowid 会把旧登记套到新任务上
+                        if song.playlist_id is None:
+                            rows = conn.execute(
+                                "SELECT pk FROM download_tasks WHERE song_id = ? AND platform = ? "
+                                "AND status IN ('failed', 'skipped') AND playlist_id IS NULL",
+                                (str(song.id), APPLE_PLATFORM)).fetchall()
+                        else:
+                            rows = conn.execute(
+                                "SELECT pk FROM download_tasks WHERE song_id = ? AND platform = ? "
+                                "AND status IN ('failed', 'skipped') AND playlist_id = ?",
+                                (str(song.id), APPLE_PLATFORM, song.playlist_id)).fetchall()
+                        for r in rows:
+                            models.delete_apple_job(conn, r["pk"])
                     models.delete_failed_skipped_tasks(conn, song.id, plat, song.playlist_id)
                     new_pk = models.insert_task(conn, task)
-                self._task_queue.put(new_pk)
+                if plat == APPLE_PLATFORM:
+                    am = self._apple_manager
+                    if am is not None:
+                        am.enqueue_task(
+                            new_pk, apple_src.get("url") or "",
+                            storefront=apple_src.get("storefront"),
+                            resource_kind=apple_src.get("resource_kind"),
+                            resource_id=apple_src.get("resource_id"),
+                            task={"song_id": song.id, "song_name": song.name,
+                                  "artists": song.artists,
+                                  "playlist_id": song.playlist_id,
+                                  "playlist_name": song.source_name or ""})
+                    else:
+                        logger.error("Apple 重试任务 %s 无法提交：AppleManager 未初始化", new_pk)
+                else:
+                    self._task_queue.put(new_pk)
             count += 1
 
         logger.info("重试 %d 首失败歌曲", count)
@@ -1219,6 +1393,14 @@ class TaskManager:
                 skipped_active += len(group_pks)
                 continue
             task = first_task[(sid, plat)]
+            apple_src = None
+            if plat == APPLE_PLATFORM:
+                apple_src = None
+                for gpk in group_pks:
+                    jb = models.get_apple_job(gpk)
+                    if jb is not None:
+                        apple_src = jb
+                        break
             # 保留原 playlist_id/playlist_name/fee：fee 丢失会导致 VIP 歌选错
             # 账号（与 retry_failed 同理）；account_id 不保留，由 worker 重新选号
             new_task = DownloadTask(
@@ -1239,13 +1421,31 @@ class TaskManager:
                     # 组内被选中的历史行全部删除，再入队一条新任务
                     for pk in group_pks:
                         models.delete_task(conn, pk)
+                        if plat == APPLE_PLATFORM:
+                            models.delete_apple_job(conn, pk)
                     # 一律删除 songs 行：清除「已下载」去重依据，并使重下成功后
                     # downloaded_at 为当前时间（从而计入本月额度）
                     models.delete_song(conn, sid, plat)
                     new_pk = models.insert_task(conn, new_task)
                 # pk 为 rowid 别名、可复用：清残留中止登记，防误伤新任务
                 self._clear_abort(new_pk)
-                self._task_queue.put(new_pk)
+                if plat == APPLE_PLATFORM:
+                    am = self._apple_manager
+                    if am is not None:
+                        src = apple_src or {}
+                        am.enqueue_task(
+                            new_pk, src.get("url") or "",
+                            storefront=src.get("storefront"),
+                            resource_kind=src.get("resource_kind"),
+                            resource_id=src.get("resource_id"),
+                            task={"song_id": sid, "song_name": task.song_name or "",
+                                  "artists": task.artists or "",
+                                  "playlist_id": task.playlist_id,
+                                  "playlist_name": task.playlist_name or ""})
+                    else:
+                        logger.error("Apple 重下任务 %s 无法提交：AppleManager 未初始化", new_pk)
+                else:
+                    self._task_queue.put(new_pk)
             enqueued += 1
 
         logger.info("重新下载 %d 首（跳过在途记录 %d 条，记录不存在 %d 条）",
@@ -1350,6 +1550,11 @@ class TaskManager:
             # 任务行已消失（已被删除）：丢弃本 pk 的残留中止登记。必须清理：
             # SQLite 会复用已删除行的 rowid，残留的 "delete" 登记会让一个
             # 恰好复用了同一 pk 的新任务被误中止，并永久卡在 downloading
+            self._clear_abort(task_pk)
+            return
+        if (task.platform or "") == APPLE_PLATFORM:
+            # Apple 任务不得进入三平台选号/取链/标签管线；由 AppleManager 独立推进
+            logger.warning("Apple 任务 %s 误入 worker 队列，已忽略并交由 AppleManager 处理", task_pk)
             self._clear_abort(task_pk)
             return
         # 状态守门①：非 pending 一律跳过。
@@ -1933,6 +2138,11 @@ class TaskManager:
         # 在暂停后已不成立，留着会误导
         with db_conn(write=True) as conn:
             models.update_task(conn, pk, status="paused", error_msg="")
+        if (task.platform or "") == APPLE_PLATFORM and self._apple_manager is not None:
+            try:
+                self._apple_manager.pause_task(pk)
+            except Exception:
+                logger.exception("暂停 Apple 任务 %s 时映射 AMDL 未完成", pk)
         logger.info("任务已暂停: pk=%s", pk)
         return True, "已暂停"
 
@@ -1959,6 +2169,16 @@ class TaskManager:
         self._clear_abort(pk)
         with self._control_lock:
             self._pause_all = False
+        if (task.platform or "") == APPLE_PLATFORM:
+            if self._apple_manager is not None:
+                try:
+                    self._apple_manager.resume_task(pk)
+                except Exception:
+                    logger.exception("继续 Apple 任务 %s 时映射 AMDL 未完成", pk)
+            else:
+                logger.error("Apple 任务 %s 继续失败：AppleManager 未初始化", pk)
+            logger.info("任务已继续: pk=%s", pk)
+            return True, "已继续"
         self._task_queue.put(pk)
         logger.info("任务已继续: pk=%s", pk)
         return True, "已继续"
@@ -1975,7 +2195,15 @@ class TaskManager:
         status = task.status
         if status not in ACTIVE_TASK_STATUSES:
             return False, f"任务已结束（{status}），无需删除"
-        if status == "downloading":
+        if (task.platform or "") == APPLE_PLATFORM:
+            # Apple 任务不登记 _abort（避免 rowid 复用误伤）；映射取消/清理 AMDL
+            self._clear_abort(pk)
+            if self._apple_manager is not None:
+                try:
+                    self._apple_manager.delete_task(pk)
+                except Exception:
+                    logger.exception("删除 Apple 任务 %s 时映射 AMDL 未完成", pk)
+        elif status == "downloading":
             # 登记删除原因：worker 中止后会删掉 .part（暂停则保留）
             self._mark_abort(pk, "delete")
         else:
@@ -1990,13 +2218,22 @@ class TaskManager:
         """暂停全部在途任务，返回受影响数量"""
         with self._control_lock:
             self._pause_all = True
-        pks = [t.pk for t in models.list_tasks(RUNNABLE_TASK_STATUSES)]
-        for p in pks:
+        tasks = models.list_tasks(RUNNABLE_TASK_STATUSES)
+        pks = [t.pk for t in tasks]
+        for t in tasks:
+            if (t.platform or "") == APPLE_PLATFORM:
+                # Apple 任务不进入 _abort 体系，逐条映射 AMDL 取消/暂停
+                if self._apple_manager is not None:
+                    try:
+                        self._apple_manager.pause_task(t.pk)
+                    except Exception:
+                        logger.exception("暂停全部时映射 Apple 任务 %s 未完成", t.pk)
+                continue
             # 逐一登记而不是只登记"当前正在下载的那个"：与「暂停全部」
             # 并发的 worker 可能正处于「认领状态 → 进入传输」的窗口内，
             # 此刻它尚未成为"当前任务"，只登记一个会漏掉它 —— 表现为
             # 界面显示已暂停、文件却仍在下载
-            self._mark_abort(p, "pause")
+            self._mark_abort(t.pk, "pause")
         if pks:
             with db_conn(write=True) as conn:
                 models.update_tasks_where(conn, pks, status="paused")
@@ -2014,6 +2251,16 @@ class TaskManager:
                                           progress=0, error_msg="")
         for pk in pks:
             self._clear_abort(pk)
+            t = models.get_task(pk)
+            if t is not None and (t.platform or "") == APPLE_PLATFORM:
+                if self._apple_manager is not None:
+                    try:
+                        self._apple_manager.resume_task(pk)
+                    except Exception:
+                        logger.exception("继续全部时映射 Apple 任务 %s 未完成", pk)
+                else:
+                    logger.error("Apple 任务 %s 继续失败：AppleManager 未初始化", pk)
+                continue
             self._task_queue.put(pk)
         logger.info("已继续全部任务：%d 个", len(pks))
         return len(pks)

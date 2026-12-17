@@ -16,9 +16,10 @@ Windows 产物必须在 Windows 上构建。
 
 打包后会自动把源码 api/ 目录中当前平台的 API 二进制
 （ncm-api-win-x64.exe / ncm-api-linux-x64、qqmusic-api-win-x64.exe /
-qqmusic-api-linux-x64、kugou_api_win.exe / kugou_api_linux）
-及 QQ音乐API 服务配置文件 config.toml 复制到 dist/deen-music-downloader/api/
-目录，用户无需手动放置。
+qqmusic-api-linux-x64、kugou_api_win.exe / kugou_api_linux、
+amdl.exe / amdl）及 QQ音乐API 服务配置文件 config.toml 复制到
+dist/deen-music-downloader/api/ 目录，用户无需手动放置。
+设置环境变量 DEEN_BUILD_WITHOUT_AMDL=1 可跳过 AMDL（AGPL-3.0）二进制。
 缺失的二进制打包时会告警并生成占位提示文件。
 """
 
@@ -61,10 +62,12 @@ def exe_suffix() -> str:
 
 
 def api_binary_names() -> list[str]:
-    """内置 API 二进制文件名列表（网易云 + QQ音乐 + 酷狗音乐），须与各 bridge 模块的 _BINARIES 保持一致"""
+    """内置 API 二进制文件名列表（网易云 + QQ音乐 + 酷狗音乐 + Apple Music/AMDL），须与各 bridge 模块的 _BINARIES 保持一致"""
     if is_win():
-        return ["ncm-api-win-x64.exe", "qqmusic-api-win-x64.exe", "kugou_api_win.exe"]
-    return ["ncm-api-linux-x64", "qqmusic-api-linux-x64", "kugou_api_linux"]
+        return ["ncm-api-win-x64.exe", "qqmusic-api-win-x64.exe", "kugou_api_win.exe",
+                "amdl.exe"]
+    return ["ncm-api-linux-x64", "qqmusic-api-linux-x64", "kugou_api_linux",
+            "amdl"]
 
 
 def venv_python() -> Path:
@@ -208,6 +211,11 @@ def run_pyinstaller(py: str) -> None:
         "routes.api",
         "routes.views",
         "core",
+        "apple_manager",
+        "core.apple.bridge",
+        "core.apple.client",
+        "core.apple.mover",
+        "core.apple.playlist_adapter",
     ]
 
     # 排除无关大库，减小产物体积
@@ -293,6 +301,8 @@ def builtin_api_dir() -> Path:
 REQUIRED_PYZ_MODULES = (
     "models", "task_manager", "failure_reasons", "auth", "version", "db_migrate",
     "routes", "routes.api", "routes.views", "core", "announcement",
+    "apple_manager", "core.apple", "core.apple.client", "core.apple.bridge",
+    "core.apple.mover", "core.apple.playlist_adapter",
 )
 
 
@@ -349,7 +359,12 @@ def post_pack() -> None:
     api_dir = DIST_APP_DIR / "api"
     api_dir.mkdir(exist_ok=True)
     missing = []
+    # 合规构建开关：DEEN_BUILD_WITHOUT_AMDL=1 时不内置 AGPL-3.0 的 AMDL 二进制
+    omit_amdl = os.environ.get("DEEN_BUILD_WITHOUT_AMDL", "").strip().lower() in ("1", "true", "yes")
     for api_bin in api_binary_names():
+        if omit_amdl and api_bin in ("amdl", "amdl.exe"):
+            print(f"[INFO] 已按 DEEN_BUILD_WITHOUT_AMDL 跳过 AMDL 二进制: {api_bin}")
+            continue
         src = src_api_dir / api_bin
         if src.exists():
             shutil.copy2(src, api_dir / api_bin)

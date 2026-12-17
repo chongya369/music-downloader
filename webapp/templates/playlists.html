@@ -25,7 +25,7 @@
         <div class="d-flex align-items-center gap-2 flex-wrap">
             <label class="small text-muted mb-0" for="fav-platform">平台：</label>
             <select class="form-select form-select-sm w-auto" id="fav-platform">
-                {% for p in platforms %}
+                {% for p in fav_platforms %}
                 <option value="{{ p.key }}">{{ p.name }}</option>
                 {% endfor %}
             </select>
@@ -74,7 +74,7 @@
                 <div class="col-md-3">
                     <label class="form-label small">平台</label>
                     <select class="form-select form-select-sm" id="search-platform">
-                        {% for p in platforms %}
+                        {% for p in search_platforms %}
                         <option value="{{ p.key }}">{{ p.name }}</option>
                         {% endfor %}
                     </select>
@@ -123,6 +123,7 @@
                         <select class="form-select form-select-sm" id="search-type">
                             <option value="song">歌曲 / 歌手</option>
                             <option value="album">专辑</option>
+                            <option value="playlist" id="search-type-playlist" style="display:none">歌单</option>
                         </select>
                     </div>
                     <div class="col-md-2">
@@ -363,7 +364,7 @@
                 <div class="mb-3">
                     <label class="form-label">平台</label>
                     <select class="form-select" id="add-platform">
-                        {% for p in platforms %}
+                        {% for p in add_platforms %}
                         <option value="{{ p.key }}">{{ platform_names[p.key] }}</option>
                         {% endfor %}
                     </select>
@@ -392,6 +393,7 @@
 {% block scripts %}
 <script>
 window._AVAILABLE_PLATFORMS = {{ platforms | tojson | safe }};
+window._SEARCH_PLATFORMS = {{ search_platforms | tojson | safe }};
 </script>
 <script src="{{ static_v('js/playlists.js') }}"></script>
 {% endblock %}

@@ -5,7 +5,9 @@
 - POST   /api/playlists           添加歌单（支持分享链接自动解析 ID）
 - PUT    /api/playlists/<pid>     更新歌单设置（启用/limit）
 - DELETE /api/playlists/<pid>     取消关注
-- GET    /api/discover/toplists   获取官方排行榜列表（?platform=netease|qq|kugou）
+- GET    /api/discover/toplists   获取官方排行榜列表（?platform=netease|qq|kugou；未知值 400，apple 友好提示）
+- POST   /api/discover/search     搜索（platform 可为 apple；Apple 支持 playlist 类型与分页 has_more）
+- POST   /api/discover/album-download 下载专辑/歌单（Apple 支持 kind=album|playlist）
 - GET    /api/discover/playlists  获取热门/分类歌单（?platform&cat&limit&order&page）
 - GET    /api/discover/categories 获取歌单分类名列表（?platform）
 - POST   /api/sync/<pid>          立即同步某歌单
@@ -15,7 +17,18 @@
 - POST   /api/songs/batch-delete  批量删除选中的下载历史记录
 - POST   /api/songs/redownload    批量重新下载选中的下载历史记录
 - GET    /api/accounts/<aid>/playlists 获取指定账号的全部歌单（自建 + 收藏，本地分页）
-- GET    /api/discover/album-songs 获取专辑内歌曲列表（展示用）
+- GET    /api/discover/album-songs 获取专辑内歌曲列表（展示用；Apple 支持 kind=album|playlist）
+- GET    /api/apple/status         Apple Music（AMDL）服务状态（所有登录用户只读）
+- POST   /api/apple/start          启动内置 Apple Music（AMDL）服务（仅管理员，幂等）
+- POST   /api/apple/stop           停止内置 Apple Music（AMDL）服务（仅管理员，幂等）
+- POST   /api/apple/login          Apple 账号登录代理（仅管理员；密码不落库）
+- POST   /api/apple/2fa            Apple 两步验证（仅管理员）
+- POST   /api/apple/logout         Apple 账号登出代理（仅管理员）
+- GET    /api/apple/accounts       AMDL 账号列表（所有登录用户只读；不含 token 明文）
+- POST   /api/apple/accounts/sync  AMDL↔本地 accounts 对账（仅管理员）
+- PATCH  /api/apple/accounts/<external_id>  修改 Apple 账号 enabled/position（仅管理员）
+- DELETE /api/apple/accounts/<external_id>  删除 Apple 账号（AMDL 成功后再删本地，仅管理员）
+- POST   /api/apple/accounts/<external_id>/logout  仅登出 Apple 账号（本地行保留，仅管理员）
 - POST   /api/retry               重试失败歌曲（支持单首/全部，可带 platform 限定平台）
 - GET    /api/tasks               分页获取在途任务（?page&per_page&status，默认 50/页，上限 200）
 - GET    /api/tasks/status        轻量在途状态（全站轮询专用：counts/has_active/paused_all/downloading）
@@ -46,6 +59,7 @@
 
 import logging
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timedelta
@@ -60,9 +74,15 @@ from auth import current_user
 import models
 from task_manager import SyncBusyError
 from models import (
+    ACCOUNT_PLATFORMS,
     ACTIVE_TASK_STATUSES,
+    APPLE_PLATFORM,
     PLATFORMS,
+    PLAYLIST_PLATFORMS,
     PLATFORM_NAMES,
+    SEARCH_PLATFORMS,
+    allocate_apple_playlist_id,
+    get_playlist_by_external_id,
     Account,
     Playlist,
     Setting,
@@ -94,6 +114,9 @@ from core.providers.qq.parse_links import parse_qq_playlist_id
 from core.providers import get_provider
 from core.providers.netease import bridge
 from core.providers.qq import bridge as qq_bridge
+from core.apple.client import AmdlError
+from core.apple import bridge as apple_bridge
+from failure_reasons import ReasonCode, render
 
 api_bp = Blueprint("api", __name__)
 logger = logging.getLogger(__name__)
@@ -329,18 +352,59 @@ def _get_client(platform: str = "netease") -> MusicProvider:
     return _create_client(cookie=cookie or "", platform=platform)
 
 
-def _req_platform() -> str:
-    """从请求中读取平台标识（POST 取 body.platform，GET 取 query.platform）
-
-    非白名单值一律回退 netease（单点防御：download_single_song 不经
-    get_provider 校验，脏值会一路落库污染 DownloadTask/Song.platform）。
-    """
+def _raw_platform() -> str:
+    """从请求读取平台原始值（POST 取 body.platform，GET 取 query.platform）"""
     if request.method == "POST":
         data = _json_body()
-        p = (data.get("platform") or "").strip().lower() or "netease"
+        raw = data.get("platform")
     else:
-        p = (request.args.get("platform") or "").strip().lower() or "netease"
-    return p if p in PLATFORMS else "netease"
+        raw = request.args.get("platform")
+    return str(raw or "").strip()
+
+
+def _req_platform() -> str:
+    """兼容旧调用：未传/空串回落 netease，未知值回落 netease（仅非发现页使用）"""
+    raw = _raw_platform().lower()
+    if not raw:
+        return "netease"
+    return raw if raw in PLATFORMS else "netease"
+
+
+class _PlatformReject(Exception):
+    def __init__(self, msg: str, status: int = 400):
+        super().__init__(msg)
+        self.msg = msg
+        self.status = status
+
+
+def _req_platform_strict(allowed=None) -> str:
+    """严格读取平台标识（8 个发现页端点共用）。
+
+    - 未传/空串：回落 netease（保持前端默认与既有调用不变）
+    - 非空未知值：抛 _PlatformReject(400)
+    - 合法值大小写归一（KUGOU → kugou）
+    - 已知平台但不在该端点允许集（如 apple 榜单/热门/分类）：
+      抛 _PlatformReject("Apple Music 暂不支持该功能", 200)
+    """
+    allowed = tuple(allowed) if allowed else tuple(SEARCH_PLATFORMS)
+    raw = _raw_platform()
+    if not raw:
+        return "netease"
+    p = raw.lower()
+    if p in allowed:
+        return p
+    if p == APPLE_PLATFORM:
+        raise _PlatformReject("Apple Music 暂不支持该功能", 200)
+    raise _PlatformReject(
+        f"未知平台: {raw}（可选: {' / '.join(SEARCH_PLATFORMS)}）", 400)
+
+
+def _platform_or_error(allowed=None):
+    """返回 (platform, error_response)；校验失败时 platform 为 None。"""
+    try:
+        return _req_platform_strict(allowed), None
+    except _PlatformReject as e:
+        return None, (jsonify({"code": 1, "msg": e.msg}), e.status)
 
 
 def _safe_int(value, default: int, lo: int | None = None, hi: int | None = None) -> int:
@@ -391,13 +455,15 @@ def add_playlist():
 
     # platform 显式白名单（与 add_account 同款）：platform 会原样入库并经
     # 前端 innerHTML 输出，脏值既有 XSS 面、也会污染复合主键维度
-    if platform not in PLATFORMS:
-        return jsonify({"code": 1, "msg": f"不支持的平台: {platform}，可选: {PLATFORM_NAMES}"}), 400
+    if platform not in PLAYLIST_PLATFORMS:
+        return jsonify({"code": 1, "msg": f"不支持的平台: {platform}，可选: {SEARCH_PLATFORMS}"}), 400
 
     # 可选账号绑定：未传时写空值（原「添加歌单」弹窗没有账号选择，
     # 不替用户隐式绑定，QQ / 酷狗既有歌单的同步行为保持不变）
     aid = _safe_int(data.get("account_id"), 0, lo=0)
     add_account = None
+    if aid and platform == APPLE_PLATFORM:
+        return jsonify({"code": 1, "msg": "Apple Music 歌单无需绑定账号"}), 400
     if aid:
         add_account = get_account(aid)
         if not add_account:
@@ -407,6 +473,49 @@ def add_playlist():
 
     if not source:
         return jsonify({"code": 1, "msg": "请输入歌单 ID 或链接"})
+
+    # Apple Music 歌单分支：目录歌单 pl.xxx / pl.u-xxx，AMDL 校验后入库
+    if platform == APPLE_PLATFORM:
+        ext, perr = _apple_parse_playlist_id(source)
+        if perr:
+            return jsonify({"code": 1, "msg": perr})
+        existing_ext = get_playlist_by_external_id(APPLE_PLATFORM, ext)
+        if existing_ext:
+            return jsonify({"code": 1, "msg": f"歌单已存在: {existing_ext.name}"})
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        try:
+            client = am.client()
+            detail = client.playlist(ext, storefront=_apple_storefront()) or {}
+        except AmdlError as e:
+            return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        except Exception as e:
+            logger.exception("获取 Apple 歌单信息失败: %s", e)
+            return jsonify({"code": 1, "msg": f"获取歌单信息失败: {e}"})
+        name = str(detail.get("title") or "").strip()
+        if not name:
+            return jsonify({"code": 1, "msg": "上游返回歌单信息为空"}), 200
+        raw_tracks = detail.get("tracks")
+        track_count = _safe_int(detail.get("track_count"),
+                                len(raw_tracks) if isinstance(raw_tracks, list) else 0,
+                                lo=0)
+        with db_conn(write=True) as conn:
+            pid = allocate_apple_playlist_id(conn)
+            pl = Playlist(
+                id=pid,
+                platform=APPLE_PLATFORM,
+                name=name,
+                type=pl_type or "user",
+                enabled=True,
+                limit_count=limit,
+                track_count=track_count,
+                account_id=None,
+                external_id=ext,
+            )
+            models.insert_playlist(conn, pl)
+        logger.info("添加 Apple 歌单: %s (external_id=%s, id=%s)", name, ext, pid)
+        return jsonify({"code": 0, "data": pl.to_dict(), "msg": f"已添加: {name}"})
 
     # 链接解析按平台分流（QQ disstid / 酷狗 rankid 与网易云 ID 均为纯数字，可共用 int 主键）
     if platform == "qq":
@@ -1253,6 +1362,7 @@ _NUMERIC_SETTINGS = {
     "ncm_api_port":             (1024, 65535),
     "qq_api_port":              (1024, 65535),
     "kugou_api_port":           (1024, 65535),
+    "apple_api_port":           (1024, 65535),
     "max_retries":              (1, 10),
     "default_playlist_limit":   (1, 9999),
     "hourly_limit_per_account": (0, 10000),
@@ -1332,6 +1442,10 @@ def save_settings():
         if kugou_bridge.get_bridge()._is_alive():
             return jsonify({"code": 1,
                             "msg": "酷狗音乐API服务运行中，请先停止服务再修改端口"}), 400
+    if "apple_api_port" in data and str(data["apple_api_port"]) != Setting.get("apple_api_port", ""):
+        if apple_bridge.get_bridge()._is_alive():
+            return jsonify({"code": 1,
+                            "msg": "Apple Music 服务运行中，请先停止服务再修改端口"}), 400
 
     # 下载目录校验：仅当提交值与当前值不同时检查新目录可读写（默认目录不变；
     # 未修改时跳过，避免存量不可写目录阻断其它设置项的保存）。必须在任何
@@ -1367,6 +1481,21 @@ def save_settings():
             # 非法档位重置为空（读取时回退旧全局 level）
             value = ""
             warns.append(f"{key} 档位值非法已重置")
+        elif key == "apple_lossless_format":
+            lv = str(value or "").strip().lower()
+            if lv not in ("alac", "flac"):
+                lv = "alac"
+                warns.append("apple_lossless_format 非法已重置为 alac")
+            value = lv
+        elif key == "apple_quality_priority":
+            parts = [x.strip() for x in str(value or "").split(",") if x.strip()]
+            value = ",".join(parts) if parts else "alac,aac"
+        elif key == "apple_storefront":
+            sf = str(value or "").strip().lower()
+            if sf and not re.fullmatch(r"[a-z]{2}", sf):
+                sf = ""
+                warns.append("apple_storefront 应为两位区域码，已重置为空")
+            value = sf
         if key == "web_port" and str(value) != Setting.get("web_port", ""):
             port_changed = True
         Setting.set(key, str(value))
@@ -1491,6 +1620,223 @@ def refresh_announcement():
 # ======================================================================
 # 内置 API 服务（NeteaseCloudMusicApi-enhanced）控制
 # ======================================================================
+# ======================================================================
+# Apple Music（AMDL）状态与登录代理（仅管理员；凭据不落库、不写日志）
+# ======================================================================
+@api_bp.route("/apple/status")
+def apple_status():
+    """Apple Music 服务状态：健康/版本/默认 storefront/账号就绪/区域（所有登录用户只读）"""
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    return jsonify({"code": 0, "data": am.status()})
+
+
+@api_bp.route("/apple/start", methods=["POST"])
+def apple_start():
+    """启动内置 Apple Music（AMDL）服务（仅管理员；幂等）"""
+    err = _require_admin()
+    if err:
+        return err
+    try:
+        url = apple_bridge.get_bridge().start()
+        return jsonify({"code": 0, "msg": "Apple Music 服务已启动", "data": {"base_url": url}})
+    except RuntimeError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 500
+
+
+@api_bp.route("/apple/stop", methods=["POST"])
+def apple_stop():
+    """停止内置 Apple Music（AMDL）服务（仅管理员；幂等）"""
+    err = _require_admin()
+    if err:
+        return err
+    apple_bridge.get_bridge().stop()
+    return jsonify({"code": 0, "msg": "Apple Music 服务已停止"})
+
+
+@api_bp.route("/apple/login", methods=["POST"])
+def apple_login():
+    """Apple ID 登录代理（密码只转发给本机 AMDL，不落库、不写日志）"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    username = str(data.get("username") or "").strip()
+    password = data.get("password")
+    if not username or not isinstance(password, str) or not password:
+        return jsonify({"code": 1, "msg": "请输入 Apple ID 与密码"})
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    try:
+        res = am.login(username, password)
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    except Exception as e:
+        logger.warning("Apple 登录代理未完成: %s", type(e).__name__)
+        return jsonify({"code": 1, "msg": f"登录请求未完成: {e}"})
+    finally:
+        password = None
+    msg = "需要两步验证" if res.get("status") == "needs_2fa" else "已登录"
+    return jsonify({"code": 0, "data": res, "msg": msg})
+
+
+@api_bp.route("/apple/2fa", methods=["POST"])
+def apple_twofa():
+    """提交 Apple 两步验证码（验证码不落库、不写日志）"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    login_id = str(data.get("login_id") or "").strip()
+    code = str(data.get("two_step_code") or data.get("code") or "").strip()
+    if not login_id or not re.fullmatch(r"\d{6}", code):
+        return jsonify({"code": 1, "msg": "请输入 6 位数字验证码"})
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    try:
+        res = am.twofa(login_id, code)
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    except Exception as e:
+        logger.warning("Apple 两步验证未完成: %s", type(e).__name__)
+        return jsonify({"code": 1, "msg": f"验证请求未完成: {e}"})
+    return jsonify({"code": 0, "data": res, "msg": "已完成验证"})
+
+
+@api_bp.route("/apple/logout", methods=["POST"])
+def apple_logout():
+    """Apple 账号本地登出（username 或 account_id 恰选一个）"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    username = str(data.get("username") or "").strip()
+    account_id = data.get("account_id")
+    has_aid = account_id is not None and str(account_id).strip() != ""
+    if bool(username) == bool(has_aid):
+        return jsonify({"code": 1, "msg": "username 与 account_id 须恰选一个"})
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    payload = {"username": username} if username else {"account_id": account_id}
+    try:
+        res = am.logout(payload)
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    except Exception as e:
+        logger.warning("Apple 登出未完成: %s", type(e).__name__)
+        return jsonify({"code": 1, "msg": f"登出请求未完成: {e}"})
+    return jsonify({"code": 0, "data": res, "msg": "已登出"})
+
+
+@api_bp.route("/apple/accounts")
+def apple_accounts():
+    """获取 AMDL 账号列表（所有登录用户只读；不返回任何 token 明文）"""
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    st = am.status()
+    bridge_st = st.get("bridge") if isinstance(st.get("bridge"), dict) else {}
+    healthy = bool(st.get("healthy"))
+    return jsonify({"code": 0, "data": {
+        "accounts": st.get("accounts") or [],
+        "regions": st.get("regions") or [],
+        "logged_in": bool(st.get("logged_in")),
+        "running": bool(bridge_st.get("running")),
+        "healthy": healthy,
+        "error": st.get("error") or "",
+        "message": "" if healthy else "Apple 服务未就绪，显示本地缓存",
+    }})
+
+
+@api_bp.route("/apple/accounts/sync", methods=["POST"])
+def apple_sync_accounts():
+    """AMDL ↔ 本地 accounts 表对账（仅管理员；AMDL 不可达降级返回本地缓存）"""
+    err = _require_admin()
+    if err:
+        return err
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    try:
+        res = am.sync_accounts()
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    if res.get("ok"):
+        msg = f"已同步: 新增 {res.get('inserted', 0)}，更新 {res.get('updated', 0)}"
+        missing = res.get("missing") or []
+        if missing:
+            msg += f"，AMDL 侧已不存在 {len(missing)} 个"
+    else:
+        msg = res.get("message") or "Apple 服务未就绪，显示本地缓存"
+    return jsonify({"code": 0, "msg": msg, "data": res})
+
+
+@api_bp.route("/apple/accounts/<external_id>", methods=["PATCH"])
+def apple_update_account(external_id):
+    """修改 Apple 账号 enabled / position（仅管理员；AMDL 成功才落本地）"""
+    err = _require_admin()
+    if err:
+        return err
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    data = _json_body()
+    fields: dict = {}
+    if "enabled" in data:
+        fields["enabled"] = bool(data.get("enabled"))
+    if "position" in data:
+        fields["position"] = data.get("position")
+    if not fields:
+        return jsonify({"code": 1, "msg": "请提供 enabled 或 position"})
+    try:
+        acc_data = am.update_account(external_id, fields)
+    except (ValueError, KeyError) as e:
+        return jsonify({"code": 1, "msg": str(e).strip("'")})
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    return jsonify({"code": 0, "msg": "已更新", "data": acc_data})
+
+
+@api_bp.route("/apple/accounts/<external_id>", methods=["DELETE"])
+def apple_delete_account(external_id):
+    """删除 Apple 账号（仅管理员；AMDL DELETE 成功后再删本地）"""
+    err = _require_admin()
+    if err:
+        return err
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    try:
+        res = am.remove_account(external_id)
+    except (ValueError, KeyError) as e:
+        return jsonify({"code": 1, "msg": str(e).strip("'")})
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    return jsonify({"code": 0, "msg": "已删除", "data": res})
+
+
+@api_bp.route("/apple/accounts/<external_id>/logout", methods=["POST"])
+def apple_logout_account(external_id):
+    """仅登出 Apple 账号（仅管理员；本地行保留，标记需重新登录）"""
+    err = _require_admin()
+    if err:
+        return err
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    try:
+        res = am.logout_account(external_id)
+    except (ValueError, KeyError) as e:
+        return jsonify({"code": 1, "msg": str(e).strip("'")})
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    return jsonify({"code": 0, "msg": "已登出（本地记录保留，需重新登录）", "data": res})
+
+
 @api_bp.route("/ncm/status")
 def ncm_status():
     """获取内置 API 服务状态"""
@@ -1710,7 +2056,7 @@ def get_accounts():
     可选参数：platform=netease/qq/kugou，仅返回指定平台账号。
     """
     platform = request.args.get("platform", "").strip()
-    if platform and platform in PLATFORMS:
+    if platform and platform in ACCOUNT_PLATFORMS:
         accounts = list_accounts(platform=platform)
     else:
         accounts = list_accounts(order_by_platform=True)
@@ -1822,6 +2168,8 @@ def add_account():
     data = _json_body()
     # 统一 (x or "") 归一：JSON 传 null 时 .get 的默认值不生效，直接 .strip() 会 500
     platform = (data.get("platform") or "netease").strip() or "netease"
+    if platform == APPLE_PLATFORM:
+        return jsonify({"code": 1, "msg": "Apple 账号请在账号管理页用 Apple ID 登录添加"})
     if platform not in PLATFORMS:
         return jsonify({"code": 1, "msg": f"不支持的平台: {platform}，可选: {PLATFORM_NAMES}"})
     name = (data.get("name") or "").strip()
@@ -1888,6 +2236,8 @@ def update_account(aid: int):
         return jsonify({"code": 1, "msg": "账号不存在"})
 
     data = _json_body()
+    if acc.platform == APPLE_PLATFORM:
+        return _update_apple_account(acc, data)
     changes: dict = {}
     if "name" in data:
         # 拒绝空/None：Account.name 是 NOT NULL，None 会抛 IntegrityError 500
@@ -1922,6 +2272,8 @@ def delete_account(aid: int):
     acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
+    if acc.platform == APPLE_PLATFORM:
+        return _delete_apple_account(acc)
     name = acc.name
     # 解除歌曲和任务的关联（同一事务三条语句）。
     # 在途任务（pending/downloading/paused）刻意保留 account_id：worker 完成后
@@ -1943,6 +2295,11 @@ def move_account(aid: int):
     acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
+    if acc.platform == APPLE_PLATFORM:
+        err = _require_admin()
+        if err:
+            return err
+        return jsonify({"code": 1, "msg": "Apple 账号请使用「设为默认」调整顺序"})
     direction = _json_body().get("direction", "")
     if direction not in ("up", "down"):
         return jsonify({"code": 1, "msg": "direction 必须为 up 或 down"})
@@ -2000,6 +2357,10 @@ def import_accounts():
                 skipped += 1
                 continue
             platform = (a.get("platform") or "netease").strip() or "netease"
+            if platform == APPLE_PLATFORM:
+                # Apple 账号由 AMDL 持有，导出/导入均排除；不可回落 netease
+                skipped += 1
+                continue
             if platform not in PLATFORMS:
                 platform = "netease"
             # 跳过同平台+同名已存在的账号（避免重复导入）
@@ -2049,7 +2410,8 @@ def export_accounts():
     err = _require_admin()
     if err:
         return err
-    accounts = list_accounts(order_by_platform=True)
+    accounts = [a for a in list_accounts(order_by_platform=True)
+                if a.platform != APPLE_PLATFORM]
     payload = {
         "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "version": current_app.config.get("APP_VERSION", ""),
@@ -2085,6 +2447,20 @@ def test_account_login(aid: int):
     acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
+
+    if acc.platform == APPLE_PLATFORM:
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        try:
+            res = am.account_subscription(acc.external_id or "")
+        except (ValueError, KeyError) as e:
+            return jsonify({"code": 1, "msg": str(e).strip("'")})
+        except AmdlError as e:
+            return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        data = res.get("account") or acc.to_dict(monthly_downloaded=0)
+        vip_text = res.get("vip_text") or data.get("vip_text") or ""
+        return jsonify({"code": 0, "msg": f"订阅状态: {vip_text}", "data": data})
 
     if acc.platform == "qq":
         return _test_qq_account_login(acc)
@@ -2187,7 +2563,9 @@ def accounts_stats():
     accounts = list_accounts(only_enabled=True, order_by_platform=True)
     data = []
     for acc in accounts:
-        downloaded = _monthly_downloaded(acc.id)
+        # Apple 歌曲 account_id 恒为 NULL，不伪造归属：本月已下载返回 null（不适用）
+        is_apple = acc.platform == APPLE_PLATFORM
+        downloaded = None if is_apple else _monthly_downloaded(acc.id)
         data.append({
             "id": acc.id,
             "platform": acc.platform,
@@ -2202,6 +2580,223 @@ def accounts_stats():
             "unlimited": acc.quota_limit == 0,
         })
     return jsonify({"code": 0, "data": data})
+
+
+# ======================================================================
+# Apple Music（AMDL）路由辅助
+# ======================================================================
+_APPLE_PLAYLIST_ID_RE = re.compile(r"pl\.[A-Za-z0-9._-]{1,200}")
+_APPLE_SEARCH_TYPES = {
+    "song": "songs", "artist": "songs", "album": "albums", "playlist": "playlists",
+}
+
+
+def _get_apple_manager():
+    return current_app.config.get("APPLE_MANAGER")
+
+
+def _apple_storefront():
+    """apple_storefront 非空时显式传 storefront，否则不传（跟随 AMDL）。"""
+    raw = str(Setting.get("apple_storefront", "") or "").strip().lower()
+    return raw or None
+
+
+def _apple_err_msg(am, e: AmdlError) -> str:
+    try:
+        if am is not None:
+            return am.error_message(e)
+    except Exception:
+        pass
+    return f"Apple 服务请求未完成: {e.message or e.code}"
+
+
+def _update_apple_account(acc, data: dict):
+    """PUT /api/accounts/<aid> 的 Apple 分支：仅管理员；仅 enabled 可改。
+
+    拒绝 cookie / quota_limit / name（Apple 无 Cookie、不参与额度、名称与 Apple ID 一致）。
+    """
+    err = _require_admin()
+    if err:
+        return err
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    if "cookie" in data:
+        return jsonify({"code": 1, "msg": "Apple 账号不支持直接设置 Cookie，请重新登录 Apple ID"})
+    if "quota_limit" in data:
+        return jsonify({"code": 1, "msg": "Apple 账号不参与额度统计，不支持修改月度额度"})
+    if "name" in data:
+        return jsonify({"code": 1, "msg": "Apple 账号名称与 Apple ID 保持一致，不支持修改"})
+    if "enabled" not in data:
+        return jsonify({"code": 0, "data": acc.to_dict(monthly_downloaded=0)})
+    try:
+        out = am.update_account(acc.external_id or "",
+                                {"enabled": bool(data.get("enabled"))})
+    except (ValueError, KeyError) as e:
+        return jsonify({"code": 1, "msg": str(e).strip("'")})
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    return jsonify({"code": 0,
+                    "msg": "已启用" if data.get("enabled") else "已禁用",
+                    "data": out})
+
+
+def _delete_apple_account(acc):
+    """DELETE /api/accounts/<aid> 的 Apple 分支：仅管理员；AMDL 成功后再删本地。"""
+    err = _require_admin()
+    if err:
+        return err
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    try:
+        am.remove_account(acc.external_id or "")
+    except (ValueError, KeyError) as e:
+        return jsonify({"code": 1, "msg": str(e).strip("'")})
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    logger.info("删除账号: %s (id=%s, apple)", acc.name, acc.id)
+    return jsonify({"code": 0, "msg": f"已删除: {acc.name}"})
+
+
+def _apple_parse_playlist_id(source: str):
+    """解析 Apple 歌单链接/ID，返回 (external_id, 错误提示)。"""
+    text = str(source or "").strip()
+    if not text:
+        return None, "请输入歌单 ID 或链接"
+    if re.fullmatch(r"pl\.[A-Za-z0-9._-]{1,200}", text):
+        return text, ""
+    m = _APPLE_PLAYLIST_ID_RE.search(text)
+    if m:
+        return m.group(0), ""
+    if "music.apple.com" in text:
+        return None, "暂仅支持目录歌单（含他人分享的 pl.u-）"
+    return None, "无法解析 Apple Music 歌单 ID，请粘贴含 pl. 的目录歌单链接"
+
+
+def _apple_next_meta(group, offset: int):
+    """SearchGroup → (next_offset, has_more)；next_offset 为绝对 offset。"""
+    if not isinstance(group, dict):
+        return None, False
+    raw = group.get("next_offset")
+    try:
+        next_offset = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        next_offset = None
+    has_more = next_offset is not None and next_offset > int(offset)
+    return next_offset, has_more
+
+
+def _mark_apple_downloaded(items: list) -> None:
+    """给 Apple 搜索歌曲项标注 downloaded（songs 成功或存在在途任务）。"""
+    ids = [str(t.get("id")) for t in items if t.get("id") is not None]
+    if not ids:
+        return
+    ph = ", ".join("?" * len(ids))
+    with db_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id FROM songs WHERE id IN ({ph}) "
+            "AND platform = 'apple' AND status = 'success'",
+            ids,
+        ).fetchall()
+        marked = {r["id"] for r in rows}
+        pending_rows = conn.execute(
+            f"SELECT song_id FROM download_tasks WHERE song_id IN ({ph}) "
+            f"AND platform = 'apple' AND status IN "
+            f"({', '.join('?' * len(ACTIVE_TASK_STATUSES))})",
+            ids + list(ACTIVE_TASK_STATUSES),
+        ).fetchall()
+        marked |= {r["song_id"] for r in pending_rows}
+    for t in items:
+        t["downloaded"] = str(t.get("id")) in marked
+
+
+def _apple_search_payload(am, keyword: str, search_type: str, limit: int,
+                          offset: int) -> dict:
+    client = am.client()
+    group_key = _APPLE_SEARCH_TYPES.get(search_type, "songs")
+    data = client.search(keyword, types=group_key, storefront=_apple_storefront(),
+                         limit=limit, offset=offset) or {}
+    group = data.get(group_key) if isinstance(data, dict) else {}
+    raw_items = group.get("items") if isinstance(group, dict) else []
+    items = []
+    for it in raw_items or []:
+        if not isinstance(it, dict):
+            continue
+        tid = it.get("id")
+        if tid is None or str(tid) == "":
+            continue
+        if group_key == "songs":
+            items.append({
+                "id": str(tid),
+                "name": str(it.get("name") or ""),
+                "artists": str(it.get("artist_name") or ""),
+                "album": str(it.get("album_name") or ""),
+                "fee": 0,
+                "url": str(it.get("url") or ""),
+                "has_more_placeholder": None,
+            })
+        else:
+            items.append({
+                "id": str(tid),
+                "name": str(it.get("name") or ""),
+                "artist": str(it.get("artist_name") or ""),
+                "size": _safe_int(it.get("track_count"), 0, lo=0),
+                "publish_time": str(it.get("release_date") or ""),
+                "url": str(it.get("url") or ""),
+            })
+    for it in items:
+        it.pop("has_more_placeholder", None)
+    next_offset, has_more = _apple_next_meta(group, offset)
+    page = offset // limit + 1 if limit > 0 else 1
+    result = {
+        "items": items,
+        "total": len(items),
+        "page": page,
+        "pages": page + 1 if has_more else page,
+        "type": search_type if search_type in ("album", "playlist") else "song",
+        "has_more": has_more,
+        "next_offset": next_offset,
+        "storefront": str(data.get("storefront") or "") if isinstance(data, dict) else "",
+    }
+    if group_key == "songs":
+        _mark_apple_downloaded(items)
+    return result
+
+
+def _apple_collection(am, cid: str, kind: str) -> tuple[dict | None, str]:
+    """取 Apple 专辑/歌单详情，返回 (data, 错误文案)。"""
+    client = am.client()
+    sf = _apple_storefront()
+    try:
+        if kind == "playlist":
+            return client.playlist(cid, storefront=sf) or {}, ""
+        return client.album(cid, storefront=sf) or {}, ""
+    except AmdlError as e:
+        return None, _apple_err_msg(am, e)
+
+
+def _apple_collection_items(detail: dict) -> list:
+    tracks = detail.get("tracks") if isinstance(detail, dict) else []
+    items = []
+    for t in tracks or []:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id")
+        if tid is None or str(tid) == "":
+            logger.warning("Apple 曲目缺少 id，已跳过: name=%r", t.get("name"))
+            continue
+        items.append({
+            "id": str(tid),
+            "name": str(t.get("name") or ""),
+            "artists": str(t.get("artist_name") or ""),
+            "fee": 0,
+            "url": str(t.get("url") or ""),
+            "disc_number": _safe_int(t.get("disc_number"), 0, lo=0),
+            "track_number": _safe_int(t.get("track_number"), 0, lo=0),
+            "duration_ms": _safe_int(t.get("duration_ms"), 0, lo=0),
+        })
+    return items
 
 
 # ======================================================================
@@ -2225,8 +2820,11 @@ def discover_toplists():
     返回：{"code":0,"data":[{id,name,description,update_frequency,
                             cover_img_url,track_count,addable?}]}
     """
+    platform, err = _platform_or_error(PLATFORMS)
+    if err:
+        return err
     try:
-        client = _get_client(_req_platform())
+        client = _get_client(platform)
         lists = client.get_toplists()
         return jsonify({"code": 0, "data": lists})
     except Exception as e:
@@ -2247,7 +2845,9 @@ def discover_playlists():
     返回：
         {"code":0,"data":[...],"total":N,"page":P,"limit":L,"pages":ceil(N/L)}
     """
-    platform = _req_platform()
+    platform, err = _platform_or_error(PLATFORMS)
+    if err:
+        return err
     cat = (request.args.get("cat") or "全部").strip() or "全部"
     cat = cat[:_DISCOVER_CAT_MAX_LEN]
     limit = _safe_int(request.args.get("limit", 20), 20, lo=1, hi=100)
@@ -2285,8 +2885,11 @@ def discover_categories():
     返回：{"code":0,"data":["全部","华语",...]}
     上游异常时回退固定 11 项，保证下拉可用。
     """
+    platform, err = _platform_or_error(PLATFORMS)
+    if err:
+        return err
     try:
-        client = _get_client(_req_platform())
+        client = _get_client(platform)
         cats = client.get_playlist_categories()
         # 去重保序 + 「全部」置首：netease 上游不含「全部」，qq/kugou 自带，
         # 统一在路由层归一，前端无需按平台分支
@@ -2331,15 +2934,31 @@ def discover_search():
     """
     data = _json_body()
     keyword = (data.get("keyword") or "").strip()
-    platform = _req_platform()
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
+    if err:
+        return err
     search_type = (data.get("type") or "song").strip()
-    if search_type not in ("song", "artist", "album"):
+    allowed_types = ("song", "artist", "album", "playlist") if platform == APPLE_PLATFORM else ("song", "artist", "album")
+    if search_type not in allowed_types:
         search_type = "song"
     limit = _safe_int(data.get("limit", 50), 50, lo=1, hi=100)
     offset = _safe_int(data.get("offset", 0), 0, lo=0)
     page = offset // limit + 1 if limit > 0 else 1
     if not keyword:
         return jsonify({"code": 1, "msg": "请输入搜索关键词"})
+
+    if platform == APPLE_PLATFORM:
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        try:
+            payload = _apple_search_payload(am, keyword, search_type, limit, offset)
+            return jsonify({"code": 0, "data": payload})
+        except AmdlError as e:
+            return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        except Exception as e:
+            logger.exception("Apple 搜索失败: %s", e)
+            return jsonify({"code": 1, "msg": f"搜索失败: {e}"})
 
     try:
         client = _get_client(platform)
@@ -2416,14 +3035,60 @@ def discover_search_download():
     """
     data = _json_body()
     keyword = (data.get("keyword") or "").strip()
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
+    if err:
+        return err
     limit = _safe_int(data.get("limit", 50), 50, lo=1, hi=100)
     offset = _safe_int(data.get("offset", 0), 0, lo=0)
     if not keyword:
         return jsonify({"code": 1, "msg": "请输入搜索关键词"})
 
     tm = _get_task_manager()
+    if platform == APPLE_PLATFORM:
+        search_type = (data.get("type") or "song").strip()
+        if search_type not in ("song", "artist"):
+            return jsonify({"code": 1, "msg": "Apple Music 搜索批量下载仅支持歌曲"})
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        try:
+            payload = _apple_search_payload(am, keyword, "song", limit, offset)
+        except AmdlError as e:
+            return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        except Exception as e:
+            logger.exception("Apple 搜索下载失败: %s", e)
+            return jsonify({"code": 1, "msg": f"搜索失败: {e}"})
+        items = payload.get("items") or []
+        total = len(items)
+        enqueued = 0
+        excluded = 0
+        skipped = 0
+        scope_on = tm._exclude_enabled("search")
+        for it in items:
+            _name = str(it.get("name") or "")
+            _art = str(it.get("artists") or "")
+            if scope_on and tm._should_exclude(_name, _art):
+                excluded += 1
+                continue
+            url = str(it.get("url") or "").strip()
+            if not url:
+                skipped += 1
+                continue
+            ok, _reason = tm.enqueue_apple_task(
+                str(it.get("id") or ""), _name, _art, url,
+                storefront=_apple_storefront(), playlist_name=f"搜索: {keyword}",
+                skip_existing=True, skip_failed=True)
+            if ok:
+                enqueued += 1
+            else:
+                skipped += 1
+        result = {"enqueued": enqueued, "excluded": excluded,
+                  "skipped": skipped, "total": total}
+        msg = (f"共 {result['total']} 首：入队 {result['enqueued']}，排除 {result['excluded']}，"
+               f"跳过(已下载/进行中/曾失败) {result['skipped']}")
+        return jsonify({"code": 0, "data": result, "msg": msg})
     try:
-        result = tm.search_and_download(keyword, limit=limit, offset=offset, platform=_req_platform())
+        result = tm.search_and_download(keyword, limit=limit, offset=offset, platform=platform)
     except ValueError as e:
         return jsonify({"code": 1, "msg": str(e)})
     msg = (f"共 {result['total']} 首：入队 {result['enqueued']}，排除 {result['excluded']}，"
@@ -2441,9 +3106,32 @@ def discover_album_songs():
     album_id = (request.args.get("album_id") or "").strip()
     if not album_id:
         return jsonify({"code": 1, "msg": "缺少 album_id"})
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
+    if err:
+        return err
+    if platform == APPLE_PLATFORM:
+        kind = (request.args.get("kind") or "album").strip().lower()
+        if kind not in ("album", "playlist"):
+            kind = "album"
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        detail, emsg = _apple_collection(am, album_id, kind)
+        if emsg:
+            return jsonify({"code": 1, "msg": emsg})
+        items = _apple_collection_items(detail)
+        return jsonify({"code": 0, "data": {
+            "items": items, "total": len(items),
+            "kind": kind,
+            "url": str(detail.get("url") or ""),
+            "name": str(detail.get("title") or ""),
+            "artist": str(detail.get("artist_name") or ""),
+            "storefront": str(detail.get("storefront") or ""),
+            "track_count": _safe_int(detail.get("track_count"), len(items), lo=0),
+        }})
 
     try:
-        client = _get_client(_req_platform())
+        client = _get_client(platform)
         tracks = client.get_album_songs(album_id)
         # 上游数组逐个归一（不列表推导式，遵循项目约定）
         items = []
@@ -2480,10 +3168,56 @@ def discover_album_download():
     album_name = (data.get("album_name") or "").strip()
     if not album_id:
         return jsonify({"code": 1, "msg": "缺少 album_id"})
-
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
+    if err:
+        return err
     tm = _get_task_manager()
+    if platform == APPLE_PLATFORM:
+        kind = (data.get("kind") or "album").strip().lower()
+        if kind not in ("album", "playlist"):
+            kind = "album"
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        detail, emsg = _apple_collection(am, album_id, kind)
+        if emsg:
+            return jsonify({"code": 1, "msg": emsg})
+        items = _apple_collection_items(detail)
+        total = len(items)
+        enqueued = 0
+        excluded = 0
+        skipped = 0
+        title = str(detail.get("title") or album_name or album_id)
+        scope_on = tm._exclude_enabled("search")
+        prefix = "歌单" if kind == "playlist" else "专辑"
+        pl_name = f"{prefix}: {title}"
+        for it in items:
+            _name = str(it.get("name") or "")
+            _art = str(it.get("artists") or "")
+            if scope_on and tm._should_exclude(_name, _art):
+                excluded += 1
+                logger.info("Apple 下载跳过(命中排除关键字): %s - %s", _art, _name)
+                continue
+            url = str(it.get("url") or "").strip()
+            if not url:
+                skipped += 1
+                continue
+            ok, _reason = tm.enqueue_apple_task(
+                str(it.get("id") or ""), _name, _art, url,
+                storefront=_apple_storefront(), resource_kind=kind,
+                resource_id=album_id, playlist_name=pl_name,
+                skip_existing=True, skip_failed=True)
+            if ok:
+                enqueued += 1
+            else:
+                skipped += 1
+        result = {"enqueued": enqueued, "excluded": excluded,
+                  "skipped": skipped, "total": total}
+        msg = (f"{prefix}共 {result['total']} 首：入队 {result['enqueued']}，"
+               f"排除 {result['excluded']}，跳过(已下载/进行中/曾失败) {result['skipped']}")
+        return jsonify({"code": 0, "data": result, "msg": msg})
     try:
-        result = tm.download_album(album_id, album_name, platform=_req_platform())
+        result = tm.download_album(album_id, album_name, platform=platform)
     except ValueError as e:
         return jsonify({"code": 1, "msg": str(e)})
     msg = (f"专辑共 {result['total']} 首：入队 {result['enqueued']}，排除 {result['excluded']}，"
@@ -2506,9 +3240,24 @@ def discover_download_song():
     fee = _safe_int(data.get("fee", 0), 0, lo=0, hi=100)
     if not song_id:
         return jsonify({"code": 1, "msg": "缺少 song_id"})
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
+    if err:
+        return err
 
     tm = _get_task_manager()
-    ok = tm.download_single_song(song_id, name, artists, fee, platform=_req_platform())
+    if platform == APPLE_PLATFORM:
+        url = str(data.get("url") or "").strip()
+        if not url:
+            return jsonify({"code": 1, "msg": "缺少 Apple 曲目链接（请从搜索结果点击下载）"})
+        ok, reason = tm.enqueue_apple_task(
+            song_id, name, artists, url, storefront=_apple_storefront(),
+            playlist_name="搜索单曲", fee=fee, skip_existing=True)
+        if ok:
+            return jsonify({"code": 0, "msg": f"已加入下载队列: {name}"})
+        if reason:
+            return jsonify({"code": 1, "msg": reason})
+        return jsonify({"code": 1, "msg": "该歌曲已下载或正在下载中"})
+    ok = tm.download_single_song(song_id, name, artists, fee, platform=platform)
     if ok:
         return jsonify({"code": 0, "msg": f"已加入下载队列: {name}"})
     return jsonify({"code": 1, "msg": "该歌曲已下载或正在下载中"})

@@ -11,7 +11,10 @@ from flask import Blueprint, render_template, redirect, url_for, request, sessio
 
 from auth import login_required, admin_required, current_user
 import models
-from models import db_conn, get_user_by_username, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD
+from models import (
+    db_conn, get_user_by_username, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD,
+    ACCOUNT_PLATFORMS, SEARCH_PLATFORMS, PLAYLIST_PLATFORMS, FAV_PLATFORMS,
+)
 
 views_bp = Blueprint("views", __name__)
 
@@ -227,12 +230,18 @@ def dashboard():
 @login_required()
 def playlists():
     """歌单管理页"""
+    def _opts(keys):
+        return [{"key": k, "name": PLATFORM_NAMES.get(k, k)} for k in keys]
+
     return render_template(
         "playlists.html",
         active_page="playlists",
         current_user=current_user(),
         platforms=AVAILABLE_PLATFORMS,
         platform_names=PLATFORM_NAMES,
+        search_platforms=_opts(SEARCH_PLATFORMS),
+        add_platforms=_opts(PLAYLIST_PLATFORMS),
+        fav_platforms=_opts(FAV_PLATFORMS),
     )
 
 
@@ -240,7 +249,10 @@ def playlists():
 @login_required()
 def accounts():
     """账号管理页"""
-    return render_template("accounts.html", active_page="accounts", current_user=current_user())
+    return render_template("accounts.html", active_page="accounts",
+                           current_user=current_user(),
+                           account_platforms=ACCOUNT_PLATFORMS,
+                           platform_names=PLATFORM_NAMES)
 
 
 @views_bp.route("/history")

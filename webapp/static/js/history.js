@@ -294,11 +294,13 @@ async function loadSongs(page = 1) {
             'netease': 'background-color: #C20C0C; color: white;',
             'qq': 'background-color: #31C27C; color: white;',
             'kugou': 'background-color: #0062FF; color: white;',
+            'apple': 'background-color: #FA2C56; color: white;',
         };
         const platformNames = {
             'netease': '网易云',
             'qq': 'QQ音乐',
             'kugou': '酷狗音乐',
+            'apple': 'Apple Music',
         };
 
         tbody.innerHTML = list.map(s => {

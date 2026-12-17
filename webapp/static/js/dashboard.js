@@ -49,11 +49,14 @@ async function loadAccountsStats() {
             return;
         }
         container.innerHTML = list.map(a => {
-            const quotaText = a.unlimited
-                ? `${a.monthly_downloaded} 首（不限）`
-                : `${a.monthly_downloaded} / ${a.quota_limit} 首`;
-            const pct = a.unlimited ? 0 : (a.quota_limit > 0 ? Math.min(100, a.monthly_downloaded * 100 / a.quota_limit) : 0);
-            const barColor = a.unlimited ? "bg-success" : (pct >= 100 ? "bg-danger" : (pct >= 80 ? "bg-warning" : "bg-success"));
+            const isApple = a.platform === "apple";
+            const quotaText = isApple
+                ? "—（Apple 账号不参与额度统计）"
+                : (a.unlimited
+                    ? `${a.monthly_downloaded} 首（不限）`
+                    : `${a.monthly_downloaded} / ${a.quota_limit} 首`);
+            const pct = (isApple || a.unlimited) ? 0 : (a.quota_limit > 0 ? Math.min(100, a.monthly_downloaded * 100 / a.quota_limit) : 0);
+            const barColor = (isApple || a.unlimited) ? "bg-success" : (pct >= 100 ? "bg-danger" : (pct >= 80 ? "bg-warning" : "bg-success"));
             return `
                 <div class="col-md-4 col-sm-6">
                     <div class="card border-light">
@@ -62,12 +65,12 @@ async function loadAccountsStats() {
                                 <strong>${escapeHtml(a.name)}</strong>
                                 <span class="badge ${a.vip_type > 0 ? 'bg-warning' : 'bg-secondary'}">${escapeHtml(a.vip_text)}</span>
                             </div>
-                            <small class="text-muted d-block mb-2">${escapeHtml(a.nickname || '未获取昵称')}</small>
+                            <small class="text-muted d-block mb-2">${escapeHtml(a.nickname || (a.platform === "apple" ? (a.region ? "区域 " + a.region : "Apple ID") : '未获取昵称'))}</small>
                             <div class="d-flex justify-content-between mb-1">
                                 <small>本月已下载</small>
                                 <small class="fw-bold">${quotaText}</small>
                             </div>
-                            ${a.unlimited ? '' : `<div class="progress" style="height:6px"><div class="progress-bar ${barColor}" style="width:${pct}%"></div></div>`}
+                            ${(isApple || a.unlimited) ? '' : `<div class="progress" style="height:6px"><div class="progress-bar ${barColor}" style="width:${pct}%"></div></div>`}
                         </div>
                     </div>
                 </div>

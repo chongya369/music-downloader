@@ -6,8 +6,34 @@ let currentPlatform = "all";
 let allAccounts = [];
 
 // 平台中文名映射
-const PLATFORM_NAMES = { netease: "网易云", qq: "QQ音乐", kugou: "酷狗音乐" };
-const PLATFORM_COLORS = { netease: "#C20C0C", qq: "#31C27C", kugou: "#0062FF" };
+const PLATFORM_NAMES = { netease: "网易云", qq: "QQ音乐", kugou: "酷狗音乐", apple: "Apple Music" };
+const PLATFORM_COLORS = { netease: "#C20C0C", qq: "#31C27C", kugou: "#0062FF", apple: "#1D1D1F" };
+
+// Apple Music 账号：AMDL 为真相源，本地 accounts 仅镜像展示
+const APPLE_PLATFORM = "apple";
+let appleRemoteMap = {};   // external_id -> AMDL 账号条目（state/needs_login 等）
+let appleSyncHint = "";    // AMDL 未就绪/对账失败提示（非空 = 展示本地缓存）
+let _appleLoginId = "";    // Apple 登录两步验证会话（仅内存，不落库）
+
+function isAdminUser() {
+    return window.IS_ADMIN !== false;
+}
+
+// Apple 账号状态徽章（不含「默认」，默认由排序列/卡片展示）
+function appleStateBadge(a) {
+    if (appleSyncHint) return '<span class="badge bg-secondary" style="font-size:0.7rem;">本地缓存</span>';
+    const ext = a.external_id || "";
+    const remote = ext ? appleRemoteMap[String(ext)] : null;
+    if (!remote) return '<span class="badge bg-warning text-dark" style="font-size:0.7rem;">AMDL 侧已不存在</span>';
+    if (remote.needs_login || remote.state === "missing") {
+        return '<span class="badge bg-danger" style="font-size:0.7rem;">需重新登录</span>';
+    }
+    return "";
+}
+
+function isAppleDefault(a) {
+    return Number(a.sort_order) === 0;
+}
 
 // 导出账号信息（含 cookie，敏感；按钮仅管理员可见，需判存在性——
 // 普通用户页面无此元素，无条件绑定会使整个 accounts.js 崩溃）
@@ -67,7 +93,7 @@ async function loadAccounts() {
         allAccounts = data.data || [];
 
         // 更新各平台 Tab 上的计数
-        const counts = { all: allAccounts.length, netease: 0, qq: 0, kugou: 0 };
+        const counts = { all: allAccounts.length, netease: 0, qq: 0, kugou: 0, apple: 0 };
         allAccounts.forEach(a => {
             if (counts[a.platform] !== undefined) counts[a.platform]++;
         });
@@ -75,7 +101,10 @@ async function loadAccounts() {
         document.getElementById("count-netease").textContent = counts.netease;
         document.getElementById("count-qq").textContent = counts.qq;
         document.getElementById("count-kugou").textContent = counts.kugou;
+        const countApple = document.getElementById("count-apple");
+        if (countApple) countApple.textContent = counts.apple;
 
+        renderAppleSyncHint();
         renderAccounts(allAccounts);
     } catch (e) {
         showToast(e.message, "错误");
@@ -115,7 +144,7 @@ function renderCards(list) {
         return;
     }
 
-    const PLATFORM_ORDER = ["netease", "qq", "kugou"];
+    const PLATFORM_ORDER = ["netease", "qq", "kugou", "apple"];
     const grouped = {};
     list.forEach(a => {
         if (!grouped[a.platform]) grouped[a.platform] = [];
@@ -129,6 +158,36 @@ function renderCards(list) {
 
         const cardsHtml = items.map(a => {
             const enabled = a.enabled;
+            // Apple 卡片只读：Apple ID / 区域 / 订阅状态 / 是否默认 / 需重新登录；
+            // 不显示额度与本月已下载（Apple 账号不参与额度统计）
+            if (platform === APPLE_PLATFORM) {
+                const stateBadge = appleStateBadge(a);
+                const defaultBadge = isAppleDefault(a)
+                    ? '<span class="badge bg-primary" style="font-size:0.65rem;">默认</span>'
+                    : "";
+                return `
+                    <div class="account-card-col">
+                        <div class="card account-card">
+                            <div class="card-body">
+                                <div class="d-flex align-items-center gap-2 mb-2">
+                                    <span class="badge" style="background-color:${platformColor};color:#ffffff;font-size:0.75rem;">${platformName}</span>
+                                    <span class="fw-semibold text-truncate" style="font-size:0.875rem;" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>
+                                </div>
+                                <hr class="my-1" style="opacity:0.5;">
+                                <div class="d-flex align-items-center gap-2 mb-1 flex-wrap" style="font-size:0.8rem;">
+                                    <span class="badge ${a.vip_type > 0 ? 'bg-warning' : 'bg-secondary'}" style="font-size:0.7rem;">${escapeHtml(a.vip_text)}</span>
+                                    <span style="color:#6c757d;">区域 ${escapeHtml(a.region || "未知")}</span>
+                                    ${defaultBadge}
+                                </div>
+                                <div class="d-flex align-items-center gap-2 flex-wrap" style="font-size:0.8rem;">
+                                    <span style="color:${enabled ? '#198754' : '#6c757d'};">${enabled ? '● 已启用' : '○ 已禁用'}</span>
+                                    ${stateBadge ? `<span style="color:#dee2e6;">|</span>${stateBadge}` : ""}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
             const quotaText = a.quota_limit > 0
                 ? `${a.monthly_downloaded} / ${a.quota_limit}`
                 : `${a.monthly_downloaded}（不限）`;
@@ -233,46 +292,88 @@ function renderTable(list) {
 
         const isFirst = idx === 0;
         const isLast = idx === list.length - 1;
-        const testable = a.platform === "netease" || a.platform === "qq" || a.platform === "kugou";
-        const testBtn = testable
+        const isApple = a.platform === APPLE_PLATFORM;
+        const admin = isAdminUser();
+        const testable = isApple || a.platform === "netease" || a.platform === "qq" || a.platform === "kugou";
+        const testBtn = (testable && (!isApple || admin))
             ? `<button class="btn btn-sm btn-outline-success btn-test" data-id="${a.id}">
                    <i class="bi bi-check2-all"></i> 测试
                </button>`
-            : `<button class="btn btn-sm btn-outline-secondary btn-test disabled" data-id="${a.id}" title="该平台暂不支持">
-                   <i class="bi bi-check2-all"></i> 测试
-               </button>`;
-        return `
-            <tr>
-                <td>
-                    <div class="btn-group btn-group-sm">
+            : "";
+        const defaultBadge = isApple && isAppleDefault(a)
+            ? '<span class="badge bg-primary">默认</span>' : "";
+        let sortCell;
+        if (isApple) {
+            // Apple：禁用上下移（sort_order 与 AMDL position 语义不同），仅管理员可「设为默认」
+            if (admin && !isAppleDefault(a)) {
+                sortCell = `<button class="btn btn-sm btn-outline-primary btn-apple-default" data-ext="${escapeHtml(a.external_id || "")}">
+                        <i class="bi bi-star"></i> 设为默认
+                    </button>`;
+            } else {
+                sortCell = defaultBadge || '<span class="text-muted">—</span>';
+            }
+        } else {
+            sortCell = `<div class="btn-group btn-group-sm">
                         <button class="btn btn-outline-secondary btn-move" data-id="${a.id}" data-direction="up" ${isFirst ? 'disabled' : ''} title="上移">
                             <i class="bi bi-arrow-up"></i>
                         </button>
                         <button class="btn btn-outline-secondary btn-move" data-id="${a.id}" data-direction="down" ${isLast ? 'disabled' : ''} title="下移">
                             <i class="bi bi-arrow-down"></i>
                         </button>
-                    </div>
-                </td>
-                <td>
-                    <div class="form-check form-switch">
+                    </div>`;
+        }
+        const enabledCell = (isApple && !admin)
+            ? `<span class="badge ${a.enabled ? 'bg-success' : 'bg-secondary'}">${a.enabled ? '已启用' : '已禁用'}</span>`
+            : `<div class="form-check form-switch">
                         <input class="form-check-input toggle-enabled" type="checkbox" ${checked} data-id="${a.id}">
-                    </div>
-                </td>
-                <td><span class="badge" style="background-color:${platformColor};color:#ffffff;">${platformName}</span></td>
-                <td>${escapeHtml(a.name)}</td>
-                <td>${escapeHtml(a.nickname) || '<span class="text-muted">未获取</span>'}</td>
-                <td><span class="badge ${a.vip_type > 0 ? 'bg-warning' : 'bg-secondary'}">${escapeHtml(a.vip_text)}</span></td>
-                <td><small>${expireText}</small></td>
-                <td><strong class="${quotaColor}">${quotaText}</strong></td>
-                <td><small class="text-muted">${checkTime}</small></td>
-                <td>
-                    ${testBtn}
+                    </div>`;
+        const nicknameCell = isApple
+            ? (a.region ? `区域 ${escapeHtml(a.region)}` : '<span class="text-muted">—</span>')
+            : (escapeHtml(a.nickname) || '<span class="text-muted">未获取</span>');
+        const appleState = isApple ? appleStateBadge(a) : "";
+        let quotaCell;
+        if (isApple) {
+            quotaCell = '<span class="text-muted" title="Apple 账号不参与额度统计">—（不适用）</span>';
+        } else {
+            quotaCell = `<strong class="${quotaColor}">${quotaText}</strong>`;
+        }
+        const actionCell = isApple
+            ? (admin
+                ? `${testBtn}
+                    <button class="btn btn-sm btn-outline-warning btn-apple-logout" data-ext="${escapeHtml(a.external_id || "")}" data-name="${escapeHtml(a.name)}">
+                        <i class="bi bi-box-arrow-right"></i> 登出
+                    </button>
+                    <button class="btn btn-sm btn-outline-danger btn-delete" data-id="${a.id}" data-name="${escapeHtml(a.name)}" data-apple="1">
+                        <i class="bi bi-trash"></i>
+                    </button>`
+                : '<span class="text-muted">只读</span>')
+            : `${testBtn}
                     <button class="btn btn-sm btn-outline-primary btn-edit" data-id="${a.id}">
                         <i class="bi bi-pencil"></i> 编辑
                     </button>
                     <button class="btn btn-sm btn-outline-danger btn-delete" data-id="${a.id}" data-name="${escapeHtml(a.name)}">
                         <i class="bi bi-trash"></i>
-                    </button>
+                    </button>`;
+        return `
+            <tr>
+                <td>
+                    ${sortCell}
+                </td>
+                <td>
+                    ${enabledCell}
+                </td>
+                <td><span class="badge" style="background-color:${platformColor};color:#ffffff;">${platformName}</span></td>
+                <td>${escapeHtml(a.name)}</td>
+                <td>${nicknameCell}</td>
+                <td>
+                    <span class="badge ${a.vip_type > 0 ? 'bg-warning' : 'bg-secondary'}">${escapeHtml(a.vip_text)}</span>
+                    ${appleState}
+                </td>
+                <td><small>${expireText}</small></td>
+                <td>${quotaCell}</td>
+                <td><small class="text-muted">${checkTime}</small></td>
+                <td>
+                    ${actionCell}
                 </td>
             </tr>
         `;
@@ -361,13 +462,65 @@ function bindEvents() {
         el.addEventListener("click", async function() {
             const id = this.dataset.id;
             const name = this.dataset.name;
-            if (!confirm(`确定删除账号「${name}」吗？（已下载的歌曲不受影响）`)) return;
+            const isAppleRow = this.dataset.apple === "1";
+            const confirmText = isAppleRow
+                ? `确定删除 Apple 账号「${name}」吗？将从内置 AMDL 服务移除该账号登录并删除本地记录；已下载文件与下载历史保留。是否继续？`
+                : `确定删除账号「${name}」吗？（已下载的歌曲不受影响）`;
+            if (!confirm(confirmText)) return;
             try {
                 await api(`/api/accounts/${id}`, { method: "DELETE" });
                 showToast("已删除");
-                loadAccounts();
+                if (isAppleRow) {
+                    await refreshAppleAndAccounts();
+                } else {
+                    loadAccounts();
+                }
             } catch (e) {
                 showToast(e.message, "错误");
+            }
+        });
+    });
+
+    // Apple：设为默认（AMDL PATCH position=0；仅管理员渲染）
+    document.querySelectorAll(".btn-apple-default").forEach(el => {
+        el.addEventListener("click", async function() {
+            const ext = this.dataset.ext || "";
+            if (!ext) { showToast("缺少 Apple 账号 ID"); return; }
+            const btn = this;
+            btn.disabled = true;
+            try {
+                await api(`/api/apple/accounts/${encodeURIComponent(ext)}`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ position: 0 }),
+                });
+                showToast("已设为默认");
+                await refreshAppleAndAccounts();
+            } catch (e) {
+                showToast(e.message, "错误");
+                btn.disabled = false;
+            }
+        });
+    });
+
+    // Apple：仅登出（本地行保留，需重新登录才能使用）
+    document.querySelectorAll(".btn-apple-logout").forEach(el => {
+        el.addEventListener("click", async function() {
+            const ext = this.dataset.ext || "";
+            const name = this.dataset.name || "";
+            if (!ext) { showToast("缺少 Apple 账号 ID"); return; }
+            if (!confirm(`确定登出 Apple 账号「${name}」吗？登录状态将失效，本地记录保留；重新登录后才能继续使用。`)) return;
+            const btn = this;
+            btn.disabled = true;
+            try {
+                const resp = await api(`/api/apple/accounts/${encodeURIComponent(ext)}/logout`, {
+                    method: "POST",
+                    timeout: 30000,
+                });
+                showToast(resp.msg || "已登出");
+                await refreshAppleAndAccounts();
+            } catch (e) {
+                showToast(e.message, "错误");
+                btn.disabled = false;
             }
         });
     });
@@ -389,6 +542,10 @@ const PLATFORM_ADD_HINTS = {
     kugou: {
         placeholder: "token=xxx;userid=xxx（也可点下方扫码自动填入）",
         hint: "酷狗音乐：点下方「扫码登录」用酷狗APP扫码自动填入；或手动填入 token=xxx;userid=xxx",
+    },
+    apple: {
+        placeholder: "Apple ID（如 name@example.com）",
+        hint: "Apple Music：输入 Apple ID 与密码登录内置 AMDL 服务（需服务已启动）；密码仅转发本机 AMDL，不落库、不写日志",
     },
 };
 
@@ -491,6 +648,17 @@ function updateAddPlatformUI(platform) {
             qqQrSection.classList.add("d-none");
             stopQqQrPolling();
         }
+    }
+    // Apple Music：隐藏别名/Cookie/扫码/额度区，显示 Apple ID 登录表单
+    const isApplePlatform = platform === APPLE_PLATFORM;
+    const stdFields = document.getElementById("add-standard-fields");
+    const appleSection = document.getElementById("add-apple-section");
+    if (stdFields) stdFields.classList.toggle("d-none", isApplePlatform);
+    if (appleSection) appleSection.classList.toggle("d-none", !isApplePlatform);
+    if (!isApplePlatform) resetAppleAddForm();
+    const addBtn = document.getElementById("btn-add-account");
+    if (addBtn && !addBtn.disabled) {
+        addBtn.textContent = isApplePlatform ? "登录并添加" : "添加";
     }
 }
 
@@ -690,37 +858,122 @@ document.getElementById("add-account-modal").addEventListener("hidden.bs.modal",
     stopNcmQrPolling();
     stopKugouQrPolling();
     stopQqQrPolling();
+    resetAppleAddForm();
 });
 
-// 添加账号
+// 重置 Apple 添加表单状态（密码/验证码只存在输入框，不落库）
+function resetAppleAddForm() {
+    _appleLoginId = "";
+    const passwordInput = document.getElementById("add-apple-password");
+    const codeInput = document.getElementById("add-apple-2fa-code");
+    const twofaRow = document.getElementById("add-apple-2fa-row");
+    if (passwordInput) passwordInput.value = "";
+    if (codeInput) codeInput.value = "";
+    if (twofaRow) twofaRow.classList.add("d-none");
+}
+
+// 关闭添加弹窗并清空表单
+function closeAddModalAndReset() {
+    const modalEl = document.getElementById("add-account-modal");
+    const inst = bootstrap.Modal.getInstance(modalEl);
+    if (inst) inst.hide();
+    document.getElementById("add-name").value = "";
+    document.getElementById("add-cookie").value = "";
+    document.getElementById("add-quota").value = "0";
+    document.getElementById("add-apple-username").value = "";
+    resetAppleAddForm();
+}
+
+// 登录成功后触发 AMDL↔本地账号对账，返回可展示文案
+async function syncAppleAccountsAfterLogin() {
+    try {
+        const resp = await api("/api/apple/accounts/sync", { method: "POST", timeout: 20000 });
+        return (resp.data && resp.data.ok) ? (resp.msg || "已同步") : (resp.msg || "账号同步未完成，请稍后刷新");
+    } catch (e) {
+        return "登录成功，但账号同步失败：" + e.message;
+    }
+}
+
+// Apple 账号添加：/api/apple/login →（needs_2fa）/api/apple/2fa → /api/apple/accounts/sync
+async function addAppleAccount() {
+    const twofaRow = document.getElementById("add-apple-2fa-row");
+    const codeInput = document.getElementById("add-apple-2fa-code");
+    const pending2fa = twofaRow && !twofaRow.classList.contains("d-none");
+    if (pending2fa) {
+        const code = (codeInput.value || "").trim();
+        if (!/^\d{6}$/.test(code)) { showToast("请输入 6 位数字验证码"); return; }
+        if (!_appleLoginId) {
+            showToast("验证会话已失效，请重新输入 Apple ID 与密码登录");
+            resetAppleAddForm();
+            return;
+        }
+        await api("/api/apple/2fa", {
+            method: "POST",
+            body: JSON.stringify({ login_id: _appleLoginId, two_step_code: code }),
+        });
+        _appleLoginId = "";
+        const syncMsg = await syncAppleAccountsAfterLogin();
+        showToast(syncMsg, "登录成功");
+        closeAddModalAndReset();
+        await refreshAppleAndAccounts();
+        return;
+    }
+    const username = (document.getElementById("add-apple-username").value || "").trim();
+    const passwordInput = document.getElementById("add-apple-password");
+    const password = passwordInput.value || "";
+    if (!username) { showToast("请填写 Apple ID"); return; }
+    if (!password) { showToast("请填写 Apple ID 密码"); return; }
+    const resp = await api("/api/apple/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+        timeout: 70000,
+    });
+    passwordInput.value = "";
+    const res = resp.data || {};
+    const needs2fa = res.status === "needs_2fa" || (!res.logged_in && res.login_id);
+    if (needs2fa) {
+        _appleLoginId = res.login_id || "";
+        twofaRow.classList.remove("d-none");
+        codeInput.focus();
+        showToast("请输入两步验证码完成登录", "需要两步验证");
+        return;
+    }
+    _appleLoginId = "";
+    const syncMsg = await syncAppleAccountsAfterLogin();
+    showToast(syncMsg, "登录成功");
+    closeAddModalAndReset();
+    await refreshAppleAndAccounts();
+}
+
+// 添加账号（Apple 走 AMDL 登录 + 2FA + 对账；其余平台保持原有 POST /api/accounts）
 document.getElementById("btn-add-account").addEventListener("click", async function() {
     const platform = document.getElementById("add-platform").value;
-    const name = document.getElementById("add-name").value.trim();
-    const cookie = document.getElementById("add-cookie").value.trim();
-    const quota = parseInt(document.getElementById("add-quota").value) || 0;
-
-    if (!name) { showToast("请填写账号别名"); return; }
-    if (!cookie) { showToast("请填写 Cookie"); return; }
-
     const btn = this;
     btn.disabled = true;
-    btn.innerHTML = '<span class="loading-spinner"></span> 添加中...';
+    btn.innerHTML = '<span class="loading-spinner"></span> 处理中...';
     try {
-        const data = await api("/api/accounts", {
-            method: "POST",
-            body: JSON.stringify({ platform, name, cookie, quota_limit: quota }),
-        });
-        showToast(data.msg, "添加成功");
-        bootstrap.Modal.getInstance(document.getElementById("add-account-modal")).hide();
-        document.getElementById("add-name").value = "";
-        document.getElementById("add-cookie").value = "";
-        document.getElementById("add-quota").value = "0";
-        loadAccounts();
+        if (platform === APPLE_PLATFORM) {
+            await addAppleAccount();
+        } else {
+            const name = document.getElementById("add-name").value.trim();
+            const cookie = document.getElementById("add-cookie").value.trim();
+            const quota = parseInt(document.getElementById("add-quota").value) || 0;
+            if (!name) { showToast("请填写账号别名"); return; }
+            if (!cookie) { showToast("请填写 Cookie"); return; }
+            const data = await api("/api/accounts", {
+                method: "POST",
+                body: JSON.stringify({ platform, name, cookie, quota_limit: quota }),
+            });
+            showToast(data.msg, "添加成功");
+            closeAddModalAndReset();
+            loadAccounts();
+        }
     } catch (e) {
         showToast(e.message, "添加失败");
     } finally {
         btn.disabled = false;
-        btn.textContent = "添加";
+        btn.textContent = document.getElementById("add-platform").value === APPLE_PLATFORM
+            ? "登录并添加" : "添加";
     }
 });
 
@@ -728,8 +981,11 @@ document.getElementById("btn-add-account").addEventListener("click", async funct
 // change，必须显式调 updateAddPlatformUI，否则 UI 停留默认平台态）
 document.getElementById("add-account-modal").addEventListener("show.bs.modal", function() {
     if (currentPlatform !== "all") {
-        document.getElementById("add-platform").value = currentPlatform;
+        const select = document.getElementById("add-platform");
+        const target = Array.from(select.options).find(o => o.value === currentPlatform);
+        if (target && !target.disabled) select.value = currentPlatform;
     }
+    resetAppleAddForm();
     updateAddPlatformUI(document.getElementById("add-platform").value);
 });
 
@@ -762,5 +1018,63 @@ document.getElementById("btn-edit-account").addEventListener("click", async func
     }
 });
 
+// 显示/隐藏 Apple 对账降级提示
+function renderAppleSyncHint() {
+    const el = document.getElementById("apple-sync-hint");
+    if (!el) return;
+    if (appleSyncHint) {
+        el.textContent = appleSyncHint;
+        el.classList.remove("d-none");
+    } else {
+        el.textContent = "";
+        el.classList.add("d-none");
+    }
+}
+
+// 加载 Apple 远端状态：管理员触发一次 AMDL↔本地对账；普通用户只读拉取列表
+async function loadAppleRemote() {
+    try {
+        if (isAdminUser()) {
+            const resp = await api("/api/apple/accounts/sync", { method: "POST", timeout: 20000 });
+            const d = resp.data || {};
+            appleRemoteMap = {};
+            (d.remote || []).forEach(it => {
+                if (it && it.id) appleRemoteMap[String(it.id)] = it;
+            });
+            appleSyncHint = d.ok
+                ? ""
+                : (resp.msg || d.message || "Apple 服务未就绪，显示本地缓存");
+        } else {
+            const resp = await api("/api/apple/accounts");
+            const d = resp.data || {};
+            appleRemoteMap = {};
+            (d.accounts || []).forEach(it => {
+                if (it && it.id) appleRemoteMap[String(it.id)] = it;
+            });
+            appleSyncHint = d.healthy
+                ? ""
+                : (d.message || "Apple 服务未就绪，显示本地缓存");
+        }
+    } catch (e) {
+        appleRemoteMap = {};
+        appleSyncHint = "Apple 服务状态获取失败（" + e.message + "），显示本地缓存";
+    }
+}
+
+async function refreshAppleAndAccounts() {
+    await loadAppleRemote();
+    renderAppleSyncHint();
+    await loadAccounts();
+}
+
 // 初始化
-loadAccounts();
+(async function initAccountsPage() {
+    // 非管理员不能通过登录接口添加 Apple 账号：隐藏 Apple 选项
+    if (!isAdminUser()) {
+        const opt = document.querySelector('#add-platform option[value="apple"]');
+        if (opt) { opt.disabled = true; opt.hidden = true; }
+    }
+    await loadAppleRemote();
+    renderAppleSyncHint();
+    await loadAccounts();
+})();

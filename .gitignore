@@ -123,3 +123,8 @@ release.bat
 # Local compose test volumes (created by docker compose up)
 deen-data/
 deen-downloads/
+
+# Apple Music (amdl) 运行时数据目录：账号会话(apiToken/cookies/mediaUserToken)、
+# 设备密钥(keys/*.key)、数据库、诊断日志，严禁入库。
+# 根锚定，避免误忽略源码目录 core/apple/
+/apple/

@@ -36,6 +36,12 @@ async function loadSettings() {
         toggleCustomKugouUrl();
 
         form.output_dir.value = s.output_dir || "";
+        form.apple_api_auto_start.checked = s.apple_api_auto_start !== "false";
+        form.apple_api_port.value = s.apple_api_port || "45604";
+        form.apple_storefront.value = s.apple_storefront || "";
+        form.apple_lossless_format.value = s.apple_lossless_format || "alac";
+        form.apple_quality_priority.value = s.apple_quality_priority || "alac,aac";
+        form.apple_cache_dir.value = s.apple_cache_dir || "";
         // 音质按平台独立设置（后端未单独设置时已回填旧全局 level）
         form.level_netease.value = s.level_netease || "exhigh";
         form.level_qq.value = s.level_qq || "exhigh";
@@ -89,6 +95,12 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         use_custom_kugou_api_url: form.use_custom_kugou_api_url.checked ? "true" : "false",
         kugou_api_base_url: form.use_custom_kugou_api_url.checked ? form.kugou_api_base_url.value.trim() : "",
         output_dir: form.output_dir.value.trim(),
+        apple_api_auto_start: form.apple_api_auto_start.checked ? "true" : "false",
+        apple_api_port: form.apple_api_port.value.trim(),
+        apple_storefront: form.apple_storefront.value.trim(),
+        apple_lossless_format: form.apple_lossless_format.value,
+        apple_quality_priority: form.apple_quality_priority.value.trim(),
+        apple_cache_dir: form.apple_cache_dir.value.trim(),
         level_netease: form.level_netease.value,
         level_qq: form.level_qq.value,
         level_kugou: form.level_kugou.value,
@@ -123,6 +135,7 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         refreshNcmStatus();  // 端口修改后自动重启完成，立即刷新状态显示
         refreshQqStatus();
         refreshKugouStatus();
+        refreshAppleStatus();
     } catch (e) {
         showToast(e.message, "错误");
     }
@@ -498,4 +511,111 @@ refreshKugouStatus();
 setInterval(() => {
     if (document.hidden) return;
     refreshKugouStatus();
+}, 3000);
+
+
+// ======================================================================
+// Apple Music（AMDL）状态轮询与启停（登录与账号管理在账号管理页）
+// ======================================================================
+const appleStatusBadge = document.getElementById("apple-status-badge");
+const appleStatusDetail = document.getElementById("apple-status-detail");
+
+function renderAppleStatus(data) {
+    if (!appleStatusBadge || !appleStatusDetail) return;
+    const portInput = document.querySelector('[name="apple_api_port"]');
+    if (!data) {
+        appleStatusBadge.className = "badge bg-secondary";
+        appleStatusBadge.textContent = "未知";
+        appleStatusDetail.textContent = "";
+        return;
+    }
+    const br = data.bridge || {};
+    if (br.running && data.healthy) {
+        appleStatusBadge.className = "badge bg-success";
+        appleStatusBadge.textContent = "运行中";
+    } else if (br.running) {
+        appleStatusBadge.className = "badge bg-warning";
+        appleStatusBadge.textContent = "未就绪";
+    } else {
+        appleStatusBadge.className = "badge bg-danger";
+        appleStatusBadge.textContent = "已停止";
+    }
+    // 运行中禁止修改端口（与 renderNcmStatus 同款）
+    if (portInput) {
+        if (br.running) {
+            portInput.disabled = true;
+            portInput.title = "请先停止 Apple 服务再修改端口";
+        } else {
+            portInput.disabled = false;
+            portInput.title = "";
+        }
+    }
+    const parts = [];
+    if (data.version) parts.push(`版本 ${data.version}`);
+    if (br.port) parts.push(`端口 ${br.port}`);
+    parts.push(`区域 ${data.default_storefront || "cn"}`);
+    if (data.logged_in) {
+        const regs = Array.isArray(data.regions) && data.regions.length
+            ? `（${data.regions.join(" / ")}）` : "";
+        parts.push(`已登录${regs}`);
+    } else {
+        parts.push("未登录");
+    }
+    if (br.bin_exists === false) parts.push("未找到二进制");
+    if (data.error) parts.push(data.error);
+    if (br.config_error) parts.push(`配置下发: ${br.config_error}`);
+    appleStatusDetail.textContent = parts.join(" · ");
+}
+
+async function refreshAppleStatus() {
+    if (!appleStatusBadge) return;
+    try {
+        const resp = await api("/api/apple/status", { timeout: 5000 });
+        renderAppleStatus(resp.data);
+    } catch (e) {
+        // 轮询失败保持上次状态
+    }
+}
+
+// 启停按钮（仅管理员模板渲染；非管理员无此元素）
+const btnAppleStart = document.getElementById("btn-apple-start");
+if (btnAppleStart) {
+    btnAppleStart.addEventListener("click", async function() {
+        const btn = this;
+        btn.disabled = true;
+        appleStatusBadge.className = "badge bg-warning";
+        appleStatusBadge.textContent = "启动中";
+        try {
+            // 首次启动最长可达 60s，覆盖默认 15s 超时
+            const resp = await api("/api/apple/start", { method: "POST", timeout: 70000 });
+            showToast(resp.msg, "成功");
+        } catch (e) {
+            showToast(e.message, "错误");
+        } finally {
+            btn.disabled = false;
+            refreshAppleStatus();
+        }
+    });
+}
+const btnAppleStop = document.getElementById("btn-apple-stop");
+if (btnAppleStop) {
+    btnAppleStop.addEventListener("click", async function() {
+        const btn = this;
+        btn.disabled = true;
+        try {
+            const resp = await api("/api/apple/stop", { method: "POST" });
+            showToast(resp.msg, "成功");
+        } catch (e) {
+            showToast(e.message, "错误");
+        } finally {
+            btn.disabled = false;
+            refreshAppleStatus();
+        }
+    });
+}
+
+refreshAppleStatus();
+setInterval(() => {
+    if (document.hidden) return;
+    refreshAppleStatus();
 }, 3000);
