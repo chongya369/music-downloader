@@ -55,7 +55,7 @@ api/ 目录说明
 四、Apple Music（AMDL）
 ------------------------------------------------
   对应 GitHub 项目：
-      https://github.com/SyngUp/apple-music-downloader
+      https://github.com/AMDL-Web/apple-music-downloader
 
   Windows x64:   amdl.exe
   Linux   x64:   amdl
