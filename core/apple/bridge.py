@@ -4,7 +4,10 @@
     amdl serve --listen 127.0.0.1:<port> --db <APP_DATA_DIR>/apple/amdl.db --no-console
 
 启动后通过 PUT /api/v1/config 幂等下发 Deen 侧运行配置（缓存目录、
-路径模板、禁止边车文件、禁止自主重试等，见方案 §5.5）。子进程生命周期由
+路径模板、禁止边车文件、禁止自主重试等，见方案 §5.5）。同时固定单线程下载
+（``download.max_running_jobs=1`` / ``download.max_parallel_downloads=1``）：
+两键为 AMDL 重启类键，PUT 响应 ``pending_restart`` 命中时调用
+``POST /api/v1/system/restart`` 原地重启并等待生效。子进程生命周期由
 ``_proc.spawn_protected`` 保证父亡子亡；Linux 启动前做执行位兜底。
 """
 
@@ -32,6 +35,15 @@ _AMDL_ENV_PREFIX = "AMDL_"
 
 _LIBRARY_PATH_FORMAT = "library/{AlbumId}/{SongNumber:02d} {SongName}"
 _PLAYLIST_PATH_FORMAT = "playlists/{PlaylistName}/{SongNumber:02d} {SongName}"
+
+# 固定单线程下载（网络/媒体传输维度）：1 个并发 run × 1 路媒体传输（AMDL 默认 3 / 16）。
+# 两键均为 AMDL 重启类键：PUT /config 只保存，POST /system/restart 后生效。
+# max_parallel_downloads 同时约束进程级媒体传输、分片池与 HTTP 连接池；
+# 解密池固定为 GOMAXPROCS，不受该配置约束。
+_CONCURRENCY_CONFIG_KEYS = (
+    "download.max_running_jobs",
+    "download.max_parallel_downloads",
+)
 
 
 def _resolve_base_dir() -> Path:
@@ -91,6 +103,8 @@ def build_config_patch(settings: dict, data_dir: Path,
             "overwrite_existing": False,
             "quality_priority": priority,
             "lossless_format": lossless,
+            "max_running_jobs": 1,
+            "max_parallel_downloads": 1,
         },
         "library_sync": {"enabled": False},
         "catalog": {
@@ -314,24 +328,78 @@ class AmdlBridge:
         client = AmdlClient(self.base_url, timeout=timeout_seconds or 20)
         self._config_error = ""
         try:
-            self._put_config_stripping_locked(client, patch)
+            result, stripped = self._put_config_stripping_locked(client, patch)
             self._config_provisioned = True
         except AmdlError as e:
-            # 配置下发失败不阻断服务启动（可能被外部 config.yaml/env 锁定）；
+            # 配置下发失败不阻断服务启动；
             # 记录状态供 /api/apple/status 展示与排障。
             self._config_error = f"{e.code}: {e.message}"
             logger.warning("AMDL 运行配置下发未完成: %s", self._config_error)
+            return
         except Exception as e:  # 防御：配置下发异常不得带崩启动
             self._config_error = str(e)
             logger.warning("AMDL 运行配置下发未完成: %s", e)
+            return
+
+        errors: list[str] = []
+        blocked = [k for k in stripped if k in _CONCURRENCY_CONFIG_KEYS]
+        if blocked:
+            # 被 config.yaml / 环境变量锁定而剔除：单线程不生效，必须通过
+            # _config_error（/api/apple/status 展示）暴露，不能静默。
+            errors.append(
+                "config_key_not_mutable: 单线程配置键被锁定未生效: " + ", ".join(blocked)
+            )
+            logger.warning("AMDL 单线程配置键被锁定: %s", blocked)
+
+        pending = result.get("pending_restart") if isinstance(result, dict) else None
+        pending_keys = [str(k) for k in pending] if isinstance(pending, list) else []
+        if any(k in _CONCURRENCY_CONFIG_KEYS for k in pending_keys):
+            # 仅当并发键在 pending_restart 中才重启：logging.* 等其它重启键
+            # 不触发重启，避免无谓重启/中断在途 job。
+            try:
+                client.restart()
+                self._wait_restart_applied(client)
+            except Exception as e:
+                errors.append(f"单线程配置重启未生效: {e}")
+                logger.warning("AMDL 重启应用单线程配置失败: %s", e)
+
+        if errors:
+            self._config_error = "；".join(errors)
+
+    def _wait_restart_applied(self, client: AmdlClient) -> None:
+        """原地重启后等待单线程键生效：/config 可读且 pending_restart 不再含并发键。"""
+        deadline = time.time() + float(self.timeout or 0)
+        last = ""
+        while time.time() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"AMDL 进程重启后退出（exit code={self.proc.returncode}）")
+            try:
+                cfg = client.get_config()
+                pending = cfg.get("pending_restart") if isinstance(cfg, dict) else None
+                pending_keys = [str(k) for k in pending] if isinstance(pending, list) else []
+                if not any(k in _CONCURRENCY_CONFIG_KEYS for k in pending_keys):
+                    return
+                last = "pending_restart=" + ",".join(pending_keys)
+            except AmdlError as e:
+                last = f"{e.code}: {e.message}"
+            except Exception as e:
+                last = str(e)
+            time.sleep(0.25)
+        raise RuntimeError(f"等待单线程配置重启生效超时（{last or 'timeout'}）")
 
     @staticmethod
-    def _put_config_stripping_locked(client: AmdlClient, patch: dict) -> dict:
-        """PUT /config；若因锁定键 422，剔除 details.keys 后重试（最多 3 轮）。"""
+    def _put_config_stripping_locked(client: AmdlClient,
+                                     patch: dict) -> tuple[dict, list[str]]:
+        """PUT /config；若因锁定键 422，剔除 details.keys 后重试（最多 3 轮）。
+
+        返回 (PUT 成功响应, 被剔除的完整键名列表)。
+        """
         cur = dict(patch)
+        stripped: list[str] = []
         for _ in range(4):
             try:
-                return client.put_config(cur)
+                return client.put_config(cur), stripped
             except AmdlError as e:
                 if e.status != 422 or e.code != "config_key_not_mutable":
                     raise
@@ -341,17 +409,26 @@ class AmdlBridge:
                 if not isinstance(locked, list) or not locked:
                     raise
                 new_cur = {}
+                removed: list[str] = []
                 for sec, vals in cur.items():
                     if not isinstance(vals, dict):
                         new_cur[sec] = vals
                         continue
-                    kept = {k: v for k, v in vals.items()
-                            if f"{sec}.{k}" not in locked and k not in locked}
+                    kept = {}
+                    for k, v in vals.items():
+                        full = f"{sec}.{k}"
+                        if full in locked or k in locked:
+                            removed.append(full)
+                        else:
+                            kept[k] = v
                     if kept:
                         new_cur[sec] = kept
                 if not new_cur:
                     raise
                 logger.warning("AMDL 配置键被锁定，剔除后重试: %s", locked)
+                for k in removed:
+                    if k not in stripped:
+                        stripped.append(k)
                 cur = new_cur
         raise AmdlError("config_key_not_mutable", 422, "配置键锁定，重试耗尽")
 

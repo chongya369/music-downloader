@@ -124,6 +124,10 @@ class AmdlClient:
     def system(self) -> dict:
         return self._request("GET", "/system")[1] or {}
 
+    def restart(self) -> dict:
+        """POST /system/restart（202，原地重启）；调用方随后轮询 /config 或 /health 等待恢复。"""
+        return self._request("POST", "/system/restart")[1] or {}
+
     def wrapper_status(self) -> dict:
         return self._request("GET", "/wrapper/status")[1] or {}
 

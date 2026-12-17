@@ -8,8 +8,8 @@
 - GET    /api/discover/toplists   获取官方排行榜列表（?platform=netease|qq|kugou；未知值 400，apple 友好提示）
 - POST   /api/discover/search     搜索（platform 可为 apple；Apple 支持 playlist 类型与分页 has_more）
 - POST   /api/discover/album-download 下载专辑/歌单（Apple 支持 kind=album|playlist）
-- GET    /api/discover/playlists  获取热门/分类歌单（?platform&cat&limit&order&page）
-- GET    /api/discover/categories 获取歌单分类名列表（?platform）
+- GET    /api/discover/playlists  获取热门/分类歌单（?platform&cat&limit&order&page|offset；Apple 为关键词聚合伪榜单）
+- GET    /api/discover/categories 获取歌单分类名列表（?platform；Apple 返回预设关键词词表，无「全部」）
 - POST   /api/sync/<pid>          立即同步某歌单
 - POST   /api/sync-all            同步所有已启用歌单
 - GET    /api/songs               分页查询下载历史
@@ -383,7 +383,7 @@ def _req_platform_strict(allowed=None) -> str:
     - 未传/空串：回落 netease（保持前端默认与既有调用不变）
     - 非空未知值：抛 _PlatformReject(400)
     - 合法值大小写归一（KUGOU → kugou）
-    - 已知平台但不在该端点允许集（如 apple 榜单/热门/分类）：
+    - 已知平台但不在该端点允许集（如 apple 榜单）：
       抛 _PlatformReject("Apple Music 暂不支持该功能", 200)
     """
     allowed = tuple(allowed) if allowed else tuple(SEARCH_PLATFORMS)
@@ -2764,6 +2764,61 @@ def _apple_search_payload(am, keyword: str, search_type: str, limit: int,
     return result
 
 
+def _apple_artwork_url(raw, size: int = 300) -> str:
+    """artwork 模板 {w}x{h} → size；替换后仍含 {…} 则返回空串（前端走占位图标）。"""
+    url = str(raw or "").strip()
+    if not url:
+        return ""
+    url = url.replace("{w}", str(size)).replace("{h}", str(size))
+    return "" if "{" in url else url
+
+
+def _apple_hot_payload(am, keyword: str, limit: int, offset: int) -> dict:
+    """Apple 热门歌单伪榜单：目录搜索 types=playlists → 卡片数组（保持上游顺序）。"""
+    client = am.client()
+    data = client.search(keyword, types="playlists", storefront=_apple_storefront(),
+                         limit=limit, offset=offset) or {}
+    group = data.get("playlists") if isinstance(data, dict) else {}
+    raw_items = group.get("items") if isinstance(group, dict) else []
+    if not isinstance(raw_items, (list, tuple)):
+        raw_items = []
+    items, seen = [], set()
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        pid = str(it.get("id") or "").strip()
+        name = str(it.get("name") or "").strip()
+        if not pid or not _APPLE_PLAYLIST_ID_RE.fullmatch(pid) or not name:
+            logger.warning("Apple 热门歌单条目无效，已跳过: id=%r name=%r", pid, name)
+            continue
+        if pid in seen:            # 同页去重，保留首次出现
+            continue
+        seen.add(pid)
+        traits = []
+        raw_traits = it.get("audio_traits")
+        if isinstance(raw_traits, (list, tuple)):
+            for t in raw_traits:
+                s = str(t or "").strip()
+                if s:
+                    traits.append(s)
+        items.append({
+            "id": pid, "name": name,
+            "cover_img_url": _apple_artwork_url(it.get("artwork_url")),
+            "creator": str(it.get("artist_name") or "").strip(),
+            "url": str(it.get("url") or "").strip(),
+            "audio_traits": traits,
+            "addable": True,
+        })
+    next_offset, has_more = _apple_next_meta(group, offset)
+    page = offset // limit + 1 if limit > 0 else 1
+    return {"items": items, "total": len(items), "page": page, "limit": limit,
+            "pages": page + 1 if has_more else page,
+            "has_more": has_more, "next_offset": next_offset,
+            "keyword": keyword, "pseudo": True,
+            "notice": "关键词聚合，非官方榜单；顺序为 Apple 相关性",
+            "storefront": str(data.get("storefront") or "") if isinstance(data, dict) else ""}
+
+
 def _apple_collection(am, cid: str, kind: str) -> tuple[dict | None, str]:
     """取 Apple 专辑/歌单详情，返回 (data, 错误文案)。"""
     client = am.client()
@@ -2810,6 +2865,13 @@ _DISCOVER_CATEGORY_FALLBACK = [
 _DISCOVER_ORDER_WHITELIST = ("hot", "new")
 # cat 长度上限：分类名来自上游且回写上游 query，超长一律截断（防注入/异常长度）
 _DISCOVER_CAT_MAX_LEN = 32
+# Apple 热门歌单伪榜单预设关键词（首项为默认关键词；前端 APPLE_HOT_DEFAULT 必须与此处首项一致）
+_APPLE_HOT_KEYWORDS = [
+    "热门歌单", "热门", "流行", "热歌", "华语流行", "欧美流行", "日本流行", "韩国流行",
+    "独立", "摇滚", "民谣", "电子", "说唱", "爵士", "古典", "轻音乐",
+]
+# AMDL 目录搜索每页上限（上游 searchMaxLimit=50）
+_APPLE_HOT_LIMIT_MAX = 50
 
 
 @api_bp.route("/discover/toplists")
@@ -2837,17 +2899,44 @@ def discover_playlists():
     """获取热门/分类歌单（支持分页）
 
     参数：
-        platform: netease 默认 / qq / kugou
-        cat: 分类名（默认「全部」，去空白且截断至 32 字符）
-        limit: 每页数量（默认 20，夹取 1..100）
-        order: hot（默认）/ new，其他值 400
-        page: 页码（默认 1，夹取 1..10000）
+        platform: netease 默认 / qq / kugou / apple
+        cat: 分类名（默认「全部」，去空白且截断至 32 字符；Apple 为预设关键词白名单，
+            缺省/空串回落「热门歌单」，非法值 400）
+        limit: 每页数量（默认 20，夹取 1..100；Apple 1..50）
+        order: hot（默认）/ new，其他值 400（Apple 无语义，仅保留校验）
+        page: 页码（默认 1，夹取 1..10000；Apple 仅用于缺省 offset 推算）
+        offset: 仅 Apple；≥0，优先于 page
     返回：
         {"code":0,"data":[...],"total":N,"page":P,"limit":L,"pages":ceil(N/L)}
+        Apple 额外返回 has_more / next_offset / keyword / pseudo / notice / storefront
     """
-    platform, err = _platform_or_error(PLATFORMS)
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
     if err:
         return err
+    if platform == APPLE_PLATFORM:
+        cat = (request.args.get("cat") or "").strip()
+        cat = cat[:_DISCOVER_CAT_MAX_LEN] or _APPLE_HOT_KEYWORDS[0]
+        if cat not in _APPLE_HOT_KEYWORDS:
+            return jsonify({"code": 1, "msg": "不支持的关键词"}), 400
+        limit = _safe_int(request.args.get("limit", 20), 20, lo=1,
+                          hi=_APPLE_HOT_LIMIT_MAX)
+        page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=10000)
+        order = (request.args.get("order") or "hot").strip().lower()
+        if order not in _DISCOVER_ORDER_WHITELIST:
+            return jsonify({"code": 1, "msg": "order 仅支持 hot / new"}), 400
+        offset = _safe_int(request.args.get("offset"), (page - 1) * limit, lo=0)
+        am = _get_apple_manager()
+        if am is None:
+            return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        try:
+            payload = _apple_hot_payload(am, cat, limit, offset)
+        except AmdlError as e:
+            return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        except Exception as e:
+            logger.exception("获取 Apple 热门歌单失败: %s", e)
+            return jsonify({"code": 1, "msg": str(e)})
+        data = payload.pop("items")
+        return jsonify({"code": 0, "data": data, **payload})
     cat = (request.args.get("cat") or "全部").strip() or "全部"
     cat = cat[:_DISCOVER_CAT_MAX_LEN]
     limit = _safe_int(request.args.get("limit", 20), 20, lo=1, hi=100)
@@ -2879,15 +2968,18 @@ def discover_playlists():
 
 @api_bp.route("/discover/categories")
 def discover_categories():
-    """获取歌单分类名列表（「全部」恒在首位）
+    """获取歌单分类名列表（「全部」恒在首位；Apple 返回预设关键词词表，无「全部」）
 
-    参数：platform（netease 默认 / qq / kugou）
+    参数：platform（netease 默认 / qq / kugou / apple）
     返回：{"code":0,"data":["全部","华语",...]}
     上游异常时回退固定 11 项，保证下拉可用。
     """
-    platform, err = _platform_or_error(PLATFORMS)
+    platform, err = _platform_or_error(SEARCH_PLATFORMS)
     if err:
         return err
+    if platform == APPLE_PLATFORM:
+        # 必须在通用「全部」置首归一之前 return；静态返回，不调用 AMDL
+        return jsonify({"code": 0, "data": list(_APPLE_HOT_KEYWORDS)})
     try:
         client = _get_client(platform)
         cats = client.get_playlist_categories()

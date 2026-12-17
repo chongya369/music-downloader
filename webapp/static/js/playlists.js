@@ -73,8 +73,11 @@ async function loadPlaylists() {
         // 发现页仍把旧条目显示成「已添加」（标记永远不会被清）
         _addedMap = new Map();
         (list || []).forEach(p => {
-            if (p && p.id !== undefined && p.id !== null) {
-                _addedMap.set(_addedKey(p.platform || "netease", p.id), true);
+            if (!p) return;
+            // Apple 歌单以 external_id（pl.…）为发现页卡片判定键；三平台无 external_id 回退 p.id
+            const keyId = p.platform === "apple" ? (p.external_id || p.id) : p.id;
+            if (keyId !== undefined && keyId !== null) {
+                _addedMap.set(_addedKey(p.platform || "netease", keyId), true);
             }
         });
 
@@ -482,7 +485,8 @@ function _setSearchBusy(busy) {
         : (_pageState.curPage >= _pageState.pages || _pageState.pages === 0));
 }
 
-// Apple 平台 UI 切换：显示歌单类型；隐藏榜单/热门子页与「全部下载」
+// Apple 平台 UI 切换：显示歌单类型；仅隐藏「官方排行榜」子页、排序下拉与「全部下载」
+// （「热门歌单」子页保留为关键词聚合伪榜单；子页跳转由 _onDiscoverPlatformChanged 处理）
 function _syncSearchPlatformUI(platform) {
     const isApple = platform === "apple";
     const plOpt = document.getElementById("search-type-playlist");
@@ -493,11 +497,12 @@ function _syncSearchPlatformUI(platform) {
         _searchState.type = "song";
     }
     document.querySelectorAll("#search-subtabs .nav-link").forEach(n => {
-        if (n.dataset.subtab !== "search") n.classList.toggle("d-none", isApple);
+        if (n.dataset.subtab === "toplists") n.classList.toggle("d-none", isApple);
     });
-    if (isApple && typeof _discoverState !== "undefined" && _discoverState.subtab !== "search") {
-        _switchSubtabs("search");
-    }
+    const orderWrap = document.getElementById("discover-order-wrap");
+    if (orderWrap) orderWrap.style.display = isApple ? "none" : "";
+    const hotNotice = document.getElementById("apple-hot-notice");
+    if (hotNotice) hotNotice.classList.toggle("d-none", !isApple);
     _syncDownloadAllVisibility();
 }
 
@@ -921,13 +926,17 @@ function bindAlbumPreview(platform) {
 // 发现子页（官方排行榜 / 热门歌单）——挂在「歌曲搜索」标签内
 // 与搜索子页共用平台下拉；懒加载按平台隔离，切平台同步清空网格
 // ==================================================================
+// Apple 热门歌单默认关键词：必须与后端 api.py _APPLE_HOT_KEYWORDS[0] 一致
+const APPLE_HOT_DEFAULT = "热门歌单";
 // 发现页状态：子页、热门页码与筛选条件（不按平台记忆，服从「表单即状态」）
 let _discoverState = {
     subtab: "search",     // search | toplists | hot
     hotPage: 1,
     cat: "全部",
+    keyword: APPLE_HOT_DEFAULT,  // Apple 当前关键词（与 cat 同步）
     order: "hot",
     limit: 20,
+    appleOffsets: [0],    // Apple offset 栈：第 N 页对应 appleOffsets[N-1]
 };
 
 // 发现页请求序号：切平台/切子页/改筛选条件时递增，响应回来若序号已变则丢弃
@@ -939,7 +948,7 @@ let _catSeq = 0;
 // 热门歌单请求在途标记：仅保护热门子页的查询/翻页按钮
 let _hotBusy = false;
 // 分页数据快照（忙碌态切换后据此重算按钮禁用态）
-let _hotPageState = { curPage: 1, pages: 0, total: 0 };
+let _hotPageState = { curPage: 1, pages: 0, total: 0, hasMore: false };
 // 懒加载标记：按平台隔离，切平台时清除目标平台标记以便重拉
 const _toplistsLoaded = new Set();
 const _hotLoaded = new Set();
@@ -996,13 +1005,24 @@ function _onDiscoverPlatformChanged(platform) {
     const hotGrid = document.getElementById("hot-grid");
     if (toplistGrid) toplistGrid.innerHTML = '<div class="col-12 text-center text-muted">请稍候…</div>';
     if (hotGrid) hotGrid.innerHTML = '<div class="col-12 text-center text-muted">请稍候…</div>';
-    _hotPageState = { curPage: 1, pages: 0, total: 0 };
+    _hotPageState = { curPage: 1, pages: 0, total: 0, hasMore: false };
     _updateHotPagination(1, 0, 0);
     // ③ 清空目标平台懒加载标记（切回该平台时能重新拉取）
     _toplistsLoaded.delete(platform);
     _hotLoaded.delete(platform);
-    // ④ 当前子页非搜索则按新平台重拉
+    // ④ Apple：重置关键词/offset 栈；「官方排行榜」不可用，切到 Apple 时跳「热门歌单」
     const subtab = _discoverState.subtab;
+    if (platform === "apple") {
+        _discoverState.appleOffsets = [0];
+        _discoverState.hotPage = 1;
+        _discoverState.cat = APPLE_HOT_DEFAULT;
+        _discoverState.keyword = APPLE_HOT_DEFAULT;
+        if (subtab === "toplists") {
+            _switchSubtabs("hot");   // 唯一可用发现子页；由它触发 _enterHot（只发一次请求）
+            return;
+        }
+    }
+    // ⑤ 当前子页非搜索则按新平台重拉
     if (subtab === "toplists") {
         _toplistsLoaded.add(platform);
         loadToplists();
@@ -1014,6 +1034,14 @@ function _onDiscoverPlatformChanged(platform) {
 }
 
 // ---------- 分类 ----------
+// Apple 词表加载失败/为空时兜底：下拉只留默认关键词，避免残留「全部」导致列表 400
+function _applyAppleCatFallback(platform, sel) {
+    if (platform !== "apple" || !sel) return;
+    sel.innerHTML = `<option value="${APPLE_HOT_DEFAULT}">${APPLE_HOT_DEFAULT}</option>`;
+    _discoverState.cat = APPLE_HOT_DEFAULT;
+    _discoverState.keyword = APPLE_HOT_DEFAULT;
+}
+
 async function loadCategories() {
     const platform = _currentPlatform();
     const seq = ++_catSeq;
@@ -1022,17 +1050,22 @@ async function loadCategories() {
         const data = await api("/api/discover/categories?platform=" + encodeURIComponent(platform));
         if (seq !== _catSeq) return;           // 过期响应：不写 DOM
         const cats = data.data || [];
-        if (cats.length === 0) return;
+        if (cats.length === 0) {
+            _applyAppleCatFallback(platform, sel);
+            return;
+        }
         sel.innerHTML = cats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
         // 保留用户已选分类（若新平台存在该分类）
         if (cats.includes(_discoverState.cat)) {
             sel.value = _discoverState.cat;
         } else {
-            _discoverState.cat = sel.value || "全部";
+            _discoverState.cat = sel.value || (platform === "apple" ? APPLE_HOT_DEFAULT : "全部");
         }
+        if (platform === "apple") _discoverState.keyword = _discoverState.cat;
     } catch (e) {
         if (seq !== _catSeq) return;
         console.error("加载分类失败:", e);
+        _applyAppleCatFallback(platform, sel);
     }
 }
 
@@ -1061,57 +1094,78 @@ async function loadToplists() {
 // ---------- 热门歌单 ----------
 async function loadHotPlaylists() {
     const platform = _currentPlatform();
+    const isApple = platform === "apple";
     const seq = ++_discoverSeq;
     const cat = _discoverState.cat;
+    const keyword = isApple ? (_discoverState.keyword || cat) : cat;
     const order = _discoverState.order;
     const limit = _discoverState.limit;
     const page = _discoverState.hotPage;
     const grid = document.getElementById("hot-grid");
+    const offset = isApple ? (_discoverState.appleOffsets[page - 1] || 0) : (page - 1) * limit;
 
-    document.getElementById("hot-title").textContent =
-        (cat === "全部" ? "热门歌单" : cat + "歌单") + "（" + (order === "hot" ? "热门" : "最新") + "）";
+    document.getElementById("hot-title").textContent = isApple
+        ? `${keyword}（关键词聚合）`
+        : (cat === "全部" ? "热门歌单" : cat + "歌单") + "（" + (order === "hot" ? "热门" : "最新") + "）";
     grid.innerHTML = '<div class="col-12 text-center text-muted"><span class="loading-spinner"></span> 加载中...</div>';
     _hotBusy = true;
-    _updateHotPagination(page, _hotPageState.pages, _hotPageState.total);
+    _updateHotPagination(page, _hotPageState.pages, _hotPageState.total, _hotPageState.hasMore);
 
     try {
         const url = `/api/discover/playlists?cat=${encodeURIComponent(cat)}&limit=${limit}`
-            + `&order=${encodeURIComponent(order)}&page=${page}&platform=${encodeURIComponent(platform)}`;
+            + `&order=${encodeURIComponent(order)}`
+            + (isApple ? `&offset=${offset}` : `&page=${page}`)
+            + `&platform=${encodeURIComponent(platform)}`;
         const data = await api(url);
         if (seq !== _discoverSeq) return;
         const list = data.data || [];
         const total = data.total || 0;
         const pages = data.pages || 0;
-        const curPage = data.page || 1;
+        const hasMore = data.has_more === true;
+        // Apple 响应 page 由 offset//limit+1 推算，跳跃时与前端页计数不一致 ⇒ 不读响应 page
+        const curPage = isApple ? page : (data.page || 1);
+        if (isApple && hasMore && Number.isInteger(data.next_offset) && data.next_offset > offset) {
+            _discoverState.appleOffsets[page] = data.next_offset;  // 下一页槽位
+        }
 
         if (list.length === 0) {
-            grid.innerHTML = '<div class="col-12 text-center text-muted">暂无数据</div>';
+            grid.innerHTML = isApple
+                ? `<div class="col-12 text-center text-muted">未找到与「${escapeHtml(keyword)}」相关的歌单，可切换关键词或改用「歌曲搜索 → 歌单」</div>`
+                : '<div class="col-12 text-center text-muted">暂无数据</div>';
         } else {
-            grid.innerHTML = list.map(p => renderCard(p, "user", "hot", platform)).join("");
+            grid.innerHTML = list.map((p, idx) => renderCard(
+                p, "user", "hot", platform, isApple ? offset + idx + 1 : undefined)).join("");
             bindAddButtons(platform);
         }
-        _updateHotPagination(curPage, pages, total);
+        _updateHotPagination(curPage, pages, total, hasMore);
     } catch (e) {
         if (seq !== _discoverSeq) return;
         grid.innerHTML = `<div class="col-12 text-center text-danger">加载失败: ${escapeHtml(e.message)}</div>`;
-        _updateHotPagination(1, 0, 0);
+        _updateHotPagination(1, 0, 0, false);
     } finally {
         if (seq === _discoverSeq) {
             _hotBusy = false;
             // 必须重算一次：try 内那次 _updateHotPagination 是在忙碌态下算的，
             // 会把 prev/next 全按 disabled 处理；此处不清除就会永久禁用翻页
-            _updateHotPagination(_hotPageState.curPage, _hotPageState.pages, _hotPageState.total);
+            _updateHotPagination(_hotPageState.curPage, _hotPageState.pages,
+                                 _hotPageState.total, _hotPageState.hasMore);
         }
     }
 }
 
-// 更新热门歌单翻页控件（文案对酷狗合成 total 加「约」）
-function _updateHotPagination(curPage, totalPages, total) {
-    _hotPageState = { curPage, pages: totalPages, total };
+// 更新热门歌单翻页控件（文案对酷狗合成 total 加「约」；Apple 用 has_more 翻页）
+function _updateHotPagination(curPage, totalPages, total, hasMore = false) {
+    _hotPageState = { curPage, pages: totalPages, total, hasMore };
     const info = document.getElementById("hot-page-info");
     const prev = document.getElementById("btn-hot-prev");
     const next = document.getElementById("btn-hot-next");
     if (!info || !prev || !next) return;
+    if (_currentPlatform() === "apple") {
+        info.textContent = `第 ${curPage} 页（本页 ${total} 个${hasMore ? "，还有下一页" : ""}）`;
+        prev.disabled = _hotBusy || curPage <= 1;
+        next.disabled = _hotBusy || !hasMore;
+        return;
+    }
     const totalText = _currentPlatform() === "kugou" ? `约 ${total}` : `${total}`;
     info.textContent = `第 ${curPage} 页 / 共 ${totalPages} 页（总 ${totalText} 个）`;
     prev.disabled = _hotBusy || curPage <= 1;
@@ -1121,7 +1175,8 @@ function _updateHotPagination(curPage, totalPages, total) {
 // ---------- 卡片渲染 ----------
 // item 的全部字段（name/cover/meta/creator）均来自上游，必须 escapeHtml；
 // platform 取自渲染该批结果的闭包，不读下拉实时值（防跨平台误添加）
-function renderCard(item, type, source, platform) {
+function renderCard(item, type, source, platform, position) {
+    const isApple = platform === "apple";
     const added = _addedMap.has(_addedKey(platform, item.id));
     // 非歌曲类榜单（专辑/有声/MV 销量榜，后端 get_toplists 返回 addable=false）
     // 置灰添加按钮；严格等判定保证无该字段的平台（网易云/酷狗）不受影响
@@ -1133,7 +1188,20 @@ function renderCard(item, type, source, platform) {
     const meta = source === "toplist"
         ? (notAddable ? "非歌曲榜" : (item.update_frequency || "排行榜"))
         : (playCount ? "播放 " + playCount : "歌单");
-    const creator = source === "toplist" ? "" : (item.creator || "");
+    let metaHtml;
+    if (isApple) {
+        // Apple 热门歌单：仅页内序号 + 可选音质徽章；上游无曲目数/播放量，不渲染
+        const traits = Array.isArray(item.audio_traits) ? item.audio_traits : [];
+        const badges = [];
+        if (traits.includes("lossless") || traits.includes("hi-res-lossless")) badges.push("无损");
+        if (traits.includes("atmos") || traits.includes("spatial")) badges.push("空间音频");
+        const seqHtml = Number.isFinite(position) ? `<span class="me-2">#${position}</span>` : "";
+        const badgeHtml = badges.map(b => `<span class="badge bg-secondary me-1">${escapeHtml(b)}</span>`).join("");
+        metaHtml = `<div class="small text-muted d-block">${seqHtml}${badgeHtml}</div>`;
+    } else {
+        metaHtml = `<small class="text-muted d-block text-truncate">${escapeHtml(meta)}</small>`;
+    }
+    const creator = source === "toplist" ? "" : (item.creator || (isApple ? "Apple Music" : ""));
     const creatorHtml = creator
         ? `<small class="text-muted d-block text-truncate">${escapeHtml(creator)}</small>`
         : "";
@@ -1143,7 +1211,7 @@ function renderCard(item, type, source, platform) {
                 ${cover}
                 <div class="card-body p-2">
                     <h6 class="card-title text-truncate mb-1" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h6>
-                    <small class="text-muted d-block text-truncate">${escapeHtml(meta)}</small>
+                    ${metaHtml}
                     ${creatorHtml}
                 </div>
                 <div class="card-footer p-2 text-center">
@@ -1196,7 +1264,9 @@ function bindAddButtons(platform) {
 // 分类与排序变更：仅重置页码，不自动请求（点「查询」才拉）
 document.getElementById("discover-cat").addEventListener("change", function() {
     _discoverState.cat = this.value;
+    _discoverState.keyword = this.value;
     _discoverState.hotPage = 1;
+    _discoverState.appleOffsets = [0];
 });
 
 document.getElementById("discover-order").addEventListener("change", function() {
@@ -1208,6 +1278,7 @@ document.getElementById("discover-order").addEventListener("change", function() 
 document.getElementById("discover-limit").addEventListener("change", function() {
     _discoverState.limit = parseInt(this.value) || 20;
     _discoverState.hotPage = 1;
+    _discoverState.appleOffsets = [0];
     loadHotPlaylists();
 });
 
@@ -1215,6 +1286,7 @@ document.getElementById("discover-limit").addEventListener("change", function() 
 document.getElementById("btn-discover-search").addEventListener("click", () => {
     if (_hotBusy) return;
     _discoverState.hotPage = 1;
+    _discoverState.appleOffsets = [0];
     loadHotPlaylists();
 });
 
@@ -1229,6 +1301,7 @@ document.getElementById("btn-hot-prev").addEventListener("click", () => {
 
 document.getElementById("btn-hot-next").addEventListener("click", () => {
     if (_hotBusy) return;
+    if (_currentPlatform() === "apple" && !_hotPageState.hasMore) return;
     _discoverState.hotPage++;
     loadHotPlaylists();
 });

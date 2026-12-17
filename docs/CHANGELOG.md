@@ -2,6 +2,22 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.10.1（2026-12-17）
+
+### 重大变更
+
+- **Apple「热门歌单」伪榜单**：`/api/discover/playlists?platform=apple` 由「暂不支持」改为可用，用预设关键词（默认「热门歌单」）调 AMDL 目录搜索 `types=playlists` 返回歌单卡片，响应带 `pseudo`/`has_more`/`next_offset`；非官方榜单，顺序为 Apple 相关性
+- **Apple 分类词表**：`/api/discover/categories?platform=apple` 静态返回预设关键词表（首项「热门歌单」，无「全部」）；「官方排行榜」仍返回「暂不支持」（AMDL 无 charts 接口）
+- **Apple 热门子页 UI**：平台选 Apple Music 时「热门歌单」子标签可见、「官方排行榜」隐藏、排序下拉隐藏；从榜单子页切到 Apple 自动跳「热门歌单」；翻页按 `has_more`/`next_offset`（offset 栈）
+- **「已添加」判定键**：`_addedMap` 对 Apple 改用 `playlists.external_id`（`pl.…`），修复发现页卡片与我的歌单判定不一致
+- **Apple 下载固定单线程**：AMDL 运行配置固定 `download.max_running_jobs=1` / `download.max_parallel_downloads=1`（默认 3×16）；两键为重启类，`pending_restart` 命中时 `POST /api/v1/system/restart` 原地重启并等待生效；锁定剔除或重启失败写入 `_config_error`（`/api/apple/status` 可见）不阻断启动
+
+### 其他
+
+- Apple 热门歌单每页上限 50（AMDL 搜索上限），三平台仍 1..100；新增 `offset` 查询参数（优先于 `page`），`order` 对 Apple 无语义但仍校验白名单
+- 搜索歌单命中不含曲目数与播放量，卡片不展示；封面 `{w}x{h}` 模板替换为 300，未替换成功则置空；词表加载失败/为空时前端兜底为「热门歌单」
+- 新增测试 `test_apple_hot.py`；`test_discover_routes` T6 与 `test_apple_routes` AR2 断言按新契约更新；`test_apple_bridge` AB7–AB12 与 `test_apple_client` AC4 覆盖单线程重启链路；版本升至 0.10.1（version.txt / README / 技术文档 / test_app_smoke / api.py 模块头）
+
 ## 0.10.0（2026-12-16）
 
 ### 重大变更
