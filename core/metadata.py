@@ -13,6 +13,8 @@ from pathlib import Path
 
 import requests
 from mutagen import File as MutagenFile
+
+from core.abortable import request_abortable
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, USLT
 from mutagen.mp3 import MP3
@@ -22,11 +24,16 @@ from mutagen.oggvorbis import OggVorbis
 logger = logging.getLogger(__name__)
 
 
-def _download_cover(url: str, timeout: int = 10) -> bytes | None:
+def _download_cover(url: str, timeout: int = 10, abort_check=None) -> bytes | None:
+    """下载封面（0.11.0 需求 4，窗口 6：走可放弃包装）
+
+    命中中止时抛 ``DownloadAborted``（不返回 None）——必须与「下载失败」区分：
+    用户主动中止不得被当作封面缺失而继续写标签。
+    """
     if not url:
         return None
     try:
-        resp = requests.get(url, timeout=timeout)
+        resp = request_abortable(requests.get, url, abort_check, timeout=timeout)
         resp.raise_for_status()
         return resp.content
     except requests.RequestException as e:
@@ -56,6 +63,7 @@ def write_mp3_tags(
     albumartist: str = "",
     write_lyric: bool = True,
     write_meta: bool = True,
+    abort_check=None,
 ) -> bool:
     """写入 MP3 ID3 标签（ID3v2.4：年份用 TDRC，音轨/碟号用 TRCK/TPOS）
 
@@ -92,7 +100,7 @@ def write_mp3_tags(
             if albumartist:
                 tags.add(TPE2(encoding=3, text=albumartist))
 
-            cover = _download_cover(cover_url)
+            cover = _download_cover(cover_url, abort_check=abort_check)
             if cover:
                 mime = _guess_cover_mime(cover)
                 tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover",
@@ -138,6 +146,7 @@ def write_flac_tags(
     albumartist: str = "",
     write_lyric: bool = True,
     write_meta: bool = True,
+    abort_check=None,
 ) -> bool:
     """写入 FLAC Vorbis Comment 标签
 
@@ -183,7 +192,7 @@ def write_flac_tags(
         # write_meta=False ⇒ 封面完全不碰（不下载、不清旧、不覆盖）
         if write_meta:
             audio.clear_pictures()
-            cover = _download_cover(cover_url)
+            cover = _download_cover(cover_url, abort_check=abort_check)
             if cover:
                 pic = Picture()
                 pic.type = 3
@@ -213,6 +222,7 @@ def write_ogg_tags(
     albumartist: str = "",
     write_lyric: bool = True,
     write_meta: bool = True,
+    abort_check=None,
 ) -> bool:
     """写入 OGG（Vorbis / Opus）Vorbis Comment 标签
 
@@ -266,7 +276,7 @@ def write_ogg_tags(
         # write_meta=False ⇒ 封面完全不碰：pop 必须与重建同门，否则清了不建
         if write_meta:
             audio.pop("metadata_block_picture", None)
-            cover = _download_cover(cover_url)
+            cover = _download_cover(cover_url, abort_check=abort_check)
             if cover:
                 pic = Picture()
                 pic.type = 3
@@ -285,7 +295,8 @@ def write_ogg_tags(
 
 
 def write_tags(file_path: Path, meta: dict,
-               write_lyric: bool = True, write_meta: bool = True) -> bool:
+               write_lyric: bool = True, write_meta: bool = True,
+               abort_check=None) -> bool:
     """根据扩展名自动选择写入器
 
     入口归一：meta 字段可能为 None（上游「键存在值为 null」，dict.get 默认值
@@ -311,6 +322,9 @@ def write_tags(file_path: Path, meta: dict,
     )
     common["write_lyric"] = write_lyric
     common["write_meta"] = write_meta
+    # abort_check 透传至封面下载（窗口 6）：命中中止时写入器内部抛
+    # DownloadAborted，由调用方按中止语义收尾（不当作标签写入失败）
+    common["abort_check"] = abort_check
 
     if ext == ".mp3":
         return write_mp3_tags(file_path, **common)

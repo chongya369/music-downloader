@@ -31,9 +31,17 @@ from datetime import datetime
 
 import requests
 
+from core.abortable import check_abort, request_abortable, sleep_abortable
+
 from . import bridge
 
 logger = logging.getLogger(__name__)
+
+
+def _abort_exc():
+    """构造中止异常（延迟导入避免与 core.downloader 循环依赖）"""
+    from core.downloader import DownloadAborted
+    return DownloadAborted(None)
 
 # 统一音质等级（网易云语义）-> 服务端 file_type 整型枚举
 # （EnumIntMapping 按成员位置索引：13=MP3_128, 12=MP3_320, 8=OGG_640,
@@ -192,6 +200,39 @@ def _singers_text(singer) -> str:
     return "/".join(names)
 
 
+def _as_list(value) -> list:
+    """上游容器归一：非 list 一律空列表（null / dict / str 都不得中断遍历）"""
+    return value if isinstance(value, list) else []
+
+
+def _norm_user_playlist(raw, subscribed: bool) -> dict | None:
+    """归一化用户歌单条目（自建 / 收藏两套字段名合并）
+
+    - 自建：id / dirid / title / picurl / songnum / nick
+    - 收藏：id / dirid / title / picurl / songnum / nickname
+    缺少 id 的条目返回 None（``str(None)`` 进主键会把歌单永久卡成「已添加」）。
+    """
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("id")
+    if pid is None or str(pid).strip() == "":
+        logger.warning("QQ 用户歌单条目缺少 id，已跳过: %r", raw.get("title"))
+        return None
+    creator = raw.get("nick") or raw.get("nickname") or ""
+    return {
+        "id": pid,
+        "name": str(raw.get("title") or ""),
+        "track_count": _safe_int(raw.get("songnum")) or 0,
+        "creator": str(creator or ""),
+        "subscribed": bool(subscribed),
+        # privacy：QQ 无对应字段，统一 0（按公开处理）
+        "privacy": 0,
+        "cover_img_url": str(raw.get("picurl") or raw.get("bigpic_url") or ""),
+        "play_count": _safe_int(raw.get("play_cnt")) or 0,
+        "description": str(raw.get("desc") or ""),
+    }
+
+
 def _first_singer(singer) -> str:
     """singer 数组 → 首歌手名（专辑歌手用）"""
     if isinstance(singer, list) and singer and isinstance(singer[0], dict):
@@ -265,6 +306,9 @@ class QqClient:
         self._bridge = bridge.get_bridge()
         self._custom_base_url = custom_base_url.rstrip("/") if custom_base_url else ""
         self._euin = ""  # 网页 Cookie 自带的加密 uin，取昵称用（set_cookie 更新）
+        # 纯数字 uin（0.11.0 用户歌单）：自建歌单路由 /user/{uin}/created_songlists
+        # 需要它，而 euin 是加密串，不能互相替代
+        self._uin = ""
         # 曲目付费属性缓存（mid -> pay 对象；{} 表示已查过但无 pay）：
         # 仅 104003 失败曲需要，音质降档链上同曲第二次判定不再发请求
         self._pay_cache: dict[str, dict] = {}
@@ -340,12 +384,15 @@ class QqClient:
                 self.session.cookies.set(name, value)
         # 加密 uin：QQ/微信登录 Cookie 均自带，经 /user/{euin}/homepage 取昵称
         self._euin = pairs.get("euin") or ""
+        # 纯数字 uin（用户歌单自建列表用）：与 musicid 同源
+        self._uin = digits or ""
 
     # ------------------------------------------------------------------
     # 底层请求
     # ------------------------------------------------------------------
     def _request(self, path: str, params: dict | None = None, body: dict | None = None,
-                 retries: int = 3, timeout: int = 15, session=None) -> dict:
+                 retries: int = 3, timeout: int = 15, session=None,
+                 abort_check=None) -> dict:
         """调用 QQ音乐 API 接口，返回 data 部分
 
         - 连接失败：抛 RuntimeError（中文提示，供上层捕获展示）
@@ -368,11 +415,12 @@ class QqClient:
         for attempt in range(1, retries + 1):
             url = f"{self.base_url}{path}"
             try:
-                resp = method(url, **kwargs)
+                check_abort(abort_check)
+                resp = request_abortable(method, url, abort_check, **kwargs)
                 if resp.status_code == 429:
                     logger.warning("QQ音乐API限流(429): %s 第 %d/%d 次重试", path, attempt, retries)
                     if attempt < retries:
-                        time.sleep(1.5)
+                        sleep_abortable(1.5, abort_check, _abort_exc)
                         continue
                     return {}
                 if resp.status_code in (401, 422):
@@ -400,7 +448,7 @@ class QqClient:
                 logger.warning("连接QQ音乐API失败 %s 第 %d/%d 次: %s",
                                path, attempt, retries, e)
                 if attempt < retries:
-                    time.sleep(1.5)
+                    sleep_abortable(1.5, abort_check, _abort_exc)
                     continue
                 raise RuntimeError(
                     f"无法连接QQ音乐API服务（{self.base_url}），"
@@ -409,7 +457,7 @@ class QqClient:
             except (requests.RequestException, ValueError) as e:
                 logger.warning("请求 %s 第 %d 次失败: %s", path, attempt, e)
                 if attempt < retries:
-                    time.sleep(1.5 * attempt)
+                    sleep_abortable(1.5 * attempt, abort_check, _abort_exc)
         logger.error("请求 %s 失败，已重试 %d 次", path, retries)
         return {}
 
@@ -508,6 +556,73 @@ class QqClient:
             "vip_expire_ts": expire_ts,
             "msg": "",
         }
+
+    # ------------------------------------------------------------------
+    # 用户歌单（0.11.0 需求 3 / R3-3）
+    # ------------------------------------------------------------------
+    def get_user_playlists(self, page: int = 1, num: int = 30,
+                           abort_check=None) -> dict:
+        """获取当前账号的自建 + 收藏歌单（两个上游接口合并）
+
+        - 自建：``/user/{uin}/created_songlists``（需纯数字 uin）
+        - 收藏：``/user/{euin}/fav/songlists``（需加密 euin）
+
+        ``euin`` 缺失时**仅返回自建歌单**并置 ``fav_unavailable``，由接口层
+        给出「未获取到收藏歌单：Cookie 缺少加密 uin」的提示（R3-3），
+        不得静默当作「无收藏」。
+
+        Returns:
+            {"items": [{id,name,track_count,creator,subscribed,privacy,
+                        cover_img_url,play_count,description}],
+             "has_more": bool, "fav_unavailable": bool, "msg": str}
+        """
+        items: list[dict] = []
+        seen: set[str] = set()
+        has_more = False
+        fav_unavailable = False
+        msg = ""
+
+        # ① 自建歌单
+        if self._uin:
+            result = self._request(
+                f"/user/{urllib.parse.quote(str(self._uin), safe='')}/created_songlists",
+                params={"page": page, "num": num},
+                abort_check=abort_check,
+            )
+            for it in _as_list(result.get("playlists")):
+                norm = _norm_user_playlist(it, subscribed=False)
+                if norm is None:
+                    continue
+                key = str(norm["id"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(norm)
+            has_more = has_more or bool(result.get("finished") is False)
+
+        # ② 收藏歌单（依赖加密 uin）
+        if self._euin:
+            fav = self._request(
+                f"/user/{urllib.parse.quote(str(self._euin), safe='')}/fav/songlists",
+                params={"page": page, "num": num},
+                abort_check=abort_check,
+            )
+            for it in _as_list(fav.get("playlists")):
+                norm = _norm_user_playlist(it, subscribed=True)
+                if norm is None:
+                    continue
+                key = str(norm["id"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(norm)
+            has_more = has_more or bool(fav.get("hasmore"))
+        else:
+            fav_unavailable = True
+            msg = "未获取到收藏歌单：Cookie 缺少加密 uin"
+
+        return {"items": items, "has_more": has_more,
+                "fav_unavailable": fav_unavailable, "msg": msg}
 
     def _fetch_nickname(self) -> str:
         """尽力而为获取账号昵称（/user/{euin}/homepage）
@@ -758,7 +873,8 @@ class QqClient:
     # ------------------------------------------------------------------
     # 播放/下载地址
     # ------------------------------------------------------------------
-    def get_song_urls(self, songmids: list[str], level: str = "exhigh") -> list[dict]:
+    def get_song_urls(self, songmids: list[str], level: str = "exhigh",
+                      abort_check=None) -> list[dict]:
         """批量获取歌曲下载链接（POST /song/get_song_urls，多首一批）
 
         返回的 purl 为相对路径，需经 /song/get_cdn_dispatch 取 CDN 域名拼接。
@@ -777,7 +893,7 @@ class QqClient:
               # code 为上游 result 码；pay_hint 为需单独购买时的价格说明（可选）
         """
         quality = QUALITY_LEVEL.get(level, 12)
-        play_url = self._fetch_play_url(songmids, quality)
+        play_url = self._fetch_play_url(songmids, quality, abort_check=abort_check)
 
         # 目标音质拿不到 url 的歌，降级 128 再试（免费歌匿名可拿 128）
         # downgraded 记录实际靠 128 降级拿到 url 的歌，用于输出循环修正扩展名
@@ -874,7 +990,7 @@ class QqClient:
         sip = result.get("sip") or []
         return sip[0] if sip else "http://aqqmusic.tc.qq.com/"
 
-    def _fetch_play_url(self, songmids: list[str], quality: int) -> dict:
+    def _fetch_play_url(self, songmids: list[str], quality: int, abort_check=None) -> dict:
         """批量取播放链接，返回 {mid: {url, err, err_kind, err_fatal}}
 
         result=0 且 purl 非空视为成功；其余（104003 无权限/104004 vkey
@@ -885,7 +1001,7 @@ class QqClient:
         result = self._request("/song/get_song_urls", body={
             "file_info": [{"mid": str(m)} for m in songmids],
             "file_type": quality,
-        })
+        }, abort_check=abort_check)
         items = result.get("data") or []
         if not items:
             return {}
@@ -917,7 +1033,7 @@ class QqClient:
             }
         return out
 
-    def get_song_detail(self, songmids: list[str]) -> list[dict]:
+    def get_song_detail(self, songmids: list[str], abort_check=None) -> list[dict]:
         """获取歌曲详情——调 POST /song/query_song 分批取元数据
 
         artist 取上游主歌手（singer[0].name）；封面由专辑 MID 拼标准 URL；
@@ -931,7 +1047,7 @@ class QqClient:
             batch = [str(m) for m in songmids[i:i + _DETAIL_BATCH_SIZE]]
             result = self._request("/song/query_song", body={
                 "query_info": [{"mid": m} for m in batch],
-            }, timeout=10)
+            }, timeout=10, abort_check=abort_check)
             for t in (result.get("tracks") or []):
                 if not isinstance(t, dict):
                     continue
@@ -955,12 +1071,13 @@ class QqClient:
             })
         return out
 
-    def get_lyric(self, song_id: str) -> dict:
+    def get_lyric(self, song_id: str, abort_check=None) -> dict:
         """获取歌词——调 /song/{mid}/lyric（value 兼容 mid/数字 ID）
 
         返回 {"lrc": 原文, "tlyric": 翻译}；失败返回空（不阻断下载）。
         """
-        result = self._request(f"/song/{song_id}/lyric", params={"trans": "true"}, timeout=10)
+        result = self._request(f"/song/{song_id}/lyric", params={"trans": "true"},
+                               timeout=10, abort_check=abort_check)
         if not result:
             return {"lrc": "", "tlyric": ""}
         return {

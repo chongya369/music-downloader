@@ -37,6 +37,9 @@
 - DELETE /api/tasks/<pk>          删除指定下载任务（中止传输并清理临时文件）
 - POST   /api/tasks/pause-all     暂停全部下载任务
 - POST   /api/tasks/resume-all    继续全部下载任务
+- POST   /api/tasks/<pk>/prioritize     置顶任务（插队，仅 pending 且非 Apple）
+- DELETE /api/tasks/<pk>/prioritize     取消置顶（回到队尾）
+- POST   /api/tasks/prioritize          批量置顶（pks，上限 500 截断）
 - GET    /api/stats               获取统计数据（总览页用）
 - GET    /api/settings            获取配置
 - PUT    /api/settings            保存配置
@@ -62,6 +65,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 import json as _json
@@ -103,6 +107,12 @@ from models import (
     list_accounts,
     list_playlists,
     vip_text_for,
+)
+from core.apple.media_library_adapter import (
+    NO_CATALOG_KINDS,
+    catalog_ref_of,
+    is_library_playlist_id,
+    playlist_kind_of,
 )
 from routes.views import _clear_login_failures, _login_key
 from core.providers.base import MusicProvider
@@ -474,7 +484,7 @@ def add_playlist():
     if not source:
         return jsonify({"code": 1, "msg": "请输入歌单 ID 或链接"})
 
-    # Apple Music 歌单分支：目录歌单 pl.xxx / pl.u-xxx，AMDL 校验后入库
+    # Apple Music 歌单分支：目录歌单 pl.xxx / pl.u-xxx，或媒体库歌单 p.xxx
     if platform == APPLE_PLATFORM:
         ext, perr = _apple_parse_playlist_id(source)
         if perr:
@@ -485,6 +495,9 @@ def add_playlist():
         am = _get_apple_manager()
         if am is None:
             return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+        # 媒体库歌单（p.）与目录歌单（pl.）走两套上游与两套必存字段（R3-6）
+        if is_library_playlist_id(ext):
+            return _add_apple_library_playlist(am, ext, pl_type, limit)
         try:
             client = am.client()
             detail = client.playlist(ext, storefront=_apple_storefront()) or {}
@@ -592,6 +605,89 @@ def add_playlist():
     models.create_playlist(pl)
     logger.info("添加歌单: %s (id=%s)", name, pid)
     return jsonify({"code": 0, "data": pl.to_dict(), "msg": f"已添加: {name}"})
+
+
+def _add_apple_library_playlist(am, ext: str, pl_type: str, limit: int):
+    """添加 Apple 媒体库歌单（0.11.0 R3-6）
+
+    必存字段三件套（缺一即缺陷）：
+    - ``external_id`` = ``p.`` 原始 ID（「已添加」判定键）
+    - ``catalog_ref`` = catalog ID 或下载 URL（**下载链路实际使用**）
+    - ``type`` = ``playlist_kind``（区分有无 catalog 对应物）
+
+    ``favorites`` 类（喜爱歌曲）**无 catalog 对应物**，入库时必须判定并给出
+    可区分提示，不得静默入库为可下载歌单。
+    """
+    try:
+        client = am.client()
+        # 从媒体库列表里定位该 p. 条目，取 catalog_ref 与 playlist_kind
+        entry = _find_apple_library_item(client, ext)
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    except Exception as e:
+        logger.exception("读取 Apple 媒体库歌单信息失败: %s", e)
+        return jsonify({"code": 1, "msg": f"获取歌单信息失败: {e}"})
+    if entry is None:
+        return jsonify({"code": 1,
+                        "msg": "媒体库中未找到该歌单，请先在账号页触发媒体库同步"})
+
+    kind = playlist_kind_of(entry)
+    catalog_ref = catalog_ref_of(entry)
+    name = str(entry.get("name") or "").strip()
+    if not name:
+        return jsonify({"code": 1, "msg": "上游返回歌单信息为空"}), 200
+    # favorites 类（不可删除且无 catalog ID）→ 明确拒绝，不静默入库
+    if kind in NO_CATALOG_KINDS or not catalog_ref:
+        return jsonify({"code": 1, "msg":
+            f"「{name}」没有对应的目录歌单（类型：{_apple_kind_text(kind)}），"
+            "无法作为可下载歌单添加"})
+    track_count = _safe_int(entry.get("track_count"), 0, lo=0)
+    with db_conn(write=True) as conn:
+        pid = allocate_apple_playlist_id(conn)
+        pl = Playlist(
+            id=pid,
+            platform=APPLE_PLATFORM,
+            name=name,
+            # type 列复用承载歌单类型标记（R3-6）：favorites/own/editorial/
+            # replay/shared 五个值均不等于 official，前端渲染为「自定义」
+            type=kind,
+            enabled=True,
+            limit_count=limit,
+            track_count=track_count,
+            account_id=None,
+            external_id=ext,
+            catalog_ref=catalog_ref,
+        )
+        models.insert_playlist(conn, pl)
+    logger.info("添加 Apple 媒体库歌单: %s (p=%s, kind=%s, catalog_ref=%s, id=%s)",
+                name, ext, kind, catalog_ref, pid)
+    return jsonify({"code": 0, "data": pl.to_dict(),
+                    "msg": f"已添加: {name}（{_apple_kind_text(kind)}）"})
+
+
+def _apple_kind_text(kind: str) -> str:
+    """歌单类型的中文文案（仅用于提示）"""
+    return {"favorites": "喜爱歌曲", "own": "自建歌单", "editorial": "编辑精选",
+            "replay": "年度回顾", "shared": "他人分享"}.get(kind, kind or "未知")
+
+
+def _find_apple_library_item(client, ext: str):
+    """在媒体库歌单列表中定位指定 p. ID 的条目（分页遍历，上限内）"""
+    offset = 0
+    limit = 200
+    for _ in range(_USER_PLAYLIST_MAX_PAGES):
+        page = client.list_apple_library("playlists", limit=limit, offset=offset,
+                                         sort="added") or {}
+        batch = page.get("items")
+        batch = batch if isinstance(batch, list) else []
+        for raw in batch:
+            if isinstance(raw, dict) and str(raw.get("id") or "").strip() == ext:
+                return raw
+        total = _safe_int(page.get("total"), 0, lo=0)
+        if not batch or len(batch) < limit or (total and offset + limit >= total):
+            break
+        offset += limit
+    return None
 
 
 @api_bp.route("/playlists/<int:pid>", methods=["PUT"])
@@ -800,15 +896,35 @@ def delete_all_failed_songs():
 def _delete_song_record(pk: int, delete_file: bool) -> tuple[bool, str]:
     """删除单条下载记录，返回 (是否成功, 提示文案)
 
-    逻辑与原 delete_song 完全一致：在途任务前置阻断 → 可选删文件 → 级联/单条删除
+    0.11.0（R1-9/R1-10）：下载历史页对在途记录不再硬阻断，改为路由到任务删除语义。
+    **判定顺序硬约束**：
+    1. **先**判定本行（按 pk）是否为在途状态 → 是则走任务删除语义；
+    2. **再**（本行为终态时）查同 (song_id, platform) 是否另有在途任务
+       → 有则维持现状阻断。
+
+    顺序不可颠倒：若先查 ``find_active_task``（按 song_id + platform，不限 pk），
+    在途记录本身会被误判为「同歌曲另有在途」而走错分支。
     """
     task = models.get_task(pk)
     if not task:
         return False, "记录不存在"
 
-    # 前置阻断：该歌曲存在未结束的任务（含本记录自身）时禁止删除，
-    # 两种模式共用——级联删除会删掉进行中的任务行，仅删记录则本行
-    # 就是进行中的任务，均会与 worker 竞态导致状态更新落空
+    # ---- ① 先判本行（按 pk）是否为在途状态 ----
+    if task.status in ACTIVE_TASK_STATUSES:
+        # 删除在途记录本身 = 走任务删除语义（等价任务页删除）：
+        # 不触碰 songs 表；delete_file 对在途记录无意义（尚无成品文件），
+        # 忽略该参数并在提示中说明（R1-10）
+        tm = _get_task_manager()
+        ok, msg = tm.delete_task(pk)
+        if not ok:
+            return False, msg
+        tail = "（在途记录无成品文件，已忽略「同时删除文件」）" if delete_file else ""
+        logger.info("下载历史删除在途记录: pk=%s (原状态 %s)", pk, task.status)
+        return True, "已删除在途任务" + tail
+
+    # ---- ② 本行为终态时，才查同歌曲是否另有在途任务 ----
+    # 维持现状阻断：级联模式（delete_file=1）会删掉进行中的任务行，
+    # 与 worker 竞态——这正是既有阻断的存在理由（R1-10）
     active = models.find_active_task(task.song_id, task.platform)
     if active:
         # 按实际状态区分提示：paused 任务并非"正在下载"，
@@ -1299,6 +1415,44 @@ def resume_all_tasks():
     tm = _get_task_manager()
     n = tm.resume_all()
     return jsonify({"code": 0, "msg": f"已继续 {n} 个任务" if n else "没有已暂停的任务"})
+
+
+@api_bp.route("/tasks/<int:pk>/prioritize", methods=["POST"])
+def prioritize_task(pk: int):
+    """置顶指定任务（立即开始下载 = 插队，不抢占当前任务）
+
+    仅 `pending` 且非 Apple 任务可置顶；重复置顶幂等（不改变已置顶组的顺序）。
+    """
+    tm = _get_task_manager()
+    ok, msg = tm.prioritize_task(pk)
+    return jsonify({"code": 0 if ok else 1, "msg": msg})
+
+
+@api_bp.route("/tasks/<int:pk>/prioritize", methods=["DELETE"])
+def unprioritize_task(pk: int):
+    """取消置顶（任务回到队列尾部）"""
+    tm = _get_task_manager()
+    ok, msg = tm.unprioritize_task(pk)
+    return jsonify({"code": 0 if ok else 1, "msg": msg})
+
+
+@api_bp.route("/tasks/prioritize", methods=["POST"])
+def prioritize_tasks():
+    """批量置顶
+
+    请求体：{"pks": [1,2,3]}
+    复用既有批量 pk 归一（上限 500，超限截断并记警告，不整批拒绝）。
+    """
+    data = _json_body()
+    pks, err, status = _normalize_pks(data.get("pks"))
+    if pks is None:
+        return jsonify({"code": 1, "msg": err}), status
+    tm = _get_task_manager()
+    res = tm.prioritize_tasks(pks)
+    msg = f"已置顶 {res['ok']} 个任务"
+    if res["skipped"]:
+        msg += f"，跳过 {res['skipped']} 个"
+    return jsonify({"code": 0, "msg": msg, "data": res})
 
 
 # ======================================================================
@@ -2086,75 +2240,340 @@ def get_account_playlists(aid: int):
     acc = get_account(aid)
     if not acc:
         return jsonify({"code": 1, "msg": "账号不存在"})
-    # 后端兜底：前端已按平台拦截，仍防直连调用
-    if acc.platform != "netease":
-        return jsonify({"code": 1, "msg": "暂仅支持网易云账号获取歌单"})
+    platform = acc.platform or "netease"
+    # 0.11.0（R3-2/R3-7）：解除「仅网易云」硬拦截，改为按平台分发。
+    # Apple 走媒体库分支（无 Cookie，令牌由桥接侧登录流程提供）
+    if platform == APPLE_PLATFORM:
+        return _apple_account_playlists(acc)
+    if platform not in PLATFORMS:
+        return jsonify({"code": 1, "msg": f"不支持的平台: {platform}"})
     if not (acc.cookie or "").strip():
         return jsonify({"code": 1, "msg": "该账号未配置 Cookie，请先登录"})
 
     try:
-        # uid 不落库：每次用该账号 Cookie 现取 /user/account 的 account.id
-        client = _create_client(cookie=acc.cookie, platform=acc.platform)
-        info = client.get_account_info()
-        if (info or {}).get("code") != 200:
-            return jsonify({"code": 1, "msg": "账号登录态校验失败，请检查 Cookie 或重新扫码"})
-        # /user/account 未登录时也可能返回 code=200（account/profile 为空），须单独判定
-        if not (info.get("profile") or {}):
-            logger.warning("网易云 Cookie 未生效(profile 为空): %s", acc.name)
-            return jsonify({"code": 1, "msg": "账号登录已失效，请重新扫码登录后重试"})
-        account_obj = info.get("account") or {}
-        uid = str(account_obj.get("id") or "").strip()
-        if not uid:
-            return jsonify({"code": 1, "msg": "未能获取账号 uid，请重新登录后重试"})
-
-        # 上游全量拉取 + 本地分页：规避上游 limit 页大小的不确定性，
-        # 保证每页行数与 total 准确
-        items: list[dict] = []
-        offset = 0
-        seen_ids: set[str] = set()
-        hit_limit = False
-        for _ in range(_USER_PLAYLIST_MAX_PAGES):
-            if len(items) >= _USER_PLAYLIST_MAX:
-                hit_limit = True
-                break
-            res = client.get_user_playlists(uid, limit=_USER_PLAYLIST_PAGE,
-                                            offset=offset)
-            batch = res.get("items") or []
-            # 按 id 去重：上游若忽略 offset 会重复返回同一批
-            for it in batch:
-                key = str(it.get("id"))
-                if key in seen_ids:
-                    continue
-                seen_ids.add(key)
-                items.append(it)
-            if not batch or not res.get("has_more"):
-                break
-            offset += _USER_PLAYLIST_PAGE
+        client = _create_client(cookie=acc.cookie, platform=platform)
+        if platform == "netease":
+            fetched = _fetch_netease_user_playlists(client, acc)
         else:
-            # 循环正常跑完 _USER_PLAYLIST_MAX_PAGES 次仍 has_more：上游给出更多
-            # 但本次不再继续拉，按截断处理
-            hit_limit = True
-        truncated = hit_limit or len(items) >= _USER_PLAYLIST_MAX
-        if truncated:
-            logger.warning("账号 %s 歌单数达到上限（%d 个 / %d 次上游请求），结果已截断",
-                           acc.name, _USER_PLAYLIST_MAX, _USER_PLAYLIST_MAX_PAGES)
-
-        page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=10000)
-        per_page = _safe_int(request.args.get("per_page", 100), 100, lo=1, hi=100)
-        total = len(items)
-        pages = (total + per_page - 1) // per_page if total else 0
-        page_items = items[(page - 1) * per_page: page * per_page]
-        return jsonify({"code": 0, "data": {
-            "items": page_items,
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-            "pages": pages,
-            "truncated": truncated,
-        }})
+            # QQ / 酷狗（R3-3/R3-4）：provider 各自消化平台差异，接口契约不变
+            fetched = _fetch_provider_user_playlists(client, platform, acc)
+        if fetched.get("error"):
+            return jsonify({"code": 1, "msg": fetched["error"]})
+        return _paginate_user_playlists(fetched, acc)
     except Exception as e:
         logger.exception("获取账号歌单失败: %s", e)
         return jsonify({"code": 1, "msg": str(e)})
+
+
+def _paginate_user_playlists(fetched: dict, acc) -> "Response":
+    """统一分页与返回契约（R3-1）：四平台共用，平台差异在 provider 层消化"""
+    items = fetched.get("items") or []
+    truncated = bool(fetched.get("truncated"))
+    if truncated:
+        logger.warning("账号 %s 歌单数达到上限（%d 个 / %d 次上游请求），结果已截断",
+                       acc.name, _USER_PLAYLIST_MAX, _USER_PLAYLIST_MAX_PAGES)
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=10000)
+    per_page = _safe_int(request.args.get("per_page", 100), 100, lo=1, hi=100)
+    total = len(items)
+    pages = (total + per_page - 1) // per_page if total else 0
+    page_items = items[(page - 1) * per_page: page * per_page]
+    payload = {
+        "items": page_items,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "pages": pages,
+        "truncated": truncated,
+    }
+    # 平台附加提示（如 QQ 缺加密 uin）不破坏契约，挂在 data.notice 下
+    if fetched.get("notice"):
+        payload["notice"] = fetched["notice"]
+    return jsonify({"code": 0, "data": payload})
+
+
+# Apple 媒体库同步轮询：间隔（秒）与总等待上限
+_APPLE_LIB_SYNC_POLL = 2.0
+_APPLE_LIB_SYNC_WAIT_MAX = 30.0
+
+
+def _apple_account_playlists(acc):
+    """Apple 账号的媒体库歌单列表（0.11.0 需求 3 / R3-5、R3-6、R3-7）
+
+    与三平台的关键差异：
+    - **数据来源是桥接侧缓存**：先触发一次同步（若尚未同步或为空），
+      再轮询同步状态，完成后读列表；
+    - **令牌依赖**：媒体库能力依赖媒体用户令牌，由桥接侧登录流程提供；
+      不可用时降级为「该账号媒体库不可用」并给出提示，**不得静默返回空列表**；
+    - 条目额外输出 ``catalog_ref`` / ``playlist_kind`` / ``downloadable``，
+      供入库时保存 catalog 侧标识（R3-6）。
+    """
+    am = _get_apple_manager()
+    if am is None:
+        return jsonify({"code": 1, "msg": "Apple Music 服务未初始化"})
+    account_id = str(getattr(acc, "external_id", "") or "").strip()
+    try:
+        client = am.client()
+    except Exception as e:
+        logger.exception("获取 Apple 客户端失败: %s", e)
+        return jsonify({"code": 1, "msg": f"Apple 服务不可用: {e}"})
+
+    try:
+        status = _apple_library_account_status(client, account_id)
+        if status.get("error"):
+            return jsonify({"code": 1, "msg": status["error"]})
+
+        # ① 需要时触发一次同步（缓存为空 = 首次使用）
+        if status.get("need_sync"):
+            sync_res = client.sync_apple_library(mode="full", account=account_id or None)
+            if sync_res.get("conflict"):
+                logger.info("Apple 媒体库同步进行中（sync_id=%s），直接读缓存",
+                            sync_res.get("sync_id"))
+            elif not sync_res:
+                return jsonify({"code": 1,
+                                "msg": "Apple 媒体库同步未能启动，请稍后重试"})
+            # ② 轮询同步状态（上游无 SSE，官方建议每 2s 轮询）
+            status = _apple_library_wait_sync(client, account_id)
+
+        items = _apple_library_playlist_items(client)
+        if items.get("error"):
+            return jsonify({"code": 1, "msg": items["error"]})
+        fetched = {"items": items["items"], "truncated": items.get("truncated", False)}
+        if items.get("notice"):
+            fetched["notice"] = items["notice"]
+        return _paginate_user_playlists(fetched, acc)
+    except AmdlError as e:
+        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+    except Exception as e:
+        logger.exception("获取 Apple 媒体库歌单失败: %s", e)
+        return jsonify({"code": 1, "msg": f"获取媒体库歌单失败: {e}"})
+
+
+def _apple_library_account_status(client, account_id: str) -> dict:
+    """读取媒体库账号状态，返回 {need_sync, error}
+
+    ``available=false`` 时按 ``reason`` 给出可区分提示（不返回空列表冒充成功）：
+    - ``disabled``：账号的 apple_library 开关未开
+    - ``no_token`` / ``token_refused``：媒体用户令牌不可用
+    """
+    try:
+        raw = client.apple_library_status() or {}
+    except AmdlError:
+        raise
+    accounts = raw.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        return {"need_sync": True, "error": ""}
+    entry = None
+    if account_id:
+        for a in accounts:
+            if isinstance(a, dict) and str(a.get("account_id") or "") == account_id:
+                entry = a
+                break
+    if entry is None:
+        # 未指定或未命中：取默认账号（上游 accounts 首位即默认账号）
+        entry = next((a for a in accounts if isinstance(a, dict)), None)
+    if entry is None:
+        return {"need_sync": True, "error": ""}
+    if not entry.get("available", True):
+        reason = str(entry.get("reason") or "")
+        if reason == "disabled":
+            return {"need_sync": False,
+                    "error": "该 Apple 账号的媒体库功能未启用，请先在 AMDL 侧开启 apple_library"}
+        if reason in ("no_token", "token_refused"):
+            return {"need_sync": False,
+                    "error": "该账号媒体库不可用：媒体用户令牌无效或未获取，请重新登录 Apple ID"}
+        return {"need_sync": False, "error": f"该账号媒体库不可用（{reason or '未知原因'}）"}
+    counts = entry.get("counts") or {}
+    total_pl = 0
+    if isinstance(counts, dict):
+        try:
+            total_pl = int(counts.get("playlists") or 0)
+        except (TypeError, ValueError):
+            total_pl = 0
+    # 缓存为空（playlists 计数为 0）→ 触发一次同步
+    return {"need_sync": total_pl == 0, "error": ""}
+
+
+def _apple_library_wait_sync(client, account_id: str) -> dict:
+    """轮询同步状态直到非 running 或超时；返回最终状态 dict"""
+    deadline = time.monotonic() + _APPLE_LIB_SYNC_WAIT_MAX
+    while time.monotonic() < deadline:
+        raw = client.apple_library_status() or {}
+        accounts = raw.get("accounts")
+        entry = None
+        if isinstance(accounts, list):
+            if account_id:
+                for a in accounts:
+                    if isinstance(a, dict) and str(a.get("account_id") or "") == account_id:
+                        entry = a
+                        break
+            if entry is None:
+                entry = next((a for a in accounts if isinstance(a, dict)), None)
+        state = str((entry or {}).get("state") or "")
+        if state != "running":
+            return {"state": state}
+        time.sleep(_APPLE_LIB_SYNC_POLL)
+    logger.warning("Apple 媒体库同步等待超时（%.0fs），按当前缓存返回", _APPLE_LIB_SYNC_WAIT_MAX)
+    return {"state": "timeout"}
+
+
+def _apple_library_playlist_items(client) -> dict:
+    """读取媒体库歌单列表（全量分页），归一为统一契约字段
+
+    条目额外输出（R3-6 必存字段，供入库保存）：
+    ``external_id``（p. ID）、``catalog_ref``（catalog ID 或下载 URL）、
+    ``playlist_kind``、``downloadable``。
+    """
+    items: list[dict] = []
+    seen: set[str] = set()
+    offset = 0
+    limit = 200
+    truncated = False
+    synced_any = False
+    for _ in range(_USER_PLAYLIST_MAX_PAGES):
+        if len(items) >= _USER_PLAYLIST_MAX:
+            truncated = True
+            break
+        page = client.list_apple_library("playlists", limit=limit, offset=offset,
+                                         sort="added") or {}
+        if page.get("synced_at"):
+            synced_any = True
+        batch = page.get("items")
+        batch = batch if isinstance(batch, list) else []
+        for raw in batch:
+            norm = _norm_apple_library_playlist(raw)
+            if norm is None:
+                continue
+            key = str(norm["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(norm)
+        total = _safe_int(page.get("total"), 0, lo=0)
+        if not batch or len(items) >= total or total == 0:
+            break
+        offset += limit
+    else:
+        truncated = True
+
+    notice = ""
+    if not items and not synced_any:
+        # 区分「尚未同步」与「同步后为空」（方案 4.3）
+        notice = "媒体库尚未完成首次同步，请稍后重试"
+    return {"items": items, "truncated": truncated, "notice": notice}
+
+
+def _norm_apple_library_playlist(raw) -> dict | None:
+    """归一化媒体库歌单条目（AppleLibraryItem → 统一契约 + R3-6 必存字段）"""
+    if not isinstance(raw, dict):
+        return None
+    pid = str(raw.get("id") or "").strip()
+    if not pid:
+        logger.warning("Apple 媒体库歌单条目缺少 id，已跳过: %r", raw.get("name"))
+        return None
+    kind = playlist_kind_of(raw)
+    catalog_ref = catalog_ref_of(raw)
+    return {
+        "id": pid,
+        "external_id": pid,               # 「已添加」判定键（playlists.external_id）
+        "catalog_ref": catalog_ref,       # 下载链路实际使用（playlists.catalog_ref）
+        "playlist_kind": kind,
+        "downloadable": bool(catalog_ref) and kind not in NO_CATALOG_KINDS,
+        "name": str(raw.get("name") or ""),
+        "track_count": _safe_int(raw.get("track_count"), 0, lo=0),
+        # 媒体库歌单无「收藏/自建」二分，统一按自建展示；收藏语义由 playlist_kind 表达
+        "subscribed": False,
+        "privacy": 0,
+        "creator": "",
+        "cover_img_url": str(raw.get("artwork_url") or ""),
+        "play_count": 0,
+        "description": str(raw.get("description") or ""),
+    }
+
+
+def _fetch_netease_user_playlists(client, acc) -> dict:
+    """网易云：保持现状（上游全量拉取 + 本地分页 + 按 id 去重 + 截断告警）"""
+    # uid 不落库：每次用该账号 Cookie 现取 /user/account 的 account.id
+    info = client.get_account_info()
+    if (info or {}).get("code") != 200:
+        return {"error": "账号登录态校验失败，请检查 Cookie 或重新扫码"}
+    # /user/account 未登录时也可能返回 code=200（account/profile 为空），须单独判定
+    if not (info.get("profile") or {}):
+        logger.warning("网易云 Cookie 未生效(profile 为空): %s", acc.name)
+        return {"error": "账号登录已失效，请重新扫码登录后重试"}
+    account_obj = info.get("account") or {}
+    uid = str(account_obj.get("id") or "").strip()
+    if not uid:
+        return {"error": "未能获取账号 uid，请重新登录后重试"}
+
+    items: list[dict] = []
+    offset = 0
+    seen_ids: set[str] = set()
+    hit_limit = False
+    for _ in range(_USER_PLAYLIST_MAX_PAGES):
+        if len(items) >= _USER_PLAYLIST_MAX:
+            hit_limit = True
+            break
+        res = client.get_user_playlists(uid, limit=_USER_PLAYLIST_PAGE,
+                                        offset=offset)
+        batch = res.get("items") or []
+        # 按 id 去重：上游若忽略 offset 会重复返回同一批
+        for it in batch:
+            key = str(it.get("id"))
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            items.append(it)
+        if not batch or not res.get("has_more"):
+            break
+        offset += _USER_PLAYLIST_PAGE
+    else:
+        # 循环正常跑完 _USER_PLAYLIST_MAX_PAGES 次仍 has_more：上游给出更多
+        # 但本次不再继续拉，按截断处理
+        hit_limit = True
+    return {"items": items,
+            "truncated": hit_limit or len(items) >= _USER_PLAYLIST_MAX}
+
+
+def _fetch_provider_user_playlists(client, platform: str, acc) -> dict:
+    """QQ / 酷狗：按页迭代拉取，id 去重 + 迭代次数封顶（R3-3/R3-4）"""
+    items: list[dict] = []
+    seen_ids: set[str] = set()
+    hit_limit = False
+    notice = ""
+    page = 1
+    for _ in range(_USER_PLAYLIST_MAX_PAGES):
+        if len(items) >= _USER_PLAYLIST_MAX:
+            hit_limit = True
+            break
+        # 参数名按平台（QQ 为 num，酷狗为 pagesize）：平台差异不外泄到契约
+        if platform == "kugou":
+            res = client.get_user_playlists(page=page, pagesize=_USER_PLAYLIST_PAGE)
+        else:
+            res = client.get_user_playlists(page=page, num=_USER_PLAYLIST_PAGE)
+        if not isinstance(res, dict):
+            res = {}
+        # 平台可区分提示（如 QQ 缺加密 uin）：首次非空即记录
+        if not notice and res.get("msg"):
+            notice = str(res["msg"])
+        batch = res.get("items") or []
+        for it in batch:
+            key = str(it.get("id"))
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            items.append(it)
+        if not batch or not res.get("has_more"):
+            break
+        page += 1
+    else:
+        hit_limit = True
+    # 账号未登录 / Cookie 失效：provider 返回空列表且带 msg 时视为失败
+    # （不得用空列表冒充成功，R3-7）
+    if not items and notice:
+        return {"error": notice}
+    return {"items": items,
+            "truncated": hit_limit or len(items) >= _USER_PLAYLIST_MAX,
+            "notice": notice}
 
 
 @api_bp.route("/accounts", methods=["POST"])
@@ -2586,6 +3005,10 @@ def accounts_stats():
 # Apple Music（AMDL）路由辅助
 # ======================================================================
 _APPLE_PLAYLIST_ID_RE = re.compile(r"pl\.[A-Za-z0-9._-]{1,200}")
+# 媒体库歌单 ID（0.11.0 R3-6）：``p.`` 前缀，长度上限 **64**（上游
+# /apple-library/playlists/{id}/tracks 对超长 ID 直接 400）。
+# 刻意不复用上面 pl. 分支的 200——两者是不同的上游约束。
+_APPLE_LIBRARY_ID_MAX = 64
 _APPLE_SEARCH_TYPES = {
     "song": "songs", "artist": "songs", "album": "albums", "playlist": "playlists",
 }
@@ -2660,10 +3083,27 @@ def _delete_apple_account(acc):
 
 
 def _apple_parse_playlist_id(source: str):
-    """解析 Apple 歌单链接/ID，返回 (external_id, 错误提示)。"""
+    """解析 Apple 歌单链接/ID，返回 (external_id, 错误提示)
+
+    0.11.0（R3-6）扩展 ``p.`` 分支：媒体库歌单（用户自建）是 ``p.`` 前缀，
+    与目录歌单 ``pl.`` 是**两套 ID 体系**，需独立解析分支与独立长度上限（64）。
+    返回的 ID 前缀决定后续走哪套适配器（目录 → ApplePlaylistAdapter；
+    媒体库 → AppleLibraryPlaylistAdapter）。
+    """
     text = str(source or "").strip()
     if not text:
         return None, "请输入歌单 ID 或链接"
+
+    # ① 媒体库歌单 p.（必须在 pl. 之前判，否则 pl. 会先命中）
+    if text.startswith("p.") and not text.startswith("pl."):
+        if not re.fullmatch(r"p\.[A-Za-z0-9._-]+", text):
+            return None, "媒体库歌单 ID 格式不正确（应形如 p.xxxxx）"
+        if len(text) > _APPLE_LIBRARY_ID_MAX:
+            return None, (f"媒体库歌单 ID 过长（{len(text)} > {_APPLE_LIBRARY_ID_MAX}），"
+                          "上游会拒绝该 ID")
+        return text, ""
+
+    # ② 目录歌单 pl.
     if re.fullmatch(r"pl\.[A-Za-z0-9._-]{1,200}", text):
         return text, ""
     m = _APPLE_PLAYLIST_ID_RE.search(text)

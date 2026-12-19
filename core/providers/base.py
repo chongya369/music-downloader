@@ -7,6 +7,25 @@
 from abc import ABC, abstractmethod
 
 
+def _check_abort(abort_check) -> None:
+    """命中中止则抛 DownloadAborted（延迟导入避免 provider 包循环依赖）
+
+    ``DownloadAborted`` 定义在 ``core.downloader``，而 ``core.downloader`` 不
+    依赖 provider 包，故此处可安全延迟导入。异常必须抛出而非返回标记：
+    既有 worker 收尾路径就是 ``except DownloadAborted``。
+    """
+    if abort_check is None:
+        return
+    try:
+        hit = abort_check()
+    except Exception:      # 检查回调自身异常不得影响取流
+        return
+    if not hit:
+        return
+    from core.downloader import DownloadAborted
+    raise DownloadAborted(None)
+
+
 def _rank_of(order: list[str], level: str) -> int:
     """档位在有序表中的秩（越高越大）；未知档位返回 -1
 
@@ -111,8 +130,14 @@ class MusicProvider(ABC):
             chain.append(lv)
         return chain
 
-    def get_song_url_with_fallback(self, song_id: str, level: str) -> tuple[dict, str]:
+    def get_song_url_with_fallback(self, song_id: str, level: str,
+                                   abort_check=None) -> tuple[dict, str]:
         """逐档尝试取流，返回 (url_info, 实际生效档位)
+
+        ``abort_check``（0.11.0 需求 4，窗口 1）：逐档循环的**每档之间**调用；
+        命中即抛 ``DownloadAborted``，让 worker 在用户中止后立即让出，不等
+        当前档的 provider 请求自然返回。已发出的那一档请求由 provider 内部的
+        可放弃封装负责关闭（见 ``core.abortable``）。
 
         - 首档精确命中即返回（命中时零额外请求）
         - client 内部降级（url_info["level"] 与请求档不一致，如 QQ/酷狗
@@ -143,6 +168,9 @@ class MusicProvider(ABC):
             return info, lv
 
         for i, cand in enumerate(chain):
+            # 档间中止检查：命中即抛（不进入下一档请求）。抛 DownloadAborted
+            # 而非返回标记——复用既有收尾路径（方案 §7.4 待确认项 2 的处置）
+            _check_abort(abort_check)
             lst = self.get_song_urls([song_id], level=cand)
             info = lst[0] if lst else {}
             last = info

@@ -19,6 +19,8 @@ from typing import Callable, NamedTuple
 
 import requests
 
+from core.abortable import ABORT_POLL_INTERVAL, close_quietly as _close_quietly
+
 logger = logging.getLogger(__name__)
 
 # 中止检查回调：返回 True 表示调用方要求立即中止本次下载
@@ -159,7 +161,11 @@ class Downloader:
         timeout: int = 30,
         overwrite: bool = False,
         max_total_seconds: int = 900,
-        idle_timeout: int = 60,
+        # 无数据静默上限（秒）。0.11.0 由 60 降为 5（方案 R4-3 窗口 5）：
+        # iter_content 在无数据时会阻塞到该值，60s 意味着「上游静默」场景
+        # worker 最长被卡 60s；降到 5s 后走既有重试路径（抛 requests.Timeout），
+        # 卡住窗口缩短一个数量级。
+        idle_timeout: int = 5,
     ):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -175,33 +181,80 @@ class Downloader:
         # 单 worker 线程使用，无并发共享。
         self.last_error: Exception | None = None
 
-    def _safe_get(self, url: str, headers: dict) -> requests.Response:
-        """带 DNS 挂起保护的 GET 请求
+    def _safe_get(self, url: str, headers: dict,
+                  abort_check: AbortCheck | None = None) -> requests.Response:
+        """带 DNS 挂起保护 + 可放弃等待的 GET 请求
 
         requests 的 timeout 只覆盖 TCP 连接与读取，不覆盖 DNS 解析
         （socket.getaddrinfo 会无限阻塞）。这里把请求放入 daemon 线程，
-        外层等待 timeout + 10s，超时视为 DNS/连接挂起并抛 requests.Timeout，
-        避免单首歌"永久下载中"拖死整个下载队列。
+        外层**分段等待**（每段 ≤0.2s，方案 R4-3 窗口 4）：
+
+        - 超时（timeout + 10s）：视为 DNS/连接挂起并抛 requests.Timeout；
+        - 命中 abort_check：立即抛 DownloadAborted，**不等阻塞调用自然返回**
+          （这是需求 4 的核心：卡住的任务必须能立刻让出 worker）。
+
+        放弃后的资源归属（R4-4）：
+        - daemon 线程不可强杀，会跑完当前请求后退出；
+        - 该线程内持「已被放弃」标志，拿到响应后**自行 resp.close()** 后退出，
+          不做任何后续处理（本方法只建连接、不写盘，故放弃安全）；
+        - 响应若已移交主线程，则由调用方的 ``finally: resp.close()`` 负责关闭，
+          两者以「是否移交」为界，不重复关闭。
         """
-        box: dict = {}
+        state = {"abandoned": False, "resp": None}
+        lock = threading.Lock()
         done = threading.Event()
 
         def run() -> None:
+            resp = None
             try:
-                box["resp"] = requests.get(url, headers=headers, stream=True, timeout=self.timeout)
+                resp = requests.get(url, headers=headers, stream=True, timeout=self.timeout)
+                with lock:
+                    if state["abandoned"]:
+                        # 主线程已放弃：由本线程关闭响应后退出，不做任何后续处理
+                        _close_quietly(resp)
+                        resp = None
+                    else:
+                        state["resp"] = resp
             except Exception as e:  # 任何异常都回传主流程处理
-                box["err"] = e
+                state["err"] = e
             finally:
                 done.set()
 
-        t = threading.Thread(target=run, daemon=True)
+        t = threading.Thread(target=run, daemon=True, name="safe-get")
         t.start()
-        # 等待 timeout + 10s：请求本身耗时已含 TCP timeout，多出的 10s 用于 DNS 解析
-        if not done.wait(self.timeout + 10):
-            raise requests.Timeout(f"请求超时（>{self.timeout + 10}s，可能 DNS 解析挂起）: {url}")
-        if "err" in box:
-            raise box["err"]
-        return box["resp"]
+
+        limit = self.timeout + 10
+        deadline = time.monotonic() + limit
+        while True:
+            # 分段等待：每段 ≤0.2s，段间检查中止（放弃点落在「写盘之前」，
+            # 本方法只建连接不写盘，故此处放弃不会产生 .part 写入竞态）
+            if done.wait(ABORT_POLL_INTERVAL):
+                break
+            if abort_check is not None and abort_check():
+                with lock:
+                    state["abandoned"] = True
+                    resp = state["resp"]
+                    state["resp"] = None
+                _close_quietly(resp)      # 已移交则收回并关闭，避免连接泄漏
+                raise DownloadAborted(None)   # part_path 由调用方补齐
+            if time.monotonic() >= deadline:
+                with lock:
+                    state["abandoned"] = True
+                    resp = state["resp"]
+                    state["resp"] = None
+                _close_quietly(resp)
+                raise requests.Timeout(
+                    f"请求超时（>{limit}s，可能 DNS 解析挂起）: {url}")
+
+        if "err" in state:
+            raise state["err"]
+        with lock:
+            resp = state["resp"]
+            state["resp"] = None
+        if resp is None:
+            # 已放弃（极窄窗口：wait 返回前后命中放弃）
+            raise DownloadAborted(None)
+        return resp
 
     def target_path(self, sub_dir: str | None, filename: str) -> Path:
         base = self.output_dir
@@ -287,14 +340,14 @@ class Downloader:
                 if _aborted():
                     raise DownloadAborted(tmp)
 
-                resp = self._safe_get(url, headers)
+                resp = self._safe_get(url, headers, abort_check=abort_check)
                 if resp.status_code == 416:
                     # 416 表示 Range 越界（文件已完成或范围无效），需先关闭原连接，
                     # 再无 Range 重试，避免在此处重新赋值 resp 导致连接泄漏
                     resp.close()
                     resume_pos = 0
                     headers.pop("Range", None)
-                    resp = self._safe_get(url, headers)
+                    resp = self._safe_get(url, headers, abort_check=abort_check)
 
                 try:
                     resp.raise_for_status()

@@ -50,6 +50,10 @@ from core.metadata import write_tags
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
 from core.apple.playlist_adapter import ApplePlaylistAdapter
+from core.apple.media_library_adapter import (
+    AppleLibraryPlaylistAdapter,
+    is_library_playlist_id,
+)
 from failure_reasons import (
     ReasonCode,
     TERMINAL_REASONS,
@@ -84,9 +88,80 @@ _SYNC_BATCH_ROWS = 5000
 # 上游拉取失败的统一原因文案（供 API 组装「歌单「X」同步失败：...」）
 _SYNC_FETCH_FAIL_REASON = "无法获取歌单详情（上游无响应或歌单不存在）"
 
+# 待清理登记的轮询周期（秒）。清理是低频补漏动作（正常路径由删除接口即时
+# 删行、worker 收尾即时清理），取 5s 既不拖慢「暂停后删除」的 .part 回收，
+# 也不会成为数据库热点。
+_CLEANUP_INTERVAL_SECONDS = 5.0
+
 
 class SyncBusyError(RuntimeError):
     """同一歌单已有同步在执行（互斥拒绝；手动入口据此返回明确提示）"""
+
+
+class _PriorityTaskQueue:
+    """下载队列：两级优先级队列封装（0.11.0 需求 2）
+
+    对外保持「元素即 pk」的既有语义（既有测试与 drain 工具直接 put/get pk），
+    内部按 ``(-priority, 入队序号, pk)`` 三元组排序：
+
+    - ``priority=1``（置顶）先于 ``priority=0``；
+    - 同优先级按入队序号升序，等价于原 FIFO 行为（未置顶时零行为变更）；
+    - ``pk`` 作最终 tie-breaker（入队序号唯一，实际不会走到）。
+
+    惰性失效所需的「pk → 最新入队序号」映射由 ``TaskManager`` 持有并在统一
+    入队封装内更新；本类只负责排序与取出，**不做失效判定**——判定必须在
+    worker 的 ``try`` 块内进行，否则 ``task_done()`` 会漏调，破坏
+    ``get`` / ``task_done`` 配对语义。
+    """
+
+    def __init__(self) -> None:
+        self._pq: queue.PriorityQueue = queue.PriorityQueue()
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+
+    def put(self, pk: int, priority: int = 0) -> int:
+        """入队并返回本次分配的入队序号（进程内单调递增）"""
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        self._pq.put((-_to_priority(priority), seq, int(pk)))
+        return seq
+
+    def get_entry(self, timeout: float | None = None) -> tuple[int, int]:
+        """出队并返回 ``(入队序号, pk)``；空队列按 timeout 抛 ``queue.Empty``"""
+        if timeout is None:
+            _neg_pri, seq, pk = self._pq.get()
+        else:
+            _neg_pri, seq, pk = self._pq.get(timeout=timeout)
+        return seq, pk
+
+    def get(self, timeout: float | None = None) -> int:
+        """出队只返回 pk（既有调用点兼容：``drain`` / 测试工具）"""
+        return self.get_entry(timeout)[1]
+
+    def get_nowait(self) -> int:
+        _neg_pri, _seq, pk = self._pq.get_nowait()
+        return pk
+
+    def task_done(self) -> None:
+        self._pq.task_done()
+
+    def join(self) -> None:
+        self._pq.join()
+
+    def empty(self) -> bool:
+        return self._pq.empty()
+
+    def qsize(self) -> int:
+        return self._pq.qsize()
+
+
+def _to_priority(value) -> int:
+    """优先级归一：仅两级，非 1 一律按 0（脏值不得破坏排序）"""
+    try:
+        return 1 if int(value or 0) > 0 else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _month_start() -> datetime:
@@ -135,23 +210,36 @@ def _describe_download_failure(downloader, tried_n: int) -> tuple[str, str]:
     return code, render(code, detail, tried_n=tried_n)
 
 
-def _fetch_meta_with_retry(client, sid: str, write_lyric: bool, retries: int = 1):
+def _fetch_meta_with_retry(client, sid: str, write_lyric: bool, retries: int = 1,
+                           abort_check=None):
     """获取歌曲详情与歌词；空结果短暂等待后重试（默认 1 次）
 
     上游接口偶发瞬时失败会静默返回空（设计上不阻断下载），导致封面/
     歌词等元数据缺失；此处对空结果做一次兜底重试，仍为空则按现状继续。
 
+    ``abort_check``（0.11.0 需求 4，窗口 3）：重试前的 ``sleep(1)`` 改为分段
+    等待，且 ``get_song_detail`` / ``get_lyric`` 经 provider 的 ``abort_check``
+    透传走可放弃请求；命中即抛 ``DownloadAborted``（不当作元数据缺失）。
+
     Returns:
         (meta, lyric, tlyric)：meta 为详情 dict（可能为空），歌词为字符串
     """
+    from core.abortable import check_abort, sleep_abortable
+    from core.downloader import DownloadAborted
+
+    def _exc():
+        return DownloadAborted(None)
+
     meta, lyric, tlyric = {}, "", ""
     for attempt in range(retries + 1):
         if attempt:
-            time.sleep(1)
-        details = client.get_song_detail([sid])
+            # 分段等待：整段 sleep(1) 会让暂停多等 1s
+            sleep_abortable(1, abort_check, _exc)
+        check_abort(abort_check, _exc)
+        details = client.get_song_detail([sid], abort_check=abort_check)
         meta = details[0] if details else {}
         if write_lyric:
-            info = client.get_lyric(sid)
+            info = client.get_lyric(sid, abort_check=abort_check)
             lyric = info.get("lrc", "")
             tlyric = info.get("tlyric", "")
         detail_ok = bool(meta.get("title") or meta.get("album") or meta.get("cover_url"))
@@ -402,7 +490,16 @@ class TaskManager:
     """下载任务管理器：调度 + 下载工作线程 + 多账号"""
 
     def __init__(self):
-        self._task_queue: queue.Queue[int] = queue.Queue()  # 存放 DownloadTask.pk
+        # 两级优先级队列（0.11.0 需求 2）：对外仍以 pk 为元素，内部按
+        # (-priority, 入队序号, pk) 排序。所有入队点必须走 _enqueue 封装，
+        # 以便同步维护「pk → 最新入队序号」映射（惰性失效依据）
+        self._task_queue = _PriorityTaskQueue()
+        # pk → 该 pk 最近一次入队序号。出堆时若条目的序号小于此值，说明同一
+        # pk 有更新的条目（置顶/取消置顶/继续/限额挂起重入队），旧条目丢弃。
+        # 缺此映射时，取消置顶会让残留的旧高优先级条目立刻执行，与
+        # 「取消优先即放弃优先权」语义直接矛盾。
+        self._seq_by_pk: dict[int, int] = {}
+        self._seq_lock = threading.Lock()
         self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._scheduler = BackgroundScheduler()
@@ -416,7 +513,16 @@ class TaskManager:
         # pk -> 中止原因（"pause" / "delete"）。刻意按 pk 逐一登记，而不是只记
         # 一个"当前任务"：worker 在「原子认领数据库状态」与「进入传输循环」之间
         # 存在一个窗口，只按"当前任务"比对会把落在窗口内的暂停/删除请求丢掉。
-        self._abort: dict[int, str] = {}
+        # 中止登记（供下载循环做成员判定 + worker 收尾）：pk -> 登记载荷 dict。
+        # 载荷携带任务身份（song_id/platform/created_at），消费时按 R1-2
+        # 三分支判定，防 SQLite 复用 rowid 时误伤复用同一 pk 的新任务。
+        self._abort: dict[int, dict] = {}
+        # 待清理登记（供独立清理执行点回收 .part）：pk -> 登记载荷 dict。
+        # 与 _abort **物理独立**（R1-3）：worker 侧存在多处无条件清理中止登记
+        # 的既有路径，若两类共用同一结构，worker 会抢消费待清理登记，清理
+        # 执行点从此看不到它，.part 无人回收。
+        self._pending_cleanup: dict[int, dict] = {}
+        self._cleanup_thread: threading.Thread | None = None
         self._pause_all = False
         # ------------------------------------------------------------------
         # 歌单同步互斥（P4）：按 (platform, playlist_id) 各一把锁
@@ -437,6 +543,48 @@ class TaskManager:
         self._apple_manager = apple_manager
 
     # ------------------------------------------------------------------
+    # 统一入队封装（0.11.0 需求 2）
+    # ------------------------------------------------------------------
+    # 全仓 10 处入队点必须全部走这里，禁止散点 put：只有在此同步更新
+    # 「pk → 最新入队序号」映射，惰性失效才能拦住「任务仍 pending 但旧条目
+    # 优先级已过期」的重复条目（状态守门只能拦住已完成/已认领型重复条目）。
+    def _enqueue(self, pk: int, priority: int | None = None) -> None:
+        """入队单个 pk（priority 为 None 时按数据库当前值，默认 0）
+
+        先取优先级再入队：调用方刚写完 priority 时能读到最新值；
+        读库失败（行已删）按 0 入队，由 worker 的状态守门丢弃。
+        """
+        if priority is None:
+            priority = self._task_priority(pk)
+        seq = self._task_queue.put(pk, priority)
+        with self._seq_lock:
+            self._seq_by_pk[int(pk)] = seq
+
+    def _task_priority(self, pk: int) -> int:
+        """读任务行的持久化优先级（读不到按 0）"""
+        try:
+            task = models.get_task(pk)
+        except Exception:
+            logger.exception("读取任务 %s 优先级失败，按普通优先级入队", pk)
+            return 0
+        return _to_priority(getattr(task, "priority", 0) if task else 0)
+
+    def _drop_seq_mapping(self, pk: int) -> None:
+        """移除「pk → 最新入队序号」映射（任务终态 / 被删除时调用）
+
+        不移除会让映射随历史任务数无限增长（R2-11）。移除时机与终态写入 /
+        删行在同一路径上，不引入额外查询。
+        """
+        with self._seq_lock:
+            self._seq_by_pk.pop(int(pk), None)
+
+    def _is_stale_entry(self, seq: int, pk: int) -> bool:
+        """出堆条目是否已过期（同 pk 有更新的入队序号）"""
+        with self._seq_lock:
+            latest = self._seq_by_pk.get(int(pk))
+        return latest is not None and seq < latest
+
+    # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -451,6 +599,11 @@ class TaskManager:
 
         self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True, name="download-worker")
         self._worker_thread.start()
+        # 独立清理执行点（R1-5）：.part 回收不依赖下载 worker，
+        # 否则「worker 被卡住」场景下清理也会一起卡住
+        self._cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True,
+                                                name="task-cleanup")
+        self._cleanup_thread.start()
 
         self._scheduler.start()
         self._refresh_schedule()
@@ -465,12 +618,15 @@ class TaskManager:
         """
         with self._control_lock:
             self._abort.clear()
+            # 待清理登记同为进程内状态：进程启动时整体重置（R1-4 的第三条
+            # 清理路径），避免上一轮进程遗留的登记在本轮误删文件
+            self._pending_cleanup.clear()
             self._pause_all = False
 
     def _recover_tasks(self) -> None:
         """启动时重建下载队列
 
-        队列是进程内 queue.Queue，进程重启不会自动恢复。若不在此重建，
+        队列是进程内对象（0.11.0 起为两级优先级队列），进程重启不会自动恢复。若不在此重建，
         上次退出时残留在库里的 pending/downloading 任务将永远不被处理
         （前端一直显示"等待中"）。
 
@@ -483,8 +639,12 @@ class TaskManager:
         # 同一写事务内完成，updated_at 由 update_tasks_where 自动补
         pks, reset = models.recover_runnable_tasks(
             exclude_platforms=(APPLE_PLATFORM,))
+        # 恢复顺序由 models 保证（priority DESC + created_at + pk），
+        # 此处按该顺序逐个入队，序号映射随 _enqueue 一并重建。
+        # 优先级一次批量取回（逐首读库会让启动恢复多出 N 次建连）
+        prio_map = models.get_task_priorities(pks) if pks else {}
         for pk in pks:
-            self._task_queue.put(pk)
+            self._enqueue(pk, prio_map.get(int(pk), 0))
         if pks:
             logger.info(
                 "启动恢复：重新入队 %d 个任务（其中 %d 个中断任务回退为 pending；"
@@ -607,8 +767,17 @@ class TaskManager:
                 raise RuntimeError("Apple Music 服务未初始化")
             ext = str(getattr(pl, "external_id", "") or "") or str(getattr(pl, "id", "") or "")
             sf = str(Setting.get("apple_storefront", "") or "").strip().lower() or None
-            return ApplePlaylistAdapter(self._apple_manager.client(), ext,
-                                        storefront=sf)
+            client = self._apple_manager.client()
+            # 媒体库歌单（p. 前缀）与目录歌单（pl.）走两套适配器（R3-5）：
+            # 前者读桥接侧媒体库缓存，后者读目录接口，不可互相复用
+            if is_library_playlist_id(ext):
+                return AppleLibraryPlaylistAdapter(
+                    client, ext,
+                    name=str(getattr(pl, "name", "") or ""),
+                    catalog_ref=str(getattr(pl, "catalog_ref", "") or ""),
+                    playlist_kind=str(getattr(pl, "type", "") or "own"),
+                )
+            return ApplePlaylistAdapter(client, ext, storefront=sf)
         aid = getattr(pl, "account_id", None) if pl else None
         if aid:
             acc = models.get_account(aid)
@@ -856,7 +1025,9 @@ class TaskManager:
                                   "artists": task.artists, "playlist_id": task.playlist_id,
                                   "playlist_name": task.playlist_name})
                     else:
-                        self._task_queue.put(pk)
+                        # 歌单同步产生的新任务优先级恒为 0（R2-10）；显式传 0
+                        # 避免逐首读库（200 首会多 200 次建连，破坏 T23 建连基线）
+                        self._enqueue(pk, 0)
 
         logger.info("歌单 [%s] 新增 %d 首到下载队列（排除 %d 首，曾失败跳过 %d 首）",
                     pl_name, len(pending_tasks), excluded_count, failed_skipped)
@@ -1060,7 +1231,7 @@ class TaskManager:
                         skipped += 1
                         continue
                     new_pk = models.insert_task(conn, task)
-                self._task_queue.put(new_pk)
+                self._enqueue(new_pk)
             enqueued += 1
 
         logger.info(
@@ -1133,7 +1304,7 @@ class TaskManager:
                         skipped += 1
                         continue
                     new_pk = models.insert_task(conn, task)
-                self._task_queue.put(new_pk)
+                self._enqueue(new_pk)
             enqueued += 1
 
         logger.info(
@@ -1259,7 +1430,7 @@ class TaskManager:
                 if models.find_active_task(song_id, platform, conn=conn):
                     return False
                 new_pk = models.insert_task(conn, task)
-            self._task_queue.put(new_pk)
+            self._enqueue(new_pk)
         logger.info("单首下载入队: %s - %s (id=%s)", artists, name, song_id)
         return True
 
@@ -1351,7 +1522,7 @@ class TaskManager:
                     else:
                         logger.error("Apple 重试任务 %s 无法提交：AppleManager 未初始化", new_pk)
                 else:
-                    self._task_queue.put(new_pk)
+                    self._enqueue(new_pk)
             count += 1
 
         logger.info("重试 %d 首失败歌曲", count)
@@ -1423,6 +1594,9 @@ class TaskManager:
                         models.delete_task(conn, pk)
                         if plat == APPLE_PLATFORM:
                             models.delete_apple_job(conn, pk)
+                    # 旧行已删除：移除其序号映射条目（R2-11）
+                    for pk in group_pks:
+                        self._drop_seq_mapping(pk)
                     # 一律删除 songs 行：清除「已下载」去重依据，并使重下成功后
                     # downloaded_at 为当前时间（从而计入本月额度）
                     models.delete_song(conn, sid, plat)
@@ -1445,7 +1619,7 @@ class TaskManager:
                     else:
                         logger.error("Apple 重下任务 %s 无法提交：AppleManager 未初始化", new_pk)
                 else:
-                    self._task_queue.put(new_pk)
+                    self._enqueue(new_pk)
             enqueued += 1
 
         logger.info("重新下载 %d 首（跳过在途记录 %d 条，记录不存在 %d 条）",
@@ -1460,13 +1634,22 @@ class TaskManager:
         logger.info("下载工作线程已启动")
         while not self._stop_event.is_set():
             try:
-                pk = self._task_queue.get(timeout=1)
+                seq, pk = self._task_queue.get_entry(timeout=1)
             except queue.Empty:
                 continue
             # 阶段默认值：_process_task 内会按边界改写；异常发生在阶段更新
             # 之前时按 internal 归因，避免沿用上一个任务的阶段（B19）
             self._cur_stage = "internal"
             try:
+                # 惰性失效校验（0.11.0 R2-2）：同一 pk 在队列中可能存在多个
+                # 条目（置顶 / 取消置顶 / 「继续」重入队 / 限额挂起重入队）。
+                # 条目序号小于该 pk 的最新序号 ⇒ 该条目已被取代，直接丢弃。
+                # 位置硬约束：必须在本 try 块内，task_done() 在 finally 中调用；
+                # 写在 try 之外会漏调 task_done()，破坏 get/task_done 配对语义。
+                # 丢弃时不产生任何副作用：不处理任务、不碰两类登记、不写库。
+                if self._is_stale_entry(seq, pk):
+                    logger.debug("丢弃过期队列条目: pk=%s seq=%s", pk, seq)
+                    continue
                 self._process_task(pk)
             except DownloadAborted:
                 # 用户主动中止（暂停/删除）：正常控制流，不得改写任务状态。
@@ -1490,31 +1673,125 @@ class TaskManager:
     # ------------------------------------------------------------------
     # 用户任务控制：暂停 / 继续 / 删除
     # ------------------------------------------------------------------
-    def _mark_abort(self, pk: int, reason: str) -> None:
-        """登记中止原因（"pause" / "delete"）
+    def _register_payload(self, pk: int, reason: str, origin_status: str,
+                          part_path: Path | None = None) -> dict:
+        """构造登记载荷（R1-2）：reason + 任务身份 + 来源状态 + 兜底重建字段
+
+        身份三元组（song_id / platform / created_at）用于消费时区分「同一任务」
+        与「复用同一 rowid 的新任务」；created_at 取任务行创建时间，不取当前时间。
+        任务行已不存在时身份字段留空串/None——按 R1-2 三分支，「行不存在」
+        本身即「登记有效」的常态分支（删除流程先删行、事后消费）。
+        """
+        task = None
+        try:
+            task = models.get_task(pk)
+        except Exception:
+            logger.exception("构造登记载荷时读取任务 %s 失败", pk)
+        return {
+            "reason": reason,
+            "song_id": str(getattr(task, "song_id", "") or "") if task else "",
+            "platform": str(getattr(task, "platform", "") or "") if task else "",
+            "created_at": getattr(task, "created_at", None) if task else None,
+            "origin_status": origin_status,
+            "artists": str(getattr(task, "artists", "") or "") if task else "",
+            "song_name": str(getattr(task, "song_name", "") or "") if task else "",
+            "part_path": part_path,
+        }
+
+    def _mark_abort(self, pk: int, reason: str, origin_status: str = "downloading") -> None:
+        """登记中止原因（"pause" / "delete"），携带任务身份与来源状态（R1-2）
 
         登记的生命周期约束（新增登记路径必须满足其中一条，否则 _abort
         注册表会泄漏；pk 被 SQLite rowid 复用时可能误中止新任务）：
-        ① 任务即将被下载循环消费（status=downloading）：由 _process_task 的
+        ① 任务即将被下载循环消费（origin_status=downloading）：由 _process_task 的
            try/finally 统一清理；
-        ② 任务不会进入传输循环（status=pending/paused）：登记方必须保证存在
-           匹配的 _clear_abort（现状：_process_task 状态守门两处已显式清理）。
-        当前仅 pause_task / pause_all / delete_task(downloading) 三处登记，
-        均满足上述之一；非这两类生命周期必须同时注册清理。
+        ② 任务不会进入传输循环（origin_status=pending/paused）：登记方必须保证
+           存在匹配的清理（现状：_process_task 状态守门两处已显式清理）。
         """
+        payload = self._register_payload(pk, reason, origin_status)
         with self._control_lock:
-            self._abort[pk] = reason
+            self._abort[pk] = payload
 
     def _clear_abort(self, pk: int) -> None:
+        """清除中止登记（**只作用于 _abort**，绝不触及 _pending_cleanup）
+
+        R1-3 硬约束：worker 侧有 7 处无条件调用本方法，若它也清理待清理登记，
+        清理执行点将永远看不到该登记，.part 无人回收。
+        """
         with self._control_lock:
             self._abort.pop(pk, None)
+
+    def _abort_payload(self, pk: int) -> dict | None:
+        """读中止登记载荷（不消费）；无登记返回 None"""
+        with self._control_lock:
+            return self._abort.get(pk)
+
+    def _abort_reason(self, pk: int) -> str:
+        """读中止登记的原因（不消费）；无登记返回空串
+
+        载荷自 0.11.0 起为 dict（含 reason + 任务身份），既有调用点原先直接
+        与字符串比较（``== "delete"``）会永远为假，必须统一经本方法读取。
+        """
+        with self._control_lock:
+            payload = self._abort.get(pk)
+        if not payload:
+            return ""
+        return str(payload.get("reason") or "")
+
+    def _register_cleanup(self, pk: int, reason: str, origin_status: str,
+                          part_path: Path | None = None) -> None:
+        """写入待清理登记（独立结构，R1-3）"""
+        payload = self._register_payload(pk, reason, origin_status, part_path)
+        with self._control_lock:
+            self._pending_cleanup[pk] = payload
+
+    def _clear_cleanup(self, pk: int) -> None:
+        """清除待清理登记（**只作用于 _pending_cleanup**）
+
+        用于「用户撤销删除意图」的场景（继续 / 重新入队）：此时残留的待清理
+        登记已无意义，留着会在任务终态后被清理点消费（虽只删 .part 不碰成品，
+        但会让登记表随历史任务增长）。
+        """
+        with self._control_lock:
+            self._pending_cleanup.pop(pk, None)
+
+    def _identity_matches(self, payload: dict, task) -> bool:
+        """登记身份与当前任务行是否匹配（R1-2 三分支的「行存在」两分支）
+
+        - 行不存在（task 为 None）：调用方按「有效」处理，不进本函数
+        - song_id + platform + created_at 全等 → 匹配
+        - 其余 → 不匹配（rowid 被新任务复用），登记作废
+        """
+        if task is None:
+            return False
+        if str(getattr(task, "song_id", "") or "") != str(payload.get("song_id") or ""):
+            return False
+        if str(getattr(task, "platform", "") or "") != str(payload.get("platform") or ""):
+            return False
+        return getattr(task, "created_at", None) == payload.get("created_at")
+
+    def _take_abort(self, task_pk: int, default_reason: str = "pause") -> dict:
+        """取出中止登记（消费即移除，单次消费）并返回载荷
+
+        缺失时合成一个仅含 reason 的最小载荷（兼容既有调用方）。**必须先取
+        reason 再决定分支**：现有实现曾先 pop 再判断，reason 丢失后 pause 分支
+        的精确 .part 路径无法写入待清理登记（R1-6 写入顺序硬约束）。
+        """
+        with self._control_lock:
+            payload = self._abort.pop(task_pk, None)
+        if payload is None:
+            return {"reason": default_reason, "origin_status": "downloading",
+                    "song_id": "", "platform": "", "created_at": None,
+                    "artists": "", "song_name": "", "part_path": None}
+        return payload
 
     def _consume_abort(self, task_pk: int, cleanup_path: Path | None = None,
                        default_reason: str = "pause") -> None:
         """消费中止登记并做收尾
 
         - delete：删除残留文件（.part 或本次任务产出的成品），避免孤儿文件
-        - pause ：保留残留文件，供后续 Range 断点续传
+        - pause ：保留残留文件，供后续 Range 断点续传；**并把精确 .part 路径
+          写入待清理登记**（R1-6 优先路径），使「暂停后删除」能精确回收
         两种情况都**不改任务状态**：暂停状态由控制接口写入，删除则由接口删行。
 
         Args:
@@ -1523,7 +1800,9 @@ class TaskManager:
             default_reason: 登记缺失时假定的原因。任务行已消失（被删除）时
                 调用方应传 "delete"，否则会按 pause 语义保留下一个孤儿文件
         """
-        reason = self._abort.pop(task_pk, default_reason)
+        # 顺序硬约束（R1-6）：先取载荷（含 reason）再分支；pop 后 reason 已丢失
+        payload = self._take_abort(task_pk, default_reason)
+        reason = payload.get("reason") or default_reason
         if reason == "delete" and cleanup_path is not None:
             try:
                 cleanup_path.unlink(missing_ok=True)
@@ -1531,7 +1810,150 @@ class TaskManager:
             except OSError as e:
                 logger.warning("删除任务：清理文件失败 %s: %s", cleanup_path, e)
         elif reason == "pause":
-            logger.info("任务已暂停：保留断点文件，等待续传 pk=%s", task_pk)
+            # 暂停：保留断点文件，并把精确路径转存到待清理登记，供后续
+            # 「删除该已暂停任务」时精确回收（避免兜底重建在权威歌名场景失效）。
+            # origin_status 必须是 paused：清理执行点只消费 paused/pending 来源，
+            # 且该登记在任务行仍为 paused 期间**不会被真正执行**（见 _cleanup_one
+            # 的「行仍在途则保留」规则），因此不会破坏暂停语义。
+            if cleanup_path is not None:
+                self._register_cleanup(task_pk, "delete", "paused", cleanup_path)
+                logger.info("任务已暂停：保留断点文件并登记待清理路径 pk=%s path=%s",
+                            task_pk, cleanup_path)
+            else:
+                logger.info("任务已暂停：保留断点文件，等待续传 pk=%s", task_pk)
+
+    # ------------------------------------------------------------------
+    # 待清理登记：独立清理执行点（R1-5 / R1-6）
+    # ------------------------------------------------------------------
+    def _cleanup_loop(self) -> None:
+        """独立清理线程：低频轮询待清理登记并回收 .part
+
+        职责独立于下载 worker（R1-5）：需求 1 的核心场景正是「worker 被卡住」，
+        把回收挂在 worker 上等于把清理也卡住。仅消费 origin_status ∈
+        {paused, pending}（R1-3 消费方划分）；downloading 来源只能由 worker 收尾。
+        """
+        logger.info("任务清理线程已启动")
+        while not self._stop_event.is_set():
+            try:
+                self._run_cleanup_once()
+            except Exception:
+                logger.exception("清理待清理登记时出错")
+            self._stop_event.wait(_CLEANUP_INTERVAL_SECONDS)
+
+    def _run_cleanup_once(self) -> int:
+        """执行一轮清理，返回处理条数（测试可直接调用）"""
+        with self._control_lock:
+            pending = list(self._pending_cleanup.items())
+        handled = 0
+        for pk, payload in pending:
+            # R1-3：清理执行点不得消费 origin_status=downloading 的登记。
+            # 若提前消费，下载循环的成员判定会立刻转 False，传输不被中止、
+            # 文件继续下完——删除语义退化为「删了行但没停传输」。
+            if payload.get("origin_status") not in ("paused", "pending"):
+                continue
+            with self._control_lock:
+                # 单次消费：先移除再处理，避免与 worker 并发重复处理
+                if self._pending_cleanup.pop(pk, None) is None:
+                    continue
+            try:
+                self._cleanup_one(pk, payload)
+            except Exception:
+                logger.exception("清理任务 %s 的残留文件时出错", pk)
+            # 待清理登记被消费即意味着删除意图已落地：同 pk 的中止登记
+            # （delete_task 在 paused/pending 分支会覆盖写入，供仍在传输的
+            # 循环立刻中止）此时已无消费方，必须一并清除，否则会误伤复用
+            # 同一 rowid 的新任务（R1-4 的「无泄漏」要求）
+            self._clear_abort(pk)
+            handled += 1
+        return handled
+
+    def _cleanup_one(self, pk: int, payload: dict) -> None:
+        """回收单个登记的残留文件（R1-2 三分支身份校验 + R1-6 路径定位）"""
+        try:
+            task = models.get_task(pk)
+        except Exception:
+            logger.exception("清理任务 %s 时读取任务行失败", pk)
+            return
+        # 三分支（R1-2）：行不存在 = 登记有效（删除流程常态）；行存在且身份
+        # 匹配 = 有效；行存在但身份不匹配 = 作废丢弃且不中止任何任务
+        if task is not None and not self._identity_matches(payload, task):
+            logger.info("清理登记作废：pk=%s 已被新任务复用（身份不匹配）", pk)
+            return
+        # 行仍存在且身份匹配：该任务尚未被删除（暂停收尾写入的精确路径登记
+        # 就属于这种情形）。此时**不得删文件**，否则会把暂停任务的断点删掉；
+        # 登记保留在原地，等 delete_task 真正删行后由下一轮清理回收。
+        if task is not None:
+            with self._control_lock:
+                # 回填（_run_cleanup_once 已 pop，此处放回等待删除后消费）
+                if pk not in self._pending_cleanup:
+                    self._pending_cleanup[pk] = payload
+            logger.debug("保留待清理登记：pk=%s 任务仍为 %s", pk, task.status)
+            return
+
+        # 优先精确路径（R1-6）
+        part_path = payload.get("part_path")
+        if part_path is not None:
+            try:
+                Path(part_path).unlink(missing_ok=True)
+                logger.info("清理已暂停任务的断点文件: %s", part_path)
+            except OSError as e:
+                logger.warning("清理断点文件失败 %s: %s", part_path, e)
+            return
+
+        # 兜底重建（R1-6）：无精确路径登记时（进程重启后的已暂停任务等）
+        sid = str(payload.get("song_id") or "")
+        platform = str(payload.get("platform") or "")
+        if not sid or not platform:
+            return
+        # 安全条件：该 (song_id, platform) 当前存在其他在途任务时跳过，
+        # 避免误删其他任务的断点
+        try:
+            if models.find_active_task(sid, platform) is not None:
+                logger.info("跳过兜底清理：歌曲 %s（%s）仍有在途任务", sid, platform)
+                return
+        except Exception:
+            logger.exception("兜底清理前查询在途任务失败: %s/%s", sid, platform)
+            return
+        for candidate in self._rebuilt_part_candidates(payload):
+            try:
+                candidate.unlink(missing_ok=True)
+                logger.info("清理断点文件（兜底重建）: %s", candidate)
+            except OSError as e:
+                logger.warning("清理断点文件失败 %s: %s", candidate, e)
+
+    def _rebuilt_part_candidates(self, payload: dict) -> list[Path]:
+        """按 R1-6 兜底规则重建 .part 候选路径
+
+        - 目录 = 输出目录 / 清洗后的主歌手名（artists 按 / 与 、拆分首段，
+          空值回退「群星」）
+        - 文件主干 = 清洗后的「全部歌手 - 歌名」，覆盖带专辑后缀的变体
+        - 扩展名不可知 ⇒ 匹配该目录下所有「以该主干开头且以 .part 结尾」的文件
+        """
+        artists = str(payload.get("artists") or "")
+        song_name = str(payload.get("song_name") or "")
+        try:
+            output_dir = Setting.get("output_dir", "downloads")
+        except Exception:
+            output_dir = "downloads"
+        base = Path(output_dir)
+        if not base.is_absolute():
+            base = _ROOT / output_dir
+        primary = re.split(r"[/、]", artists)[0].strip() if artists.strip() else ""
+        primary = sanitize_filename(primary) if primary else "群星"
+        folder = base / primary
+        if not folder.is_dir():
+            return []
+        stem = f"{sanitize_filename(artists or '未知歌手')} - {sanitize_filename(song_name or '未知歌曲')}"
+        out: list[Path] = []
+        try:
+            for child in folder.iterdir():
+                if not child.is_file():
+                    continue
+                if child.name.startswith(stem) and child.name.endswith(".part"):
+                    out.append(child)
+        except OSError as e:
+            logger.warning("枚举候选断点文件失败 %s: %s", folder, e)
+        return out
 
     def _download_abort_check(self, task_pk: int):
         """构造传给 Downloader 的中止检查回调
@@ -1689,7 +2111,8 @@ class TaskManager:
         # 仅在循环内未留下中止登记（即"行已被删除"）时才作为收尾依据
         default_reason = "pause"
         while time.time() < deadline and not self._stop_event.is_set():
-            if self._abort.get(task_pk):
+            # 登记载荷自 0.11.0 起为 dict：非空即「有中止意图」，语义不变
+            if self._abort_reason(task_pk):
                 aborted = True
                 break
             # 任务行被删除：删除路径不留中止登记，只能靠回查主键发现。
@@ -1721,7 +2144,7 @@ class TaskManager:
             with db_conn(write=True) as conn:
                 models.update_task(conn, task_pk, error_msg="")
         # 等待结束后把任务重新放回队列
-        self._task_queue.put(task_pk)
+        self._enqueue(task_pk)
 
     def _download_with_account(
         self,
@@ -1770,9 +2193,12 @@ class TaskManager:
         # 阶段 2/4：取流
         self._cur_stage = "fetch"
         if quality_fallback:
-            url_info, actual_level = client.get_song_url_with_fallback(str(sid), level)
+            # abort_check 透传（窗口 1）：逐档之间检查，命中即抛 DownloadAborted
+            url_info, actual_level = client.get_song_url_with_fallback(
+                str(sid), level, abort_check=abort_check)
         else:
-            url_info_list = client.get_song_urls([str(sid)], level=level)
+            url_info_list = client.get_song_urls([str(sid)], level=level,
+                                                 abort_check=abort_check)
             url_info = url_info_list[0] if url_info_list else {}
             actual_level = level
         url = url_info.get("url")
@@ -1822,7 +2248,8 @@ class TaskManager:
         # 获取歌曲详情与歌词（空结果瞬时重试兜底）
         # 阶段 3/4：元数据
         self._cur_stage = "meta"
-        meta, lyric, tlyric = _fetch_meta_with_retry(client, str(sid), write_lyric)
+        meta, lyric, tlyric = _fetch_meta_with_retry(client, str(sid), write_lyric,
+                                                     abort_check=abort_check)
         cover_url = meta.get("cover_url", "")
         album_name = meta.get("album", "")
         duration_ms = meta.get("duration_ms", 0)
@@ -1976,6 +2403,9 @@ class TaskManager:
                     },
                     write_lyric=write_lyric,
                     write_meta=write_meta,
+                    # 封面下载可放弃（窗口 6）：命中中止抛 DownloadAborted，
+                    # 由下方 except DownloadAborted 收尾，不计为标签写入失败
+                    abort_check=abort_check,
                 )
             except Exception:
                 ok = False
@@ -1995,7 +2425,9 @@ class TaskManager:
             # 放在同一事务内把窗口从"秒级"压到"毫秒级"（残余 TOCTOU 见方案 B11）
             gone = conn.execute("SELECT 1 FROM download_tasks WHERE pk = ?",
                                 (task_pk,)).fetchone() is None
-            if gone or self._abort.get(task_pk) == "delete":
+            # 登记载荷自 0.11.0 起为 dict（含 reason 与任务身份），不能再与
+            # 字符串比较；取值统一经 _abort_reason 读取
+            if gone or self._abort_reason(task_pk) == "delete":
                 # gone=True 说明任务行已消失（删除已提交），此时本次产出的文件
                 # 必然是孤儿，default_reason 传 delete 才能把它清掉
                 self._consume_abort(task_pk, path if produced else None,
@@ -2037,6 +2469,8 @@ class TaskManager:
             if cur_name != sname:
                 task_fields["song_name"] = sname
             models.update_task(conn, task_pk, **task_fields)
+        # 任务进入终态：移除序号映射条目（R2-11，避免映射随历史任务数增长）
+        self._drop_seq_mapping(task_pk)
         logger.info("任务完成: %s - %s (账号: %s)", artists, sname, account.name)
 
     def _mark_failed(
@@ -2101,6 +2535,8 @@ class TaskManager:
             if cur is not None:
                 models.update_task(conn, task_pk, status="failed",
                                    error_msg=reason, account_id=account_id)
+        # 任务进入终态：移除序号映射条目（R2-11）
+        self._drop_seq_mapping(task_pk)
         logger.warning("任务失败: %s - %s (%s)", artists, name, reason)
 
     def _mark_failed_by_pk(self, task_pk: int, reason: str) -> None:
@@ -2120,12 +2556,12 @@ class TaskManager:
 
         返回值 (是否成功, 面向用户的提示)。
         对"等待中"的任务只能在队列里保留 pk、等 worker 认领时跳过
-        （queue.Queue 无删除指定元素的能力）；对"下载中"的任务则靠
+        （内存队列无删除指定元素的能力）；对"下载中"的任务则靠
         _abort 登记让下载循环在下一个分块退出。
         """
         # 必须先登记再去改库：worker 并发认领时，若先改库后登记，
         # 认领后的分块循环可能抢在登记之前完成首次判断而漏掉中止
-        self._mark_abort(pk, "pause")
+        self._mark_abort(pk, "pause", origin_status="downloading")
         task = models.get_task(pk)
         if not task:
             self._clear_abort(pk)
@@ -2167,6 +2603,9 @@ class TaskManager:
         # 顺序要求：必须先清中止标记再入队，否则 worker 立即取到任务时
         # 仍会看到残留标记而再次中止
         self._clear_abort(pk)
+        # 继续 = 撤销删除意图：清掉暂停时写入的待清理登记，避免其在任务
+        # 终态后被清理点消费、并让登记表随历史任务增长
+        self._clear_cleanup(pk)
         with self._control_lock:
             self._pause_all = False
         if (task.platform or "") == APPLE_PLATFORM:
@@ -2179,15 +2618,99 @@ class TaskManager:
                 logger.error("Apple 任务 %s 继续失败：AppleManager 未初始化", pk)
             logger.info("任务已继续: pk=%s", pk)
             return True, "已继续"
-        self._task_queue.put(pk)
-        logger.info("任务已继续: pk=%s", pk)
+        # 按当前优先级入队（R2-10）：「继续」已置顶任务时仍保持优先档
+        self._enqueue(pk)
+        logger.info("任务已继续: pk=%s (priority=%s)", pk, self._task_priority(pk))
         return True, "已继续"
 
-    def delete_task(self, pk: int) -> tuple[bool, str]:
-        """删除单个任务
+    def prioritize_task(self, pk: int) -> tuple[bool, str]:
+        """置顶任务（立即开始下载 = 置顶插队，不抢占，R2-4/R2-5/R2-8）
 
-        正在下载的任务会被中止，其残留 .part 由 worker 收尾清理；
-        接口本身不等 worker 结束（避免 HTTP 请求被长时间阻塞）。
+        条件（R2-5，任一不满足则拒绝且不产生副作用）：
+        - 任务状态为 ``pending``（downloading 置顶无意义；paused 需先「继续」）
+        - 平台非 Apple Music（Apple 任务不经下载队列）
+
+        幂等（R2-8）：已处于优先级的任务重复置顶返回成功，但**不重新入队、
+        不更新序号映射**——否则会把该任务排到已置顶组的队尾，破坏「先置顶者
+        先执行」。全局暂停态下仅改优先级并持久化，不解除全局暂停（R2-10）。
+        """
+        task = models.get_task(pk)
+        if not task:
+            return False, "任务不存在"
+        if (task.platform or "") == APPLE_PLATFORM:
+            return False, "Apple Music 任务不支持插队"
+        if task.status != "pending":
+            if task.status == "paused":
+                return False, "已暂停的任务请先「继续」再置顶"
+            if task.status == "downloading":
+                return False, "任务正在下载中，无需置顶"
+            return False, f"任务当前状态（{task.status}）不可置顶"
+        if _to_priority(getattr(task, "priority", 0)) == 1:
+            # 幂等：已在优先队列，不重入队（保持「先置顶者先执行」）
+            return True, "该任务已在优先队列"
+        with db_conn(write=True) as conn:
+            models.update_task(conn, pk, priority=1)
+        # 重新入队以进入优先档（惰性失效会让旧的普通档条目在出堆时被丢弃）
+        self._enqueue(pk, 1)
+        logger.info("任务已置顶: pk=%s", pk)
+        return True, "已置顶，将在当前任务结束后优先下载"
+
+    def unprioritize_task(self, pk: int) -> tuple[bool, str]:
+        """取消置顶（回到队尾，R2-7）
+
+        优先级归零并**重新入队**，序号取当前最大值即排到普通队列尾部。
+        堆中残留的旧高优先级条目由惰性失效丢弃。
+        刻意不按 created_at 归位——内存队列无法按时间戳插入中间位置。
+        """
+        task = models.get_task(pk)
+        if not task:
+            return False, "任务不存在"
+        if (task.platform or "") == APPLE_PLATFORM:
+            return False, "Apple Music 任务不支持插队"
+        if _to_priority(getattr(task, "priority", 0)) == 0:
+            return True, "该任务未置顶"
+        with db_conn(write=True) as conn:
+            models.update_task(conn, pk, priority=0)
+        if task.status == "pending":
+            # 仅 pending 需重新入队到队尾；paused 的优先级保留，
+            # 「继续」时按当前优先级入队（R2-10）
+            self._enqueue(pk, 0)
+        logger.info("任务已取消置顶: pk=%s", pk)
+        return True, "已取消置顶，任务回到队列尾部"
+
+    def prioritize_tasks(self, pks: list[int]) -> dict:
+        """批量置顶（R2-9）：语义与既有批量操作一致——超限截断而非整批拒绝
+
+        Returns: {"ok": 成功数, "skipped": 跳过数, "details": [{pk, msg}]}
+        """
+        ok = 0
+        skipped = 0
+        details: list[dict] = []
+        for pk in pks:
+            done, msg = self.prioritize_task(pk)
+            if done:
+                ok += 1
+            else:
+                skipped += 1
+                if len(details) < 20:
+                    details.append({"pk": pk, "msg": msg})
+        logger.info("批量置顶：成功 %d，跳过 %d", ok, skipped)
+        return {"ok": ok, "skipped": skipped, "details": details}
+
+    def delete_task(self, pk: int) -> tuple[bool, str]:
+        """删除单个任务（三种在途状态统一生效，R1-1）
+
+        语义（0.11.0 修正）：
+        - `downloading`：登记中止（worker 走 DownloadAborted 分支拿到真实
+          .part 路径后清理）
+        - `paused` / `pending`：任务不会进入传输循环，worker 永远消费不到
+          中止登记；改为登记**待清理**（由独立清理执行点回收 .part）
+        - 不再对 `paused` / `pending` 执行「清除中止登记」：原实现会在
+          「暂停全部后立即删除」时抹掉尚未被 worker 消费的暂停标记，
+          导致卡住的任务继续下载（R1-1 的核心缺陷）
+
+        任务行**立即删除并立即返回**；.part 回收由清理执行点负责，
+        不依赖下载 worker（R1-5）。
         """
         task = models.get_task(pk)
         if not task:
@@ -2196,23 +2719,55 @@ class TaskManager:
         if status not in ACTIVE_TASK_STATUSES:
             return False, f"任务已结束（{status}），无需删除"
         if (task.platform or "") == APPLE_PLATFORM:
-            # Apple 任务不登记 _abort（避免 rowid 复用误伤）；映射取消/清理 AMDL
+            # Apple 任务不登记两类登记（避免 rowid 复用误伤，R1-12）；
+            # 映射取消/清理 AMDL
             self._clear_abort(pk)
+            with self._control_lock:
+                self._pending_cleanup.pop(pk, None)
             if self._apple_manager is not None:
                 try:
                     self._apple_manager.delete_task(pk)
                 except Exception:
                     logger.exception("删除 Apple 任务 %s 时映射 AMDL 未完成", pk)
         elif status == "downloading":
-            # 登记删除原因：worker 中止后会删掉 .part（暂停则保留）
-            self._mark_abort(pk, "delete")
+            # 任务在传输循环中：必须由 worker 走 DownloadAborted 分支拿到
+            # 真实 part_path 并清理，清理执行点不得抢消费（R1-3）
+            self._mark_abort(pk, "delete", origin_status="downloading")
         else:
-            # 未在传输：清掉暂停时留下的登记，避免注册表泄漏
-            self._clear_abort(pk)
+            # paused / pending 分两种情形，必须区分（R1-1 核心修正）：
+            # R1-1：**不得无条件清除中止登记**。「状态为 paused」不等于「已不在
+            # 传输」——「暂停全部」刚登记的标记可能尚未被 worker 消费，此刻清除
+            # 会让下载循环的成员判定转 False，任务继续下完（这正是「暂停全部后
+            # 删除反而继续下载」缺陷的根因）。
+            prev = self._abort_payload(pk)
+            still_transferring = bool(prev and prev.get("origin_status") == "downloading")
+            if still_transferring:
+                # 仍在传输（pause_all 已登记 downloading 来源、worker 尚未消费）：
+                # 保留 downloading 来源并改原因为 delete，交由 worker 走
+                # DownloadAborted 拿到真实 part_path 后清理；**不写待清理登记**
+                # （否则清理执行点会抢消费并提前清掉中止登记，传输又不中止）
+                self._mark_abort(pk, "delete", origin_status="downloading")
+            else:
+                # 确实未在传输：登记待清理（携带 origin_status 供消费方划分），
+                # 若此前暂停已写入精确路径则沿用，否则清理执行点走兜底重建
+                part_path = self._existing_cleanup_path(pk)
+                self._register_cleanup(pk, "delete", origin_status=status,
+                                       part_path=part_path)
+                self._mark_abort(pk, "delete", origin_status=status)
         with db_conn(write=True) as conn:
             models.delete_task(conn, pk)
+        # 行已删除：移除序号映射条目（R2-11，避免映射随历史任务数增长）
+        self._drop_seq_mapping(pk)
         logger.info("任务已删除: pk=%s (原状态 %s)", pk, status)
         return True, "已删除任务"
+
+    def _existing_cleanup_path(self, pk: int) -> Path | None:
+        """取该 pk 已登记的精确 .part 路径（来自此前的暂停收尾）"""
+        with self._control_lock:
+            payload = self._pending_cleanup.get(pk)
+        if payload and payload.get("part_path") is not None:
+            return Path(payload["part_path"])
+        return None
 
     def pause_all(self) -> int:
         """暂停全部在途任务，返回受影响数量"""
@@ -2233,7 +2788,10 @@ class TaskManager:
             # 并发的 worker 可能正处于「认领状态 → 进入传输」的窗口内，
             # 此刻它尚未成为"当前任务"，只登记一个会漏掉它 —— 表现为
             # 界面显示已暂停、文件却仍在下载
-            self._mark_abort(t.pk, "pause")
+            # origin_status 取任务**登记时刻的真实状态**（R1-3 消费方划分依据）：
+            # downloading 来源由 worker 消费（任务确在传输循环内），
+            # pending 来源由清理执行点/状态守门清理（任务不会进入传输循环）
+            self._mark_abort(t.pk, "pause", origin_status=t.status)
         if pks:
             with db_conn(write=True) as conn:
                 models.update_tasks_where(conn, pks, status="paused")
@@ -2251,6 +2809,7 @@ class TaskManager:
                                           progress=0, error_msg="")
         for pk in pks:
             self._clear_abort(pk)
+            self._clear_cleanup(pk)   # 同上：继续即撤销删除意图
             t = models.get_task(pk)
             if t is not None and (t.platform or "") == APPLE_PLATFORM:
                 if self._apple_manager is not None:
@@ -2261,7 +2820,8 @@ class TaskManager:
                 else:
                     logger.error("Apple 任务 %s 继续失败：AppleManager 未初始化", pk)
                 continue
-            self._task_queue.put(pk)
+            # 复用上面已读到的任务行取优先级，避免 _enqueue 再查一次（N+1）
+            self._enqueue(pk, _to_priority(getattr(t, "priority", 0)))
         logger.info("已继续全部任务：%d 个", len(pks))
         return len(pks)
 

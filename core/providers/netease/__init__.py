@@ -59,18 +59,20 @@ class NeteaseProvider(MusicProvider):
     # ------------------------------------------------------------------
     # 窄接口方法（走 _transform 转换为统一结构）
     # ------------------------------------------------------------------
-    def get_song_urls(self, song_ids: list[str], level: str) -> list[dict]:
+    def get_song_urls(self, song_ids: list[str], level: str,
+                      abort_check=None) -> list[dict]:
         """批量获取歌曲下载链接（转换为 UrlInfo 列表）"""
         client = self._ensure_client()
         int_ids = [int(sid) for sid in song_ids]
-        raw_list = client.get_song_urls(int_ids, level=level)
+        raw_list = client.get_song_urls(int_ids, level=level,
+                                        abort_check=abort_check)
         return transform_song_urls(raw_list, song_ids)
 
-    def get_song_detail(self, song_ids: list[str]) -> list[dict]:
+    def get_song_detail(self, song_ids: list[str], abort_check=None) -> list[dict]:
         """获取歌曲详情（转换为 SongMeta 列表，并经 /album 补全音轨号/碟号/专辑歌手）"""
         client = self._ensure_client()
         int_ids = [int(sid) for sid in song_ids]
-        raw_list = client.get_song_detail(int_ids)
+        raw_list = client.get_song_detail(int_ids, abort_check=abort_check)
         metas = transform_song_detail(raw_list, song_ids)
         # /song/detail 无音轨号/碟号/专辑歌手，按专辑 ID 经 /album 补全
         # （client 层按专辑缓存，整专辑下载只调一次；失败静默留空）
@@ -84,10 +86,10 @@ class NeteaseProvider(MusicProvider):
                 meta["track_no"], meta["disc_no"] = track
         return metas
 
-    def get_lyric(self, song_id: str) -> dict:
+    def get_lyric(self, song_id: str, abort_check=None) -> dict:
         """获取歌词（直接返回，无需 transform）"""
         client = self._ensure_client()
-        return client.get_lyric(int(song_id))
+        return client.get_lyric(int(song_id), abort_check=abort_check)
 
     def is_vip_song(self, fee) -> bool:
         """判断歌曲是否 VIP"""

@@ -12,8 +12,10 @@ let _lastCountsKey = "";       // 上次任务计数快照（变化才重拉列�
 // ============================================================
 let _selected = new Map();
 
-// 在途状态：不可勾选（后端另有预检 + 锁内复检兜底）
-const NON_SELECTABLE_STATUSES = ["pending", "downloading", "paused"];
+// 在途状态（0.11.0 R1-9）：**已放开勾选**。下载历史页对在途记录不再硬阻断，
+// 删除会路由到任务删除语义（后端 _delete_song_record 先判本行是否为在途）。
+// 保留常量仅供「行级删除按钮」的文案与确认提示区分使用。
+const ACTIVE_STATUSES = ["pending", "downloading", "paused"];
 
 // 同步批量操作栏：计数文案、按钮可用态、「全选/取消全选」文案
 function updateBatchBar() {
@@ -71,6 +73,10 @@ function buildTaskItem(t) {
             <span class="text-truncate me-2">${escapeHtml(t.artists)} - ${escapeHtml(t.song_name)}</span>
             <span class="d-flex align-items-center gap-2 flex-shrink-0">
                 <span class="badge task-status"></span>
+                <button class="btn btn-sm btn-outline-warning task-priority" data-action="prioritize"
+                        title="优先下载（插队）">
+                    <i class="bi bi-arrow-up-circle"></i>
+                </button>
                 <button class="btn btn-sm btn-outline-secondary task-toggle" data-action="pause">
                     <i class="bi bi-pause-fill"></i> 暂停
                 </button>
@@ -97,9 +103,9 @@ const TASK_STATUS_META = {
 // 任务项动态字段的定点绘制：每类字段各自缓存上次值，值未变不写 DOM。
 // 高频轮询下 DOM 写入是主要成本，且 className 写入会让该子树样式失效、
 // 触发整页样式重算与布局
-function paintTaskStatus(el, status) {
+function paintTaskStatus(el, status, force) {
     const cache = el._ts || (el._ts = {});
-    if (cache.status === status) return;
+    if (!force && cache.status === status) return;
     const meta = TASK_STATUS_META[status] || { text: status, cls: "bg-secondary" };
     const badge = el.querySelector(".task-status");
     badge.className = `badge task-status ${meta.cls}`;
@@ -117,6 +123,24 @@ function paintTaskStatus(el, status) {
             : '<i class="bi bi-pause-fill"></i> 暂停';
         toggle.classList.toggle("btn-outline-success", paused);
         toggle.classList.toggle("btn-outline-secondary", !paused);
+    }
+
+    // 置顶按钮（0.11.0 §7.3）：pending 可点击；downloading/paused 置灰并说明原因。
+    // 已置顶时图标换实心、title 改为「取消优先下载」——与删除按钮一致的图标-only 风格
+    const prio = el.querySelector(".task-priority");
+    if (prio) {
+        const canPrioritize = status === "pending";
+        const prioritized = canPrioritize && !!el._prioritized;
+        prio.disabled = !canPrioritize;
+        prio.dataset.action = prioritized ? "unprioritize" : "prioritize";
+        prio.innerHTML = prioritized
+            ? '<i class="bi bi-arrow-up-circle-fill"></i>'
+            : '<i class="bi bi-arrow-up-circle"></i>';
+        prio.title = prioritized
+            ? "取消优先下载"
+            : (canPrioritize ? "优先下载（插队）"
+                             : (status === "downloading" ? "任务正在下载中，无需置顶"
+                                                         : "已暂停的任务请先「继续」再置顶"));
     }
     cache.status = status;
 }
@@ -142,6 +166,9 @@ function paintTaskError(el, msg) {
 
 // 更新任务项全部动态字段（状态 → 错误 → 进度，各自值未变即跳过）
 function updateTaskItem(el, t) {
+    // priority 需在 paintTaskStatus 之前写入：按钮形态由它决定
+    const newPrio = !!t.priority;
+    if (el._prioritized !== newPrio) el._prioritized = newPrio;
     paintTaskStatus(el, t.status);
     paintTaskError(el, t.error_msg);
     paintTaskProgress(el, t.progress || 0);
@@ -151,6 +178,14 @@ function updateTaskItem(el, t) {
 function setTaskItemBusy(el, busy) {
     el.querySelectorAll("button").forEach(b => { b.disabled = busy; });
     el.classList.toggle("opacity-50", busy);
+    if (!busy) {
+        // 解除忙碌时按状态重绘按钮可用性：置顶按钮仅在 pending 可点，
+        // 一律 disabled=false 会破坏「downloading/paused 置灰」的语义
+        const st = (el._ts && el._ts.status) || "";
+        // force=true：解除忙碌后必须重绘按钮可用性（缓存里 status 未变，
+        // 走缓存短路会让按钮停留在"全部可点"的错误状态）
+        paintTaskStatus(el, st || "pending", true);
+    }
 }
 
 // 徽章与批量按钮改用服务端聚合值（counts 恒为全量在途计数，不随分页/筛选变化）：
@@ -308,12 +343,12 @@ async function loadSongs(page = 1) {
             const size = formatSize(s.file_size);
             const platform = s.platform || 'netease';
 
-            // 行复选框：在途任务禁用（后端亦有预检 + 锁内复检兜底）
-            const selectable = !NON_SELECTABLE_STATUSES.includes(s.status);
+            // 行复选框（0.11.0 R1-9）：在途行同样可勾选，批量删除会按任务删除语义处理
+            const isActive = ACTIVE_STATUSES.includes(s.status);
             const checkCell = `<input type="checkbox" class="form-check-input row-check"
                 data-pk="${s.pk}" data-status="${s.status}"
                 data-song="${escapeHtml(s.id)}" data-platform="${escapeHtml(platform)}"
-                data-name="${escapeHtml(s.name)}"${selectable ? "" : ' disabled title="任务进行中，无法操作"'}>`;
+                data-name="${escapeHtml(s.name)}"${isActive ? ' data-active="1"' : ""}>`;
 
             // 平台信息
             const platformName = s.platform_name || platformNames[platform] || platform;
@@ -338,10 +373,13 @@ async function loadSongs(page = 1) {
                 // 仅按 id 重试会误命中另一平台的同号歌
                 actions.push(`<button class="btn btn-sm btn-outline-warning btn-retry" data-id="${s.id}" data-platform="${escapeHtml(platform)}"><i class="bi bi-arrow-clockwise"></i> 重试</button>`);
             }
+            // 按钮文案区分（0.11.0 R1-9）：在途行删的是「任务」，终态行删的是「记录」
+            const delTitle = isActive ? "删除任务（中止下载并清理临时文件）" : "删除记录";
             actions.push(`<button class="btn btn-sm btn-outline-danger btn-delete-song" data-id="${s.pk}"
                 data-status="${s.status}"
                 data-name="${escapeHtml(s.name)}"
-                data-artists="${escapeHtml(s.artists)}"><i class="bi bi-trash"></i></button>`);
+                data-artists="${escapeHtml(s.artists)}"
+                title="${delTitle}"><i class="bi bi-trash"></i></button>`);
             return `
                 <tr>
                     <td>${checkCell}</td>
@@ -454,7 +492,15 @@ function bindSongEvents() {
     document.querySelectorAll(".btn-delete-song").forEach(el => {
         el.addEventListener("click", function() {
             const id = this.dataset.id;
-            if (this.dataset.status === "success") {
+            const status = this.dataset.status;
+            // 在途行（0.11.0 R1-9）：走任务删除语义——中止传输并清理 .part，
+            // 不提供「同时删除文件」（尚无成品文件，后端亦忽略该参数）
+            if (ACTIVE_STATUSES.includes(status)) {
+                if (!confirm("确定删除该在途任务？\n正在下载的任务会立即停止，已下载的临时文件会被清理。")) return;
+                handleDeleteSong(id, false);
+                return;
+            }
+            if (status === "success") {
                 // 成功记录：弹窗询问是否同时删除音乐文件
                 document.getElementById("delete-song-name").textContent = this.dataset.name || "";
                 document.getElementById("delete-song-artists").textContent = this.dataset.artists || "";
@@ -594,8 +640,12 @@ document.getElementById("btn-batch-delete").addEventListener("click", () => {
     // 仅按 songId 去重会把跨平台撞号的两首歌算成一首
     const songs = new Set(Array.from(_selected.values())
         .map(v => `${v.platform || "netease"}:${v.songId}`));
-    document.getElementById("batch-delete-summary").textContent =
-        `已选中 ${n} 条记录，涉及 ${songs.size} 首歌曲`;
+    // 在途行（0.11.0 R1-9）：批量删除会按任务删除语义处理（中止 + 清理 .part）
+    const activeN = Array.from(_selected.values())
+        .filter(v => ACTIVE_STATUSES.includes(v.status)).length;
+    let summary = `已选中 ${n} 条记录，涉及 ${songs.size} 首歌曲`;
+    if (activeN > 0) summary += `（其中 ${activeN} 条在途任务将被中止并清理临时文件）`;
+    document.getElementById("batch-delete-summary").textContent = summary;
     bootstrap.Modal.getOrCreateInstance(
         document.getElementById("batch-delete-modal")).show();
 });
@@ -708,9 +758,17 @@ document.getElementById("task-list").addEventListener("click", async e => {
 
     setTaskItemBusy(item, true);
     try {
-        const data = action === "delete"
-            ? await api(`/api/tasks/${pk}`, { method: "DELETE" })
-            : await api(`/api/tasks/${pk}/${action}`, { method: "POST" });
+        // 置顶 / 取消置顶（0.11.0 需求 2）：取消置顶用 DELETE，其余用 POST
+        let data;
+        if (action === "unprioritize") {
+            data = await api(`/api/tasks/${pk}/prioritize`, { method: "DELETE" });
+        } else if (action === "prioritize") {
+            data = await api(`/api/tasks/${pk}/prioritize`, { method: "POST" });
+        } else if (action === "delete") {
+            data = await api(`/api/tasks/${pk}`, { method: "DELETE" });
+        } else {
+            data = await api(`/api/tasks/${pk}/${action}`, { method: "POST" });
+        }
         showToast(data.msg, "下载任务");
         await loadTasks();
     } catch (err) {

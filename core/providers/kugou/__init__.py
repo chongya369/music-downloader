@@ -67,24 +67,36 @@ class KuGouProvider(MusicProvider):
     # ------------------------------------------------------------------
     # 窄接口方法（返回统一结构）
     # ------------------------------------------------------------------
-    def get_song_urls(self, song_ids: list[str], level: str) -> list[dict]:
+    def get_song_urls(self, song_ids: list[str], level: str,
+                      abort_check=None) -> list[dict]:
         """批量获取歌曲下载链接（返回 UrlInfo 列表，与 song_ids 顺序对齐）"""
         client = self._ensure_client()
-        return client.get_song_urls([str(s) for s in song_ids], level=level)
+        return client.get_song_urls([str(s) for s in song_ids], level=level,
+                                    abort_check=abort_check)
 
-    def get_song_detail(self, song_ids: list[str]) -> list[dict]:
+    def get_song_detail(self, song_ids: list[str], abort_check=None) -> list[dict]:
         """获取歌曲详情（转换为 SongMeta 列表，含专辑名/时长/封面/年代）"""
         client = self._ensure_client()
-        return client.get_song_detail([str(s) for s in song_ids])
+        return client.get_song_detail([str(s) for s in song_ids],
+                                      abort_check=abort_check)
 
-    def get_lyric(self, song_id: str) -> dict:
+    def get_lyric(self, song_id: str, abort_check=None) -> dict:
         """获取歌词（两步链路 /search/lyric → /lyric，仅 lrc 无翻译）"""
         client = self._ensure_client()
-        return client.get_lyric(str(song_id))
+        return client.get_lyric(str(song_id), abort_check=abort_check)
 
     def is_vip_song(self, fee) -> bool:
         """判断歌曲是否 VIP"""
         return _is_vip_song(fee)
+
+    # ------------------------------------------------------------------
+    # 用户歌单（0.11.0 需求 3）
+    # ------------------------------------------------------------------
+    def get_user_playlists(self, page: int = 1, pagesize: int = 30,
+                           abort_check=None) -> dict:
+        """用户歌单（/user/playlist，需 Cookie token + userid）"""
+        return self._ensure_client().get_user_playlists(
+            page=page, pagesize=pagesize, abort_check=abort_check)
 
     def quality_chain(self, level: str) -> list[str]:
         """禁用外层音质降级（client._get_one_url 内部已有完整降级链：

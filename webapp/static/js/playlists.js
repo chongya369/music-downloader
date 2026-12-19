@@ -87,7 +87,10 @@ async function loadPlaylists() {
         }
 
         tbody.innerHTML = list.map(p => {
-            const typeText = p.type === "official" ? "官方榜单" : "自定义";
+            // type 值域（0.11.0 R3-6 扩展）：official / user / favorites /
+            // own / editorial / replay / shared。非 official 一律走「自定义」
+            // 兜底，新值额外给出可读文案，避免布局异常（仍渲染为单个 badge）
+            const typeText = _playlistTypeText(p.type);
             const checked = p.enabled ? "checked" : "";
             const syncTime = p.last_synced_at || "从未同步";
             const platformBadge = p.platform_name
@@ -245,6 +248,22 @@ let _favSeq = 0;
 // 批量添加在途标记（期间禁止重复提交）
 let _favAdding = false;
 
+// 歌单类型文案（0.11.0）：official/user 为既有值域；其余为 Apple 媒体库
+// playlist_kind 扩展值。未知值统一「自定义」，保证不产生布局异常。
+const _PLAYLIST_TYPE_TEXT = {
+    official: "官方榜单",
+    user: "自定义",
+    own: "自建歌单",
+    favorites: "喜爱歌曲",
+    editorial: "编辑精选",
+    replay: "年度回顾",
+    shared: "他人分享",
+};
+
+function _playlistTypeText(type) {
+    return _PLAYLIST_TYPE_TEXT[type] || "自定义";
+}
+
 function _favTypeBadge(p) {
     if (Number(p.privacy) === 10) return '<span class="badge bg-danger">私密</span>';
     if (p.subscribed) return '<span class="badge bg-info">收藏</span>';
@@ -288,11 +307,8 @@ async function loadFavAccounts() {
 // 打开弹窗并加载第 1 页
 document.getElementById("btn-fav-load").addEventListener("click", function() {
     const platform = document.getElementById("fav-platform").value;
-    // QQ / 酷狗仅前端拦截（本次后端不实现）
-    if (platform !== "netease") {
-        showToast("暂仅支持网易云账号获取歌单");
-        return;
-    }
+    // 0.11.0（R3-8）：平台拦截已解除——四平台（含 Apple Music）均按平台分发，
+    // 平台差异由后端 provider 层消化，前端仅透传平台与账号
     const sel = document.getElementById("fav-account");
     const accountId = sel.value;
     if (!accountId) { showToast("请先选择账户"); return; }
@@ -337,7 +353,8 @@ async function loadFavPlaylists(page) {
         } else {
             tbody.innerHTML = items.map(p => {
                 const id = String(p.id);
-                const added = _addedMap.has(_addedKey("netease", id));
+                // 平台取当前弹窗平台（原硬编码 netease 会让其他平台误判「未添加」）
+                const added = _addedMap.has(_addedKey(_favState.platform, id));
                 const checked = _favSelected.has(id) ? " checked" : "";
                 const disabledAttr = added ? ' disabled title="已存在于我的歌单"' : "";
                 const addedBadge = added
@@ -419,11 +436,12 @@ document.getElementById("btn-fav-add").addEventListener("click", async function(
         i++;
         btn.textContent = `添加中 ${i}/${total}`;
         try {
-            // type 固定 user（自定义歌单；official 仅用于榜单）
-            await addPlaylist(String(id), "user", defaultPlaylistLimit, "netease",
-                              _favState.accountId);
+            // type 固定 user（自定义歌单；official 仅用于榜单）；
+            // 平台取弹窗当前平台（原硬编码 netease 会把 QQ/酷狗/Apple 歌单错平台入库）
+            await addPlaylist(String(id), "user", defaultPlaylistLimit,
+                              _favState.platform, _favState.accountId);
             added++;
-            _addedMap.set(_addedKey("netease", id), true);
+            _addedMap.set(_addedKey(_favState.platform, id), true);
         } catch (e) {
             if (/已存在/.test(e.message)) existed++;
             else failed++;
@@ -438,8 +456,20 @@ document.getElementById("btn-fav-add").addEventListener("click", async function(
     await loadFavPlaylists(_favState.page); // 刷新弹窗内「已添加」标记
 });
 
-// 平台切换
+// 平台切换（0.11.0 R3-8）：重置选择与分页状态，再重载该平台账号
 document.getElementById("fav-platform").addEventListener("change", () => {
+    ++_favSeq;                       // 作废在途请求，防旧平台响应覆盖
+    _favSelected.clear();            // 跨平台勾选无意义（ID 体系不同）
+    _favState.page = 1;
+    _favState.pages = 0;
+    _favState.total = 0;
+    updateFavSelection();
+    const tbody = document.getElementById("fav-tbody");
+    if (tbody) {
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">请点击「获取收藏歌单」加载</td></tr>';
+    }
+    const info = document.getElementById("fav-page-info");
+    if (info) info.textContent = "";
     loadFavAccounts();
 });
 

@@ -31,10 +31,18 @@ import weakref
 
 import requests
 
+from core.abortable import check_abort, request_abortable, sleep_abortable
+
 from . import bridge
 from ._transform import fix_cover_url, map_fee
 
 logger = logging.getLogger(__name__)
+
+
+def _abort_exc():
+    """构造中止异常（延迟导入避免与 core.downloader 循环依赖）"""
+    from core.downloader import DownloadAborted
+    return DownloadAborted(None)
 
 # token 字段判定：键名精确匹配 (?:^|;\s*)token=，兼容 token 为首个 Cookie 字段
 # （扫码登录返回 "token=xxx;userid=xxx"），且避免误匹配 vip_token=。
@@ -125,7 +133,41 @@ _ALLOWED_ROUTES = {
     "/login/token",
     "/server/now",
     "/user/detail",
+    # 用户歌单（0.11.0 需求 3 / R3-4）：上游 module/user_playlist.js
+    # 路由 /user/playlist（文件名 user_playlist.js 的 _ → / 规则），
+    # 未补白名单时 _request 会直接抛 ValueError
+    "/user/playlist",
 }
+
+def _norm_user_playlist(raw) -> dict | None:
+    """归一化酷狗用户歌单条目
+
+    上游字段（参考 module/user_playlist.js 的消费方）：
+    ``specialid``（歌单 ID，部分版本为 ``global_collection_id``）、
+    ``listname``/``name``（歌单名）、``songcount``/``count``、
+    ``nickname``/``username``、``imgurl``/``pic``。
+    缺少 ID 的条目返回 None（``str(None)`` 进主键会把歌单永久卡成「已添加」）。
+    """
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("specialid") or raw.get("global_collection_id") or raw.get("listid") or raw.get("id")
+    if pid is None or str(pid).strip() == "":
+        logger.warning("酷狗用户歌单条目缺少 id，已跳过: %r",
+                       raw.get("listname") or raw.get("name"))
+        return None
+    return {
+        "id": pid,
+        "name": str(raw.get("listname") or raw.get("name") or ""),
+        "track_count": _safe_int(raw.get("songcount") or raw.get("count"), 0),
+        "creator": str(raw.get("nickname") or raw.get("username") or ""),
+        # 酷狗接口不区分自建/收藏，统一按自建展示（收藏语义由上游列表决定）
+        "subscribed": False,
+        "privacy": 0,
+        "cover_img_url": str(raw.get("imgurl") or raw.get("pic") or ""),
+        "play_count": _safe_int(raw.get("playcount") or raw.get("play_count"), 0),
+        "description": str(raw.get("intro") or raw.get("description") or ""),
+    }
+
 
 # dfid 失效错误码（接口文档 §4）：命中后重新注册 dfid 并重试
 _DFID_STALE_CODE = 152
@@ -559,7 +601,7 @@ class KuGouClient:
     # ------------------------------------------------------------------
     def _request(self, path: str, params: dict | None = None,
                  retries: int = 3, timeout: int = 15,
-                 bust_cache: bool = False) -> dict:
+                 bust_cache: bool = False, abort_check=None) -> dict:
         """调用酷狗 API 接口，返回上游原始 JSON body
 
         - 白名单外路由直接抛 ValueError（P0 防护）
@@ -587,20 +629,22 @@ class KuGouClient:
             except RuntimeError as e:
                 # dfid 注册失败（服务未就绪等）：重试或抛出
                 if attempt < retries:
-                    time.sleep(1.5 * attempt)
+                    sleep_abortable(1.5 * attempt, abort_check, _abort_exc)
                     continue
                 raise
             if bust_cache:
                 p["timestamp"] = int(time.time() * 1000) + attempt
             try:
-                resp = self.session.get(url, params=p, timeout=timeout)
+                check_abort(abort_check)
+                resp = request_abortable(self.session.get, url, abort_check,
+                                         params=p, timeout=timeout)
                 try:
                     data = resp.json()
                 except ValueError:
                     logger.warning("请求 %s 第 %d 次返回非 JSON（HTTP %s）",
                                    path, attempt, resp.status_code)
                     if attempt < retries:
-                        time.sleep(1.5 * attempt)
+                        sleep_abortable(1.5 * attempt, abort_check, _abort_exc)
                         continue
                     return {}
                 # 返回点单点归一为 dict：resp.json() 合法但可能为数组/字符串，
@@ -624,7 +668,7 @@ class KuGouClient:
                 logger.warning("连接酷狗API失败 %s 第 %d/%d 次: %s",
                                path, attempt, retries, e)
                 if attempt < retries:
-                    time.sleep(1.5 * attempt)
+                    sleep_abortable(1.5 * attempt, abort_check, _abort_exc)
                     continue
                 raise RuntimeError(
                     f"无法连接酷狗音乐API服务（{self.base_url}），"
@@ -633,7 +677,7 @@ class KuGouClient:
             except requests.RequestException as e:
                 logger.warning("请求 %s 第 %d 次失败: %s", path, attempt, e)
                 if attempt < retries:
-                    time.sleep(1.5 * attempt)
+                    sleep_abortable(1.5 * attempt, abort_check, _abort_exc)
         logger.error("请求 %s 失败，已重试 %d 次", path, retries)
         return {}
 
@@ -769,7 +813,8 @@ class KuGouClient:
                 for k in list(_song_cache)[:overflow]:
                     _song_cache.pop(k, None)
 
-    def _ensure_song(self, song_id: str, need_levels: set | None = None) -> dict | None:
+    def _ensure_song(self, song_id: str, need_levels: set | None = None,
+                     abort_check=None) -> dict | None:
         """确保歌曲条目在缓存中且含元数据与 hash（冷缓存两步回填）
 
         song_id = album_audio_id。缓存 miss 时：
@@ -796,7 +841,8 @@ class KuGouClient:
                 and (need_levels is None or need_levels <= set(cached_hashes)):
             return entry
 
-        body = self._request("/krm/audio", {"album_audio_id": sid})
+        body = self._request("/krm/audio", {"album_audio_id": sid},
+                             abort_check=abort_check)
         data = body.get("data") or []
         item = data[0] if data else {}
         base = item.get("base") or {}
@@ -853,7 +899,8 @@ class KuGouClient:
     # ------------------------------------------------------------------
     # 窄接口：播放/下载地址
     # ------------------------------------------------------------------
-    def get_song_urls(self, song_ids: list[str], level: str = "exhigh") -> list[dict]:
+    def get_song_urls(self, song_ids: list[str], level: str = "exhigh",
+                      abort_check=None) -> list[dict]:
         """获取歌曲下载链接（酷狗不支持批量，逐首取流）
 
         端点路由见 _get_one_url：匿名走 v6（128 封顶），登录态走 v5
@@ -872,7 +919,10 @@ class KuGouClient:
         quality = QUALITY_LEVEL.get(level, "128")
         out = []
         for sid in song_ids:
-            out.append(self._get_one_url(str(sid), quality))
+            # 逐首之间检查中止：酷狗不支持批量，多首时逐首串行，
+            # 每首之前检查可让暂停在中止后立即生效（不再等下一首）
+            check_abort(abort_check, _abort_exc)
+            out.append(self._get_one_url(str(sid), quality, abort_check=abort_check))
         return out
 
     def _is_logged_in(self) -> bool:
@@ -880,7 +930,8 @@ class KuGouClient:
         不要求 token 必须是首个字段，也不会误匹配 vip_token=）"""
         return bool(_TOKEN_RE.search(self._cookie or ""))
 
-    def _request_url_v5(self, hash_: str, sid: str, quality: str) -> dict:
+    def _request_url_v5(self, hash_: str, sid: str, quality: str,
+                        abort_check=None) -> dict:
         """请求 v5 /song/url 取流（登录态专用，返回真实高音质）
 
         响应为扁平结构（顶层 status/extName/bitRate/fileSize/url[]），
@@ -894,7 +945,7 @@ class KuGouClient:
         body = self._request("/song/url",
                              {"hash": hash_, "album_audio_id": sid,
                               "quality": quality},
-                             bust_cache=True)
+                             bust_cache=True, abort_check=abort_check)
         if not isinstance(body, dict) or not body:
             return {"ok": False, "url": None, "ext": "", "size": None,
                     "bitrate": 0, "err": "取流响应异常",
@@ -924,7 +975,7 @@ class KuGouClient:
                 "ext": body.get("extName") or "mp3", "size": size,
                 "bitrate": bitrate, "err": "", "kind": ""}
 
-    def _request_url_v6(self, hash_: str, sid: str) -> dict:
+    def _request_url_v6(self, hash_: str, sid: str, abort_check=None) -> dict:
         """请求 v6 /song/url/new 取流（匿名兜底，固定 128 mp3）
 
         响应嵌套 data[0].info（_errno/extname/bitrate/filesize/tracker_url），
@@ -936,7 +987,7 @@ class KuGouClient:
         """
         body = self._request("/song/url/new",
                              {"hash": hash_, "album_audio_id": sid},
-                             bust_cache=True)
+                             bust_cache=True, abort_check=abort_check)
         items = body.get("data") or []
         item = items[0] if items else {}
         if item.get("_errno") != 0:
@@ -958,7 +1009,7 @@ class KuGouClient:
                 "ext": info.get("extname") or "mp3", "size": size,
                 "err": "", "kind": ""}
 
-    def _get_one_url(self, sid: str, quality: str) -> dict:
+    def _get_one_url(self, sid: str, quality: str, abort_check=None) -> dict:
         # err 字段携带失败诊断（url=None 时非空），供日志区分
         # 「登录态失效/鉴权失败」与「真无版权」；err_kind 为分类唯一依据
         def _empty(err: str = "", kind: str = "", code=None) -> dict:
@@ -977,7 +1028,8 @@ class KuGouClient:
         # need_levels = 本次取流的降级链全档：缓存未覆盖则触发 _ensure_song
         # 专辑回查补 hash（#10），取流端按链逐档回退（#11）
         chain = _kugou_chain_from(target) if logged_in else ["128"]
-        entry = self._ensure_song(sid, need_levels=set(chain) if logged_in else {"128"})
+        entry = self._ensure_song(sid, need_levels=set(chain) if logged_in else {"128"},
+                                  abort_check=abort_check)
         if not entry:
             return _empty("元数据或hash获取失败", "fetch.hash_missing")
         hashes = entry.get("hashes") or {}
@@ -986,7 +1038,7 @@ class KuGouClient:
             hash_ = hashes.get("128")
             if not hash_:
                 return _empty("无可用音质hash", "fetch.hash_missing")
-            item = self._request_url_v6(hash_, sid)
+            item = self._request_url_v6(hash_, sid, abort_check=abort_check)
             actual = "128"
         else:
             # 登录态降级链（修复 #11：目标档失败逐档回退，不再直接跳 128）：
@@ -997,7 +1049,9 @@ class KuGouClient:
             actual = chain[-1]
             item = {"ok": False, "err": "", "kind": ""}
             for q in chain:
-                item = self._request_url_v5(hashes[q], sid, q)
+                # 档间检查：命中即抛，不等当前档请求返回
+                check_abort(abort_check, _abort_exc)
+                item = self._request_url_v5(hashes[q], sid, q, abort_check=abort_check)
                 if item.get("ok"):
                     actual = q
                     break
@@ -1030,7 +1084,7 @@ class KuGouClient:
     # ------------------------------------------------------------------
     # 窄接口：歌曲详情
     # ------------------------------------------------------------------
-    def get_song_detail(self, song_ids: list[str]) -> list[dict]:
+    def get_song_detail(self, song_ids: list[str], abort_check=None) -> list[dict]:
         """获取歌曲详情——/krm/audio 元数据（走 _song_cache，与取流共享）
 
         artist 取上游主歌手；取不到时为空串，触发 task_manager 用任务
@@ -1038,7 +1092,8 @@ class KuGouClient:
         """
         out = []
         for sid in song_ids:
-            entry = self._ensure_song(str(sid))
+            check_abort(abort_check, _abort_exc)
+            entry = self._ensure_song(str(sid), abort_check=abort_check)
             if not entry or not entry.get("meta"):
                 out.append({
                     "title": (entry or {}).get("name") or "",
@@ -1060,7 +1115,7 @@ class KuGouClient:
     # ------------------------------------------------------------------
     # 窄接口：歌词
     # ------------------------------------------------------------------
-    def get_lyric(self, song_id: str) -> dict:
+    def get_lyric(self, song_id: str, abort_check=None) -> dict:
         """获取歌词——两步链路：/search/lyric（必须带 hash）→ /lyric
 
         酷狗无翻译歌词，tlyric 固定空串。
@@ -1069,7 +1124,8 @@ class KuGouClient:
             {"lrc": str, "tlyric": str}
         """
         empty = {"lrc": "", "tlyric": ""}
-        entry = self._ensure_song(str(song_id))
+        check_abort(abort_check, _abort_exc)
+        entry = self._ensure_song(str(song_id), abort_check=abort_check)
         if not entry:
             return empty
         hash_ = (entry.get("hashes") or {}).get("128")
@@ -1564,6 +1620,75 @@ class KuGouClient:
             names.remove("全部")
         names.insert(0, "全部")
         return [{"name": n} for n in names]
+
+    # ------------------------------------------------------------------
+    # 用户歌单（0.11.0 需求 3 / R3-4）
+    # ------------------------------------------------------------------
+    def _cookie_field(self, name: str) -> str:
+        """从登录 Cookie 取单个字段值（缺失返回空串）"""
+        m = re.search(r"(?:^|;\s*)" + re.escape(name) + r"=([^;]*)", self._cookie or "")
+        return m.group(1).strip() if m else ""
+
+    def get_user_playlists(self, page: int = 1, pagesize: int = 30,
+                           abort_check=None) -> dict:
+        """获取当前账号的用户歌单（/user/playlist，需 Cookie 的 token + userid）
+
+        上游契约（参考项目 module/user_playlist.js，逐字节存在于捆绑二进制）：
+        ``POST /v7/get_all_list``，body 含 userid/token/total_ver=979/type=2/
+        page/pagesize，header 需 ``x-router: cloudlist.service.kugou.com``；
+        本地 kugou-api 已封装为 ``/user/playlist``（Cookie 经查询参数透传）。
+
+        Returns:
+            {"items": [{id,name,track_count,creator,subscribed,privacy,
+                        cover_img_url,play_count,description}],
+             "has_more": bool, "msg": str}
+        """
+        err = {"items": [], "has_more": False, "msg": ""}
+        token = self._cookie_field("token")
+        userid = self._cookie_field("userid")
+        if not token:
+            err["msg"] = "Cookie 缺少 token（酷狗登录态核心字段）"
+            return err
+        if not userid:
+            err["msg"] = "Cookie 缺少 userid，无法获取用户歌单"
+            return err
+
+        body = self._request("/user/playlist",
+                             params={"page": page, "pagesize": pagesize},
+                             abort_check=abort_check)
+        if not isinstance(body, dict):
+            err["msg"] = "酷狗API返回异常"
+            return err
+        # 上游业务失败：kugou-api 会把 HTTP 改为 502 并回原始 body，
+        # 必须解析 error_code（与 get_user_info 同款判定）
+        code = body.get("error_code")
+        if code not in (0, None):
+            err["msg"] = f"获取用户歌单失败（error_code={code}）"
+            return err
+        data = body.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+        # 上游容器名可能为 lists / info / data（不同版本），逐个尝试
+        raw_lists = None
+        for key in ("lists", "info", "list", "playlists"):
+            cand = data.get(key)
+            if isinstance(cand, list):
+                raw_lists = cand
+                break
+        items: list[dict] = []
+        seen: set[str] = set()
+        for raw in (raw_lists or []):
+            norm = _norm_user_playlist(raw)
+            if norm is None:
+                continue
+            key = str(norm["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(norm)
+        total = _safe_int(data.get("total"), 0) or 0
+        has_more = bool(total and page * pagesize < total)
+        return {"items": items, "has_more": has_more, "msg": ""}
 
     # ------------------------------------------------------------------
     # 账号信息

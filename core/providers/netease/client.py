@@ -17,9 +17,17 @@ from typing import Any
 
 import requests
 
+from core.abortable import check_abort, request_abortable, sleep_abortable
+
 from . import bridge
 
 logger = logging.getLogger(__name__)
+
+
+def _abort_exc():
+    """构造中止异常（延迟导入避免与 core.downloader 循环依赖）"""
+    from core.downloader import DownloadAborted
+    return DownloadAborted(None)
 
 
 def _to_int(value) -> int:
@@ -147,17 +155,26 @@ class NeteaseClient:
         data: dict | None = None,
         retries: int = 3,
         timeout: int = 15,
+        abort_check=None,
     ) -> dict:
-        """调用 NeteaseCloudMusicApi 接口"""
+        """调用 NeteaseCloudMusicApi 接口
+
+        ``abort_check``（0.11.0 需求 4，窗口 2）：重试循环每次 attempt 前后与
+        退避 sleep 期间检查；``session.get/post`` 走可放弃包装。命中即抛
+        ``DownloadAborted``，不进入下一次 attempt（方案 R4-3/R4-4）。
+        """
         # url 在循环内每次重新解析：停止→重启后端口漂移时，
         # 正在重试的请求也能经 base_url 属性取到新地址
         for attempt in range(1, retries + 1):
             url = f"{self.base_url}{path}"
             try:
+                check_abort(abort_check)
                 if method.upper() == "GET":
-                    resp = self.session.get(url, params=params, timeout=timeout)
+                    resp = request_abortable(self.session.get, url, abort_check,
+                                             params=params, timeout=timeout)
                 else:
-                    resp = self.session.post(url, params=params, data=data, timeout=timeout)
+                    resp = request_abortable(self.session.post, url, abort_check,
+                                             params=params, data=data, timeout=timeout)
                 resp.raise_for_status()
                 # 返回点单点归一为 dict：上游改写成数组/字符串时调用点
                 # (body or {}).get(...) 兜不住（[] or {} 得 []），list 无 .get
@@ -166,7 +183,8 @@ class NeteaseClient:
             except (requests.RequestException, ValueError) as e:
                 logger.warning("请求 %s 第 %d 次失败: %s", path, attempt, e)
                 if attempt < retries:
-                    time.sleep(1.5 * attempt)
+                    # 退避改为分段等待 + 中止检查（整段 sleep 会让暂停多等数秒）
+                    sleep_abortable(1.5 * attempt, abort_check, _abort_exc)
         logger.error("请求 %s 失败，已重试 %d 次", path, retries)
         return {"code": -1, "msg": "request failed"}
 
@@ -481,7 +499,8 @@ class NeteaseClient:
             "fee": _to_int(t.get("fee")),
         }
 
-    def get_song_urls(self, song_ids: list[int], level: str = "exhigh") -> list[dict]:
+    def get_song_urls(self, song_ids: list[int], level: str = "exhigh",
+                      abort_check=None) -> list[dict]:
         """批量获取歌曲下载链接
 
         主路径恒为 /song/url/v1 试听接口批量（普通档与现状完全一致，零回归）；
@@ -500,6 +519,7 @@ class NeteaseClient:
         result = self._request(
             "/song/url/v1",
             params={"id": ids_str, "level": lv},
+            abort_check=abort_check,
         )
         if result.get("code") != 200:
             msg = result.get("msg") or result.get("message") or ""
@@ -558,10 +578,11 @@ class NeteaseClient:
                 continue
             data[idx] = fresh
 
-    def get_song_detail(self, song_ids: list[int]) -> list[dict]:
+    def get_song_detail(self, song_ids: list[int], abort_check=None) -> list[dict]:
         """获取歌曲详情（含封面、专辑、发行时间）"""
         ids_str = ",".join(str(s) for s in song_ids)
-        result = self._request("/song/detail", params={"ids": ids_str})
+        result = self._request("/song/detail", params={"ids": ids_str},
+                               abort_check=abort_check)
         if result.get("code") != 200:
             logger.error("获取歌曲详情失败: %s", result.get("msg"))
             return []
@@ -596,9 +617,10 @@ class NeteaseClient:
             self._album_meta_cache[key] = entry
         return self._album_meta_cache[key]
 
-    def get_lyric(self, song_id: int) -> dict:
+    def get_lyric(self, song_id: int, abort_check=None) -> dict:
         """获取歌词"""
-        result = self._request("/lyric", params={"id": song_id})
+        result = self._request("/lyric", params={"id": song_id},
+                               abort_check=abort_check)
         if result.get("code") != 200:
             return {"lrc": "", "tlyric": ""}
         # lyric 键存在但值为 null（纯音乐/无歌词）→ or "" 归一，避免 None 透传到 mutagen

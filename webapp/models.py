@@ -39,7 +39,7 @@ logger = logging.getLogger("webapp")
 # 会被补置首登强制改密（routes/views.py login），避免公开默认口令长期存续
 DEFAULT_ADMIN_PASSWORD = "admin123"
 
-# 支持的音乐平台（账号/歌单类型/音质键/收藏歌单仍仅三平台）
+# 支持的音乐平台（账号/歌单类型/音质键为三平台；收藏歌单 0.11.0 起含 Apple）
 PLATFORMS = ["netease", "qq", "kugou"]
 # Apple Music（AMDL 桥接）：账号落 accounts 表但仅用于只读展示/账号页管理，
 # 不参与下载选号、额度与排序；音质使用独立设置键
@@ -54,8 +54,10 @@ PLATFORM_NAMES = {
 SEARCH_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 # 歌单关注可用平台（三平台 + Apple）
 PLAYLIST_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
-# 收藏歌单导入仍仅三平台
-FAV_PLATFORMS = list(PLATFORMS)
+# 收藏歌单导入可用平台（0.11.0 R3-8）：三平台 + Apple Music。
+# 该常量是收藏歌单弹窗平台下拉的真正来源（views.py 传给 fav_platforms），
+# 视图层仅透传渲染，改错文件无效。
+FAV_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 # 账号读写白名单（三平台 + Apple）；PLATFORMS 自身保持三平台不变
 ACCOUNT_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 # Apple 歌单合成主键起点（正整数、小于 2^53，避开三平台现有数字 id 区间）
@@ -328,7 +330,12 @@ class Playlist(_Model):
         ("track_count", 0),
         ("created_at", datetime.now),
         ("account_id", None),               # 添加时所用账号（空=默认账号）
-        ("external_id", None),              # 平台真实歌单 ID（Apple 为 pl.xxx）
+        ("external_id", None),              # 平台真实歌单 ID（Apple 为 pl.xxx / 媒体库 p.xxx）
+        # Apple 媒体库歌单的 catalog 侧标识（0.11.0）：catalog ID 或下载 URL。
+        # 下载链路实际使用该标识（上游注释：CatalogID/URL are the catalog id
+        # and link a download takes）；external_id 已被 p. 前缀媒体库 ID 占用且
+        # 是「已添加」唯一性判定键，故不能混存 catalog 标识，必须独立一列。
+        ("catalog_ref", None),
     )
     _DT_FIELDS = ("last_synced_at", "created_at")
     _BOOL_FIELDS = ("enabled",)
@@ -348,6 +355,7 @@ class Playlist(_Model):
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
             "account_id": self.account_id,
             "external_id": self.external_id,
+            "catalog_ref": self.catalog_ref,
         }
 
 
@@ -408,12 +416,16 @@ class DownloadTask(_Model):
         ("error_msg", ""),
         ("account_id", None),               # 本次下载用的账号
         ("fee", 0),                         # 歌曲费用类型，用于 VIP/非VIP 账号选择
+        # 持久化两级优先级（0.11.0）：0=普通 / 1=优先（置顶插队）。
+        # 随任务行落库，跨进程重启保留；刻意不做多级数值，避免前端与排序
+        # 语义复杂化。必须在 _INT_FIELDS 内声明，否则以字符串读回，排序失效。
+        ("priority", 0),
         ("created_at", datetime.now),
         ("updated_at", datetime.now),
     )
     _DT_FIELDS = ("created_at", "updated_at")
     _BOOL_FIELDS = ()
-    _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee")
+    _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee", "priority")
 
     def to_dict(self) -> dict:
         return {
@@ -430,6 +442,7 @@ class DownloadTask(_Model):
             "error_msg": self.error_msg,
             "account_id": self.account_id,
             "fee": self.fee,
+            "priority": self.priority,
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
         }
 
@@ -668,13 +681,13 @@ _ACCOUNT_COLS = ("id", "platform", "name", "cookie", "nickname", "vip_type",
                  "last_check_at", "created_at", "external_id", "region")
 _PLAYLIST_COLS = ("id", "platform", "name", "type", "enabled", "limit_count",
                   "last_synced_at", "track_count", "created_at", "account_id",
-                  "external_id")
+                  "external_id", "catalog_ref")
 _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "quality", "file_path", "file_size", "playlist_id",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
 _TASK_COLS = ("pk", "platform", "song_id", "song_name", "artists", "playlist_id",
               "playlist_name", "status", "progress", "error_msg", "account_id",
-              "fee", "created_at", "updated_at")
+              "fee", "priority", "created_at", "updated_at")
 _USER_COLS = ("id", "username", "password_hash", "is_admin", "enabled",
               "created_at", "last_login_at", "must_change_password", "fnos_uid")
 
@@ -1148,6 +1161,24 @@ def get_task(pk: int) -> DownloadTask | None:
     return _row_to(DownloadTask, row) if row else None
 
 
+def get_task_priorities(pks: Iterable[int]) -> dict[int, int]:
+    """批量取 pk → priority（一次建连；启动恢复重建队列用，避免 N+1）"""
+    ids = [int(p) for p in pks]
+    if not ids:
+        return {}
+    out: dict[int, int] = {}
+    with db_conn() as conn:
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            rows = conn.execute(
+                f"SELECT pk, priority FROM download_tasks WHERE pk IN ({_in_clause(len(batch))})",
+                batch,
+            ).fetchall()
+            for r in rows:
+                out[int(r["pk"])] = _to_int(r["priority"], 0)
+    return out
+
+
 def get_task_status(pk: int) -> str | None:
     with db_conn() as conn:
         row = conn.execute("SELECT status FROM download_tasks WHERE pk = ?", (pk,)).fetchone()
@@ -1485,7 +1516,10 @@ def recover_runnable_tasks(exclude_platforms: Iterable[str] = ()) -> tuple[list[
         if excl:
             sql += f"AND platform NOT IN ({_in_clause(len(excl))}) "
             params.extend(excl)
-        sql += "ORDER BY created_at"
+        # 排序（0.11.0 R2-3）：优先级降序 + created_at 升序 + pk 升序。
+        # 启动恢复需按优先级重建队列，置顶任务在重启后仍先执行；
+        # 末尾补 pk 作确定性 tie-breaker（批量入队时 created_at 可能相同）
+        sql += "ORDER BY priority DESC, created_at, pk"
         rows = conn.execute(sql, params).fetchall()
         tasks = [_row_to(DownloadTask, r) for r in rows]
         reset_pks = [t.pk for t in tasks if t.status == "downloading"]
@@ -1579,8 +1613,10 @@ def query_active_tasks_page(page: int, per_page: int,
             rows = conn.execute(
                 f"SELECT {_cols}, a.name AS account_name FROM download_tasks t "
                 f"LEFT JOIN accounts a ON t.account_id = a.id" + cond +
+                # 排序（0.11.0 R2-3）：下载中仍置顶（保持既有语义），
+                # 其后纳入优先级降序，再按 created_at + pk 保证确定性
                 " ORDER BY CASE t.status WHEN 'downloading' THEN 0 ELSE 1 END,"
-                " t.created_at, t.pk LIMIT ? OFFSET ?",
+                " t.priority DESC, t.created_at, t.pk LIMIT ? OFFSET ?",
                 params + [per_page, (page - 1) * per_page],
             ).fetchall()
             conn.execute("COMMIT")
@@ -1806,6 +1842,7 @@ CREATE TABLE IF NOT EXISTS playlists (
     created_at DATETIME,
     account_id INTEGER,
     external_id TEXT,
+    catalog_ref TEXT,
     PRIMARY KEY (id)
 )
 """
@@ -1866,6 +1903,7 @@ CREATE TABLE IF NOT EXISTS download_tasks (
     error_msg VARCHAR(500),
     account_id INTEGER,
     fee INTEGER,
+    priority INTEGER DEFAULT 0,
     created_at DATETIME,
     updated_at DATETIME,
     PRIMARY KEY (pk)
@@ -2022,6 +2060,7 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
                 error_msg VARCHAR(500),
                 account_id INTEGER,
                 fee INTEGER,
+                priority INTEGER DEFAULT 0,
                 created_at DATETIME,
                 updated_at DATETIME,
                 PRIMARY KEY (pk)
@@ -2031,10 +2070,10 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
             INSERT INTO download_tasks_new
                 (pk, platform, song_id, song_name, artists, playlist_id,
                  playlist_name, status, progress, error_msg, account_id, fee,
-                 created_at, updated_at)
+                 priority, created_at, updated_at)
             SELECT pk, platform, CAST(song_id AS TEXT), song_name, artists,
                    playlist_id, playlist_name, status, progress, error_msg,
-                   account_id, fee, created_at, updated_at
+                   account_id, fee, COALESCE(priority, 0), created_at, updated_at
             FROM download_tasks
         """)
         conn.execute("DROP TABLE download_tasks")
@@ -2123,6 +2162,14 @@ def init_db(app, db_path: str = "downloads.db") -> None:
         # Apple 歌单外部真实 ID（0.10.0）：可空，三平台歌单为空
         if _table_exists(conn, "playlists") and "external_id" not in _column_names(conn, "playlists"):
             conn.execute("ALTER TABLE playlists ADD COLUMN external_id TEXT")
+        # Apple 媒体库歌单的 catalog 侧标识（0.11.0）：可空，三平台与目录歌单为空
+        if _table_exists(conn, "playlists") and "catalog_ref" not in _column_names(conn, "playlists"):
+            conn.execute("ALTER TABLE playlists ADD COLUMN catalog_ref TEXT")
+        # 任务优先级（0.11.0）：两级 0=普通 / 1=优先。补列必须早于
+        # _migrate_song_ids_to_text 的表重建迁移，且后者列清单已同步含该列，
+        # 否则存量库（song_id 为 INTEGER）升级时该列会被表重建丢弃
+        if _table_exists(conn, "download_tasks") and "priority" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN priority INTEGER DEFAULT 0")
         # Apple 账号同步键与区域（0.10.0）：三平台账号为空
         if _table_exists(conn, "accounts") and "external_id" not in _column_names(conn, "accounts"):
             conn.execute("ALTER TABLE accounts ADD COLUMN external_id TEXT")

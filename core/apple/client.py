@@ -309,6 +309,75 @@ class AmdlClient:
                              json_body=payload or {})[1] or {}
 
     # ------------------------------------------------------------------
+    # Apple 媒体库（0.11.0 需求 3 / R3-5）
+    # ------------------------------------------------------------------
+    # 注意：以下方法指向**用户媒体库缓存**（/apple-library/*），
+    # 与上面 library_* 系列（/library/*，下载记录库）是两套不同资源，
+    # 不可互相复用（方案 R3-5 明确禁止）。
+    def apple_library_status(self) -> dict:
+        """GET /apple-library/status：各账号媒体库可读性、同步进度与计数
+
+        不发起 Apple 请求（纯读缓存状态）。state 为 running 时应每 2s 轮询。
+        """
+        return self._request("GET", "/apple-library/status")[1] or {}
+
+    def sync_apple_library(self, mode: str = "full",
+                           account: str | None = None,
+                           allow_conflict: bool = True) -> dict:
+        """POST /apple-library/sync：触发媒体库缓存同步（后台执行，立即返回）
+
+        Args:
+            mode: full（默认，读全部页并移除已离开库的条目）/ incremental
+            account: Account.id；None 表示默认账号
+            allow_conflict: True 时把 409（同步进行中）作为可读结果返回，
+                不抛异常——调用方据此给出「同步进行中」提示而非重试
+
+        Returns:
+            AppleLibraryAccountStatus 形状的 dict（含 current.id 即本次同步 id）
+        """
+        body: dict = {"mode": mode if mode in ("full", "incremental") else "full"}
+        if account:
+            body["account"] = str(account)
+        status, payload = self._request(
+            "POST", "/apple-library/sync", json_body=body,
+            allow_status=(409,) if allow_conflict else ())
+        if status == 409:
+            # 冲突：上游带 details.sync_id，转换为可读结果
+            err = payload.get("error") if isinstance(payload, dict) else None
+            details = err.get("details") if isinstance(err, dict) else None
+            return {"conflict": True,
+                    "sync_id": (details or {}).get("sync_id") if isinstance(details, dict) else None,
+                    "msg": (err or {}).get("message") if isinstance(err, dict) else "同步进行中"}
+        return payload or {}
+
+    def list_apple_library(self, kind: str = "playlists", **params) -> dict:
+        """GET /apple-library/{kind}：列出一个媒体库种类（分页）
+
+        kind: albums / songs / playlists / artists
+        参数：sort（added/name/artist）、order（asc/desc）、q、limit（≤200）、offset
+
+        返回 ``AppleLibraryPage``：``{kind, items, total, offset, synced_at?}``。
+        首次 full sync 完成前 items 为空且无 synced_at（调用方需区分
+        「尚未同步」与「同步后为空」，方案 4.3）。
+        """
+        k = str(kind or "playlists").strip().lower()
+        if k not in ("albums", "songs", "playlists", "artists"):
+            k = "playlists"
+        query = {key: val for key, val in params.items() if val is not None}
+        return self._request("GET", f"/apple-library/{k}", params=query)[1] or {}
+
+    def apple_library_playlist_tracks(self, playlist_id: str) -> dict:
+        """GET /apple-library/playlists/{id}/tracks：读媒体库歌单曲目（缓存）
+
+        ``playlist_id`` 必须是媒体库侧 ``p.`` 前缀 ID（不是目录侧 ``pl.``），
+        且上游对超长 ID 直接返回 400（方案 R3-6 的 64 字符上限来源）。
+
+        返回 ``AppleLibraryTracks``：``{playlist_id, items, total, read_at?}``。
+        """
+        pid = quote(str(playlist_id), safe="")
+        return self._request("GET", f"/apple-library/playlists/{pid}/tracks")[1] or {}
+
+    # ------------------------------------------------------------------
     # 配置
     # ------------------------------------------------------------------
     def get_config(self) -> dict:

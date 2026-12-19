@@ -2,6 +2,33 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.11.0（2026-12-19）
+
+### 重大变更
+
+- **卡住的任务能立刻让出 worker**：新增「协作式放弃」机制（`core/abortable.py`）——`_safe_get`、三平台 provider `_request`、取流链逐档、元数据重试、封面下载统一改为「可被放弃的等待」（≤0.2s 分段 + `abort_check`）。用户点暂停/删除后 worker 在 1 秒内让出，不再等上游请求自然返回（原最坏数分钟）；被放弃的 daemon 线程拿到响应后自行关闭连接后退出，不写盘、不累积泄漏
+- **任务删除语义修正**：删除对「下载中/已暂停/等待中」三态统一生效。消除「暂停全部后立即删除反而继续下载」缺陷（原实现会抹掉尚未被 worker 消费的暂停标记）与 `.part` 孤儿（新增独立清理执行点，不依赖 worker）
+- **中止登记升级为携带身份的载荷**：登记载荷含 `reason/song_id/platform/created_at/origin_status/artists/song_name/part_path`，消费时按三分支判定（行不存在=有效 / 身份匹配=有效 / 身份不匹配=作废），防 SQLite 复用 rowid 误伤新任务
+- **两类登记物理隔离**：中止登记（`_abort`，供下载循环成员判定）与待清理登记（`_pending_cleanup`，供清理执行点回收 `.part`）拆为两个独立结构，worker 侧 7 处清理点均不触及待清理登记
+- **等待中任务插队**：新增持久化两级优先级（`download_tasks.priority`，0=普通/1=优先）。下载队列改为优先级队列（`-priority, 入队序号, pk`），出堆时做惰性失效校验（序号过期即丢弃）。新增 `POST/DELETE /api/tasks/<pk>/prioritize` 与批量 `POST /api/tasks/prioritize`；取消置顶回队尾；重复置顶幂等
+- **四平台账号歌单**：`GET /api/accounts/<aid>/playlists` 解除「仅网易云」硬拦截，按平台分发。QQ 新增 `get_user_playlists`（自建 `/user/{uin}/created_songlists` + 收藏 `/user/{euin}/fav/songlists` 合并，缺加密 uin 时仅自建并提示）；酷狗新增 `get_user_playlists`（`/user/playlist` 补入路由白名单）；Apple 新增媒体库系列方法（`/apple-library/*`）与媒体库歌单适配器
+- **Apple 媒体库歌单入库**：新增 `playlists.catalog_ref` 列承载 catalog 侧标识（`external_id` 已被 `p.` ID 占用且是「已添加」唯一性判定键，不可复用）；`type` 列复用承载 `playlist_kind`。`favorites` 类（喜爱歌曲）无 catalog 对应物，入库时明确拒绝而非静默入库
+- **下载历史页放开在途删除**：判定顺序为「先判本行是否为在途 → 走任务删除语义；本行终态时才查同歌是否另有在途 → 维持阻断」。前端在途行复选框放开、删除文案区分「任务删除」与「记录删除」
+
+### 修复
+
+- **`暂停全部` 后删除任务仍在下载**：`delete_task` 原对 `paused`/`pending` 执行「清除中止登记」，会抹掉 `pause_all` 尚未被 worker 消费的标记，导致下载循环成员判定转 False、传输继续。现改为按 `origin_status` 统一登记，仍在传输时保留 `downloading` 来源并改原因为 `delete`
+- **`.part` 孤儿（同进程内暂停→删除）**：worker 在 `DownloadAborted` 的 pause 分支写入精确 `.part` 路径到待清理登记，删除已暂停任务时精确回收。**写入顺序硬约束**：`_consume_abort` 改为先读 `reason` 再分支（原实现先 `pop` 导致 reason 丢失、精确路径无法转存）
+- **`iter_content` 静默阻塞 60s**：`idle_timeout` 默认值 60 → 5，无数据静默场景阻塞窗口缩短一个数量级
+- **中止登记载荷与字符串比较失效**：载荷改为 dict 后，原 `self._abort.get(pk) == "delete"` 恒为假（删除竞态终检失效）；新增 `_abort_reason()` 统一读取
+
+### 其他
+
+- `models.py` 同步 7 处优先级列 + 5 处 `catalog_ref` 列；**`_migrate_song_ids_to_text` 表重建迁移的 CREATE/INSERT 列清单已同步含 `priority`**（漏改会让存量库升级丢列，阻断级）
+- 启动恢复与在途列表排序纳入优先级（`priority DESC + created_at + pk`）；「下载中置顶」语义保持
+- 新增测试 `test_abortable.py`（9 项）、`test_user_playlists.py`（14 项）；`test_task_control.py` 新增 T36–T49（14 项）
+- 版本升至 0.11.0（version.txt / README / 技术文档 / test_app_smoke / api.py 模块头路由清单）
+
 ## 0.10.1（2026-12-17）
 
 ### 重大变更
