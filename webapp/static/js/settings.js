@@ -36,6 +36,16 @@ async function loadSettings() {
         toggleCustomKugouUrl();
 
         form.output_dir.value = s.output_dir || "";
+        // 分类路径模板：匹配内置预设则选中预设，否则选「自定义」并填入文本框
+        const tplVal = s.path_template || "{artist}";
+        const tplPreset = document.getElementById("path-template-preset");
+        const tplCustom = document.getElementById("path-template-custom");
+        if (tplPreset && tplCustom) {
+            const presets = ["{artist}", "{artist}/{album}", "{platform}/{artist}", "{artist}/{year}"];
+            tplPreset.value = presets.includes(tplVal) ? tplVal : "__custom__";
+            tplCustom.value = tplVal;
+            togglePathTemplateInput();
+        }
         form.apple_api_auto_start.checked = s.apple_api_auto_start !== "false";
         form.apple_api_port.value = s.apple_api_port || "45604";
         form.apple_storefront.value = s.apple_storefront || "";
@@ -95,6 +105,9 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         use_custom_kugou_api_url: form.use_custom_kugou_api_url.checked ? "true" : "false",
         kugou_api_base_url: form.use_custom_kugou_api_url.checked ? form.kugou_api_base_url.value.trim() : "",
         output_dir: form.output_dir.value.trim(),
+        path_template: form.path_template_preset.value === "__custom__"
+            ? form.path_template.value.trim()
+            : form.path_template_preset.value,
         apple_api_auto_start: form.apple_api_auto_start.checked ? "true" : "false",
         apple_api_port: form.apple_api_port.value.trim(),
         apple_storefront: form.apple_storefront.value.trim(),
@@ -140,6 +153,19 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         showToast(e.message, "错误");
     }
 });
+
+// 分类路径模板：选「自定义…」时启用文本框，选预设时回填并禁用
+function togglePathTemplateInput() {
+    const preset = document.getElementById("path-template-preset");
+    const custom = document.getElementById("path-template-custom");
+    if (!preset || !custom) return;
+    const isCustom = preset.value === "__custom__";
+    custom.classList.toggle("d-none", !isCustom);
+    custom.disabled = !isCustom;
+    if (!isCustom) custom.value = preset.value;
+}
+
+document.getElementById("path-template-preset").addEventListener("change", togglePathTemplateInput);
 
 // 自定义URL切换
 function toggleCustomUrl() {

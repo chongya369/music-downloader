@@ -578,6 +578,9 @@ DEFAULT_SETTINGS = {
     # Web 服务监听地址（host:port，* 表示监听所有网卡）
     "web_port": "*:45600",
     "output_dir": "downloads",
+    # 下载分类路径模板：用 / 分隔多级目录，支持 {artist}/{artists}/{album}/
+    # {title}/{year}/{platform}/{quality}/{playlist}；默认 {artist} 与现状等价
+    "path_template": "{artist}",
     # 文件名包含专辑名（歌手 - 歌名 [专辑].ext）：同歌手同名不同版本可共存
     "filename_include_album": "true",
     # 同名文件已存在时覆盖重新下载（关闭时跳过下载并按成功处理）

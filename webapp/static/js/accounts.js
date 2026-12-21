@@ -445,11 +445,18 @@ function bindEvents() {
                 const data = await api("/api/accounts");
                 const acc = data.data.find(x => x.id == id);
                 if (!acc) return;
+                // 打开编辑弹窗前停掉全部扫码轮询，并清空 QR 面板残留
+                stopAllQrPollingEverywhere();
+                resetEditQrState();
                 document.getElementById("edit-id").value = acc.id;
+                document.getElementById("edit-platform-key").value = acc.platform || "";
                 document.getElementById("edit-platform").value = acc.platform_name || PLATFORM_NAMES[acc.platform] || acc.platform;
+                document.getElementById("edit-last-check-hint").textContent =
+                    `上次校验：${acc.last_check_at || "从未校验"}；Cookie 失效可用下方扫码重新登录`;
                 document.getElementById("edit-name").value = acc.name;
                 document.getElementById("edit-cookie").value = "";
                 document.getElementById("edit-quota").value = acc.quota_limit;
+                updateEditPlatformUI(acc.platform || "");
                 bootstrap.Modal.getOrCreateInstance(document.getElementById("edit-account-modal")).show();
             } catch (e) {
                 showToast(e.message, "错误");
@@ -550,64 +557,76 @@ const PLATFORM_ADD_HINTS = {
 };
 
 // ======================================================================
-// 酷狗扫码登录：轮询状态与清理函数
+// 扫码登录（添加弹窗 / 编辑弹窗共用同一套轮询逻辑）：
+// scope 取 "add" / "edit"，DOM id 由 QR_UI 显式映射表给出，禁止按前缀拼接
+// （add 弹窗的面板/图片/状态 id 无 add- 前缀，仅 cookie 回填框为 add-cookie）
 // 注意：必须定义在 updateAddPlatformUI 之前——页面加载时顶层调用
-// updateAddPlatformUI → stopKugouQrPolling，若 let 变量声明在其后
+// updateAddPlatformUI → stopNcmQrPolling，若 let 变量声明在其后
 // 会触发 TDZ ReferenceError 中断整个脚本，导致所有事件绑定失效
 // ======================================================================
+const QR_UI = {
+    add: {
+        cookie: "add-cookie",
+        ncm: { section: "ncm-qr-section", btn: "btn-ncm-qr", panel: "ncm-qr-panel", img: "ncm-qr-img", status: "ncm-qr-status" },
+        kugou: { section: "kugou-qr-section", btn: "btn-kugou-qr", panel: "kugou-qr-panel", img: "kugou-qr-img", status: "kugou-qr-status" },
+        qq: { section: "qq-qr-section", btnQq: "btn-qq-qr", btnWx: "btn-qq-wx-qr", panel: "qq-qr-panel", img: "qq-qr-img", status: "qq-qr-status" },
+    },
+    edit: {
+        cookie: "edit-cookie",
+        ncm: { section: "edit-ncm-qr-section", btn: "edit-ncm-qr-btn", panel: "edit-ncm-qr-panel", img: "edit-ncm-qr-img", status: "edit-ncm-qr-status" },
+        kugou: { section: "edit-kugou-qr-section", btn: "edit-kugou-qr-btn", panel: "edit-kugou-qr-panel", img: "edit-kugou-qr-img", status: "edit-kugou-qr-status" },
+        qq: { section: "edit-qq-qr-section", btnQq: "edit-qq-qr-btn", btnWx: "edit-qq-wx-qr-btn", panel: "edit-qq-qr-panel", img: "edit-qq-qr-img", status: "edit-qq-qr-status" },
+    },
+};
+
+function qrUi(scope) {
+    return QR_UI[scope] || QR_UI.add;
+}
+
+// 酷狗扫码登录：定时器为模块级单例（两弹窗不会同时轮询）
 let _kugouQrTimer = null;
 let _kugouQrKey = "";
 
-function stopKugouQrPolling() {
+function stopKugouQrPolling(scope) {
     if (_kugouQrTimer) {
         clearInterval(_kugouQrTimer);
         _kugouQrTimer = null;
     }
     _kugouQrKey = "";
-    const panel = document.getElementById("kugou-qr-panel");
+    const panel = document.getElementById(qrUi(scope).kugou.panel);
     if (panel) panel.classList.add("d-none");
 }
 
-// ======================================================================
 // QQ音乐扫码登录（QQ/微信）：状态与清理函数
-// 注意：与酷狗同理，必须定义在 updateAddPlatformUI 之前——页面加载时
-// 顶层调用 updateAddPlatformUI → stopQqQrPolling，若 let 变量声明在其后
-// 会触发 TDZ ReferenceError 中断整个脚本，导致所有事件绑定失效
-// ======================================================================
 let _qqQrTimer = null;
 let _qqQrIdentifier = "";
 
-function stopQqQrPolling() {
+function stopQqQrPolling(scope) {
     if (_qqQrTimer) {
         clearInterval(_qqQrTimer);
         _qqQrTimer = null;
     }
     _qqQrIdentifier = "";
-    const panel = document.getElementById("qq-qr-panel");
+    const panel = document.getElementById(qrUi(scope).qq.panel);
     if (panel) panel.classList.add("d-none");
 }
 
-// ======================================================================
 // 网易云扫码登录：状态与清理函数
-// 注意：与酷狗同理，必须定义在 updateAddPlatformUI 之前——页面加载时
-// 顶层调用 updateAddPlatformUI → stopNcmQrPolling，若 let 变量声明在其后
-// 会触发 TDZ ReferenceError 中断整个脚本，导致所有事件绑定失效
-// ======================================================================
 let _ncmQrTimer = null;
 let _ncmQrKey = "";
 
-function stopNcmQrPolling() {
+function stopNcmQrPolling(scope) {
     if (_ncmQrTimer) {
         clearInterval(_ncmQrTimer);
         _ncmQrTimer = null;
     }
     _ncmQrKey = "";
-    const panel = document.getElementById("ncm-qr-panel");
+    const panel = document.getElementById(qrUi(scope).ncm.panel);
     if (panel) panel.classList.add("d-none");
 }
 
 // 仅停止轮询、保留面板（800 过期等场景需要让提示保持可见）
-function stopNcmQrPollingKeepPanel() {
+function stopNcmQrPollingKeepPanel(scope) {
     if (_ncmQrTimer) {
         clearInterval(_ncmQrTimer);
         _ncmQrTimer = null;
@@ -615,40 +634,59 @@ function stopNcmQrPollingKeepPanel() {
     _ncmQrKey = "";
 }
 
-// A：抽函数统一管理「平台 -> UI」刷新逻辑
+// 停止某一弹窗范围内的三类轮询（隐藏对应面板）
+function stopAllQrPolling(scope) {
+    stopNcmQrPolling(scope);
+    stopKugouQrPolling(scope);
+    stopQqQrPolling(scope);
+}
+
+// 打开任一弹窗前 / 关闭任一弹窗后，停掉全部轮询（定时器为模块级单例）
+function stopAllQrPollingEverywhere() {
+    stopAllQrPolling("add");
+    stopAllQrPolling("edit");
+}
+
+// 按平台显隐某一弹窗（scope）的扫码区块；隐藏时停止对应轮询
+function updateQrSections(scope, platform) {
+    const ui = qrUi(scope);
+    const ncmSection = document.getElementById(ui.ncm.section);
+    if (ncmSection) {
+        if (platform === "netease") {
+            ncmSection.classList.remove("d-none");
+        } else {
+            ncmSection.classList.add("d-none");
+            stopNcmQrPolling(scope);
+        }
+    }
+    const kugouSection = document.getElementById(ui.kugou.section);
+    if (kugouSection) {
+        if (platform === "kugou") {
+            kugouSection.classList.remove("d-none");
+        } else {
+            kugouSection.classList.add("d-none");
+            stopKugouQrPolling(scope);
+        }
+    }
+    const qqSection = document.getElementById(ui.qq.section);
+    if (qqSection) {
+        if (platform === "qq") {
+            qqSection.classList.remove("d-none");
+        } else {
+            qqSection.classList.add("d-none");
+            stopQqQrPolling(scope);
+        }
+    }
+}
+
+// A：抽函数统一管理「平台 -> UI」刷新逻辑（添加弹窗）
 function updateAddPlatformUI(platform) {
     const cfg = PLATFORM_ADD_HINTS[platform] || PLATFORM_ADD_HINTS.netease;
     const cookieInput = document.getElementById("add-cookie");
     const hint = document.getElementById("add-cookie-hint");
-    const ncmQrSection = document.getElementById("ncm-qr-section");
-    const kugouQrSection = document.getElementById("kugou-qr-section");
-    const qqQrSection = document.getElementById("qq-qr-section");
     if (cookieInput) cookieInput.placeholder = cfg.placeholder;
     if (hint) hint.textContent = cfg.hint;
-    if (ncmQrSection) {
-        if (platform === "netease") {
-            ncmQrSection.classList.remove("d-none");
-        } else {
-            ncmQrSection.classList.add("d-none");
-            stopNcmQrPolling();
-        }
-    }
-    if (kugouQrSection) {
-        if (platform === "kugou") {
-            kugouQrSection.classList.remove("d-none");
-        } else {
-            kugouQrSection.classList.add("d-none");
-            stopKugouQrPolling();
-        }
-    }
-    if (qqQrSection) {
-        if (platform === "qq") {
-            qqQrSection.classList.remove("d-none");
-        } else {
-            qqQrSection.classList.add("d-none");
-            stopQqQrPolling();
-        }
-    }
+    updateQrSections("add", platform);
     // Apple Music：隐藏别名/Cookie/扫码/额度区，显示 Apple ID 登录表单
     const isApplePlatform = platform === APPLE_PLATFORM;
     const stdFields = document.getElementById("add-standard-fields");
@@ -662,6 +700,29 @@ function updateAddPlatformUI(platform) {
     }
 }
 
+// 编辑弹窗按平台刷新扫码区与 Cookie 提示（复用同一文案表）
+function updateEditPlatformUI(platform) {
+    const cfg = PLATFORM_ADD_HINTS[platform];
+    const hint = document.getElementById("edit-cookie-hint");
+    if (hint) hint.textContent = "留空表示不修改 Cookie。" + (cfg ? cfg.hint : "");
+    updateQrSections("edit", platform);
+}
+
+// 编辑弹窗打开时清空扫码面板残留（图片与状态文案）
+function resetEditQrState() {
+    const ui = qrUi("edit");
+    for (const key of ["ncm", "kugou", "qq"]) {
+        const img = document.getElementById(ui[key].img);
+        const status = document.getElementById(ui[key].status);
+        if (img) img.removeAttribute("src");
+        if (status) {
+            status.textContent = key === "ncm"
+                ? "请使用网易云音乐APP扫描二维码登录"
+                : (key === "kugou" ? "请使用酷狗音乐APP扫描二维码登录" : "请扫描二维码登录");
+        }
+    }
+}
+
 // 手动切换平台 → 刷新 UI
 document.getElementById("add-platform").addEventListener("change", function() {
     updateAddPlatformUI(this.value);
@@ -670,20 +731,26 @@ document.getElementById("add-platform").addEventListener("change", function() {
 // 页面加载即同步一次：select 初始即非默认平台（如 kugou）时不依赖 change 事件
 updateAddPlatformUI(document.getElementById("add-platform").value);
 
-document.getElementById("btn-kugou-qr").addEventListener("click", async function() {
-    const btn = this;
-    btn.disabled = true;
+async function startKugouQrLogin(scope) {
+    const ui = qrUi(scope);
+    const btn = document.getElementById(ui.kugou.btn);
+    if (btn) btn.disabled = true;
     // 先清理残留轮询（内部会隐藏面板），必须在显示面板之前调用，
     // 否则面板显示后又被隐藏，二维码生成后也不可见
-    stopKugouQrPolling();
+    stopKugouQrPolling("add");
+    stopKugouQrPolling("edit");
     // 冷启内置 kugou-api 最长可达 60s（onefile/node pkg 解压），覆盖默认 15s
-    document.getElementById("kugou-qr-status").textContent = "正在生成二维码，请稍候…";
-    document.getElementById("kugou-qr-panel").classList.remove("d-none");
+    const initStatus = document.getElementById(ui.kugou.status);
+    if (initStatus) initStatus.textContent = "正在生成二维码，请稍候…";
+    const initPanel = document.getElementById(ui.kugou.panel);
+    if (initPanel) initPanel.classList.remove("d-none");
     try {
         const data = await api("/api/kugou/qr/create", { method: "POST", timeout: 70000 });
         _kugouQrKey = data.data.key;
-        document.getElementById("kugou-qr-img").src = data.data.qr_img;
-        document.getElementById("kugou-qr-status").textContent = "请使用酷狗音乐APP扫描二维码登录";
+        const imgEl = document.getElementById(ui.kugou.img);
+        if (imgEl) imgEl.src = data.data.qr_img;
+        const readyStatus = document.getElementById(ui.kugou.status);
+        if (readyStatus) readyStatus.textContent = "请使用酷狗音乐APP扫描二维码登录";
         // 2.5s 轮询扫码状态
         _kugouQrTimer = setInterval(async () => {
             try {
@@ -693,53 +760,60 @@ document.getElementById("btn-kugou-qr").addEventListener("click", async function
                     timeout: 30000,
                 });
                 const st = resp.data.status;
-                const statusEl = document.getElementById("kugou-qr-status");
+                const statusEl = document.getElementById(ui.kugou.status);
                 if (st === 1) {
-                    statusEl.textContent = "等待扫码…";
+                    if (statusEl) statusEl.textContent = "等待扫码…";
                 } else if (st === 2) {
-                    statusEl.textContent = "已扫码，请在手机上确认登录";
+                    if (statusEl) statusEl.textContent = "已扫码，请在手机上确认登录";
                 } else if (st === 4) {
-                    stopKugouQrPolling();
-                    document.getElementById("add-cookie").value = resp.data.cookie || "";
-                    statusEl.textContent = "✅ 登录成功，Cookie 已自动填入";
+                    stopKugouQrPolling(scope);
+                    const cookieInput = document.getElementById(ui.cookie);
+                    if (cookieInput) cookieInput.value = resp.data.cookie || "";
+                    if (statusEl) statusEl.textContent = "✅ 登录成功，Cookie 已自动填入";
                     showToast("酷狗扫码登录成功，Cookie 已填入", "成功");
                 } else if (st === 3) {
-                    stopKugouQrPolling();
-                    statusEl.textContent = "用户已取消授权，请重新点击「扫码登录」";
+                    stopKugouQrPolling(scope);
+                    if (statusEl) statusEl.textContent = "用户已取消授权，请重新点击「扫码登录」";
                 } else if (st === 0) {
-                    stopKugouQrPolling();
-                    statusEl.textContent = "二维码已过期，请重新点击「扫码登录」";
+                    stopKugouQrPolling(scope);
+                    if (statusEl) statusEl.textContent = "二维码已过期，请重新点击「扫码登录」";
                 }
             } catch (e) {
                 // 轮询失败（服务重启中/网络抖动）：给出可见提示，下一轮继续
-                const statusEl = document.getElementById("kugou-qr-status");
+                const statusEl = document.getElementById(ui.kugou.status);
                 if (statusEl) statusEl.textContent = `状态查询失败（${e.message}），重试中…`;
             }
         }, 2500);
     } catch (e) {
         showToast(e.message, "错误");
     } finally {
-        btn.disabled = false;
+        if (btn) btn.disabled = false;
     }
-});
+}
 
 // 网易云扫码登录（后端已把上游 code 映射为酷狗语义 status：
 // 0=过期 1=等待扫码 2=已扫码待确认 4=成功（含 cookie）；
 // 网易云无"用户拒绝"态，status 3 不会出现）
-document.getElementById("btn-ncm-qr").addEventListener("click", async function() {
-    const btn = this;
-    btn.disabled = true;
+async function startNcmQrLogin(scope) {
+    const ui = qrUi(scope);
+    const btn = document.getElementById(ui.ncm.btn);
+    if (btn) btn.disabled = true;
     // 先清理残留轮询（内部会隐藏面板），必须在显示面板之前调用，
     // 否则面板显示后又被隐藏，二维码生成后也不可见
-    stopNcmQrPolling();
+    stopNcmQrPolling("add");
+    stopNcmQrPolling("edit");
     // 冷启内置 ncm-api 最长可达 60s（onefile 解压），覆盖默认 15s
-    document.getElementById("ncm-qr-status").textContent = "正在生成二维码，请稍候…";
-    document.getElementById("ncm-qr-panel").classList.remove("d-none");
+    const initStatus = document.getElementById(ui.ncm.status);
+    if (initStatus) initStatus.textContent = "正在生成二维码，请稍候…";
+    const initPanel = document.getElementById(ui.ncm.panel);
+    if (initPanel) initPanel.classList.remove("d-none");
     try {
         const data = await api("/api/ncm/qr/create", { method: "POST", timeout: 70000 });
         _ncmQrKey = data.data.key;
-        document.getElementById("ncm-qr-img").src = data.data.qr_img;
-        document.getElementById("ncm-qr-status").textContent = "请使用网易云音乐APP扫描二维码登录";
+        const imgEl = document.getElementById(ui.ncm.img);
+        if (imgEl) imgEl.src = data.data.qr_img;
+        const readyStatus = document.getElementById(ui.ncm.status);
+        if (readyStatus) readyStatus.textContent = "请使用网易云音乐APP扫描二维码登录";
         // 2.5s 轮询扫码状态
         _ncmQrTimer = setInterval(async () => {
             try {
@@ -749,51 +823,56 @@ document.getElementById("btn-ncm-qr").addEventListener("click", async function()
                     timeout: 30000,
                 });
                 const st = resp.data.status;
-                const statusEl = document.getElementById("ncm-qr-status");
+                const statusEl = document.getElementById(ui.ncm.status);
                 if (st === 1) {
-                    statusEl.textContent = "等待扫码…";
+                    if (statusEl) statusEl.textContent = "等待扫码…";
                 } else if (st === 2) {
-                    statusEl.textContent = "已扫码，请在手机上确认登录";
+                    if (statusEl) statusEl.textContent = "已扫码，请在手机上确认登录";
                 } else if (st === 4) {
-                    stopNcmQrPolling();
-                    document.getElementById("add-cookie").value = resp.data.cookie || "";
-                    statusEl.textContent = "✅ 登录成功，Cookie 已自动填入";
+                    stopNcmQrPolling(scope);
+                    const cookieInput = document.getElementById(ui.cookie);
+                    if (cookieInput) cookieInput.value = resp.data.cookie || "";
+                    if (statusEl) statusEl.textContent = "✅ 登录成功，Cookie 已自动填入";
                     showToast("网易云扫码登录成功，Cookie 已填入", "成功");
                 } else if (st === 0) {
                     // 仅停止轮询、保留面板：让"已过期"提示可见（隐藏面板会导致
                     // 成功前一轮的校验结果写到不可见元素上，用户什么都看不到）
-                    stopNcmQrPollingKeepPanel();
-                    statusEl.textContent = "二维码已过期，请重新点击「扫码登录」";
+                    stopNcmQrPollingKeepPanel(scope);
+                    if (statusEl) statusEl.textContent = "二维码已过期，请重新点击「扫码登录」";
                 }
             } catch (e) {
                 // 轮询失败（服务重启中/网络抖动）：给出可见提示，下一轮继续
-                const statusEl = document.getElementById("ncm-qr-status");
+                const statusEl = document.getElementById(ui.ncm.status);
                 if (statusEl) statusEl.textContent = `状态查询失败（${e.message}），重试中…`;
             }
         }, 2500);
     } catch (e) {
         showToast(e.message, "错误");
-        stopNcmQrPolling();
+        stopNcmQrPolling(scope);
     } finally {
-        btn.disabled = false;
+        if (btn) btn.disabled = false;
     }
-});
+}
 
 // QQ音乐扫码登录：QQ/微信共用一套面板与轮询（login_type 区分）。
 // 后端已把上游 event 码映射为酷狗语义 status：
 // 0=过期 1=等待扫码 2=已扫码待确认 3=用户拒绝 4=成功（含 cookie）
-async function startQqQrLogin(loginType) {
-    const btnQq = document.getElementById("btn-qq-qr");
-    const btnWx = document.getElementById("btn-qq-wx-qr");
+async function startQqQrLogin(loginType, scope) {
+    const ui = qrUi(scope);
+    const btnQq = document.getElementById(ui.qq.btnQq);
+    const btnWx = document.getElementById(ui.qq.btnWx);
     const btn = loginType === "wx" ? btnWx : btnQq;
-    btnQq.disabled = true;
-    btnWx.disabled = true;
+    if (btnQq) btnQq.disabled = true;
+    if (btnWx) btnWx.disabled = true;
     // 先清理残留轮询（内部会隐藏面板），必须在显示面板之前调用，
     // 否则面板显示后又被隐藏，二维码生成后也不可见
-    stopQqQrPolling();
+    stopQqQrPolling("add");
+    stopQqQrPolling("edit");
     // 冷启内置 qqmusic-api 最长可达 60s（onefile 自解压），覆盖默认 15s
-    document.getElementById("qq-qr-status").textContent = "正在生成二维码，请稍候…";
-    document.getElementById("qq-qr-panel").classList.remove("d-none");
+    const initStatus = document.getElementById(ui.qq.status);
+    if (initStatus) initStatus.textContent = "正在生成二维码，请稍候…";
+    const initPanel = document.getElementById(ui.qq.panel);
+    if (initPanel) initPanel.classList.remove("d-none");
     try {
         const data = await api("/api/qq/qr/create", {
             method: "POST",
@@ -801,10 +880,14 @@ async function startQqQrLogin(loginType) {
             timeout: 70000,
         });
         _qqQrIdentifier = data.data.identifier;
-        document.getElementById("qq-qr-img").src = data.data.qr_img;
-        document.getElementById("qq-qr-status").textContent = loginType === "wx"
-            ? "请使用微信扫描二维码登录"
-            : "请使用手机QQ扫描二维码登录";
+        const imgEl = document.getElementById(ui.qq.img);
+        if (imgEl) imgEl.src = data.data.qr_img;
+        const readyStatus = document.getElementById(ui.qq.status);
+        if (readyStatus) {
+            readyStatus.textContent = loginType === "wx"
+                ? "请使用微信扫描二维码登录"
+                : "请使用手机QQ扫描二维码登录";
+        }
         // 2.5s 轮询扫码状态
         _qqQrTimer = setInterval(async () => {
             try {
@@ -814,51 +897,88 @@ async function startQqQrLogin(loginType) {
                     timeout: 30000,
                 });
                 const st = resp.data.status;
-                const statusEl = document.getElementById("qq-qr-status");
+                const statusEl = document.getElementById(ui.qq.status);
                 if (st === 1) {
-                    statusEl.textContent = "等待扫码…";
+                    if (statusEl) statusEl.textContent = "等待扫码…";
                 } else if (st === 2) {
-                    statusEl.textContent = "已扫码，请在手机上确认登录";
+                    if (statusEl) statusEl.textContent = "已扫码，请在手机上确认登录";
                 } else if (st === 4) {
-                    stopQqQrPolling();
-                    document.getElementById("add-cookie").value = resp.data.cookie || "";
-                    statusEl.textContent = "✅ 登录成功，Cookie 已自动填入";
+                    stopQqQrPolling(scope);
+                    const cookieInput = document.getElementById(ui.cookie);
+                    if (cookieInput) cookieInput.value = resp.data.cookie || "";
+                    if (statusEl) statusEl.textContent = "✅ 登录成功，Cookie 已自动填入";
                     showToast("QQ音乐扫码登录成功，Cookie 已填入", "成功");
                 } else if (st === 3) {
-                    stopQqQrPolling();
-                    statusEl.textContent = "用户已拒绝授权，请重新点击「扫码登录」";
+                    stopQqQrPolling(scope);
+                    if (statusEl) statusEl.textContent = "用户已拒绝授权，请重新点击「扫码登录」";
                 } else if (st === 0) {
-                    stopQqQrPolling();
-                    statusEl.textContent = "二维码已过期，请重新点击「扫码登录」";
+                    stopQqQrPolling(scope);
+                    if (statusEl) statusEl.textContent = "二维码已过期，请重新点击「扫码登录」";
                 }
             } catch (e) {
                 // 轮询失败（服务重启中/网络抖动）：给出可见提示，下一轮继续
-                const statusEl = document.getElementById("qq-qr-status");
+                const statusEl = document.getElementById(ui.qq.status);
                 if (statusEl) statusEl.textContent = `状态查询失败（${e.message}），重试中…`;
             }
         }, 2500);
     } catch (e) {
         showToast(e.message, "错误");
-        stopQqQrPolling();
+        stopQqQrPolling(scope);
     } finally {
-        btnQq.disabled = false;
-        btnWx.disabled = false;
+        if (btnQq) btnQq.disabled = false;
+        if (btnWx) btnWx.disabled = false;
     }
 }
 
+document.getElementById("btn-kugou-qr").addEventListener("click", function() {
+    startKugouQrLogin("add");
+});
+document.getElementById("btn-ncm-qr").addEventListener("click", function() {
+    startNcmQrLogin("add");
+});
 document.getElementById("btn-qq-qr").addEventListener("click", function() {
-    startQqQrLogin("qq");
+    startQqQrLogin("qq", "add");
 });
 document.getElementById("btn-qq-wx-qr").addEventListener("click", function() {
-    startQqQrLogin("wx");
+    startQqQrLogin("wx", "add");
 });
+
+// 编辑弹窗扫码入口（与添加弹窗共用同一套轮询函数）
+const editNcmQrBtn = document.getElementById("edit-ncm-qr-btn");
+if (editNcmQrBtn) {
+    editNcmQrBtn.addEventListener("click", function() {
+        startNcmQrLogin("edit");
+    });
+}
+const editKugouQrBtn = document.getElementById("edit-kugou-qr-btn");
+if (editKugouQrBtn) {
+    editKugouQrBtn.addEventListener("click", function() {
+        startKugouQrLogin("edit");
+    });
+}
+const editQqQrBtn = document.getElementById("edit-qq-qr-btn");
+if (editQqQrBtn) {
+    editQqQrBtn.addEventListener("click", function() {
+        startQqQrLogin("qq", "edit");
+    });
+}
+const editQqWxQrBtn = document.getElementById("edit-qq-wx-qr-btn");
+if (editQqWxQrBtn) {
+    editQqWxQrBtn.addEventListener("click", function() {
+        startQqQrLogin("wx", "edit");
+    });
+}
 
 // 弹窗关闭时停止轮询
 document.getElementById("add-account-modal").addEventListener("hidden.bs.modal", function() {
-    stopNcmQrPolling();
-    stopKugouQrPolling();
-    stopQqQrPolling();
+    stopAllQrPollingEverywhere();
     resetAppleAddForm();
+});
+document.getElementById("edit-account-modal").addEventListener("hidden.bs.modal", function() {
+    stopAllQrPollingEverywhere();
+});
+document.getElementById("edit-account-modal").addEventListener("show.bs.modal", function() {
+    stopAllQrPollingEverywhere();
 });
 
 // 重置 Apple 添加表单状态（密码/验证码只存在输入框，不落库）
@@ -985,6 +1105,7 @@ document.getElementById("add-account-modal").addEventListener("show.bs.modal", f
         const target = Array.from(select.options).find(o => o.value === currentPlatform);
         if (target && !target.disabled) select.value = currentPlatform;
     }
+    stopAllQrPollingEverywhere();
     resetAppleAddForm();
     updateAddPlatformUI(document.getElementById("add-platform").value);
 });
@@ -1004,11 +1125,11 @@ document.getElementById("btn-edit-account").addEventListener("click", async func
     const btn = this;
     btn.disabled = true;
     try {
-        await api(`/api/accounts/${id}`, {
+        const data = await api(`/api/accounts/${id}`, {
             method: "PUT",
             body: JSON.stringify(payload),
         });
-        showToast("已保存");
+        showToast(data.msg || "已保存", "成功");
         bootstrap.Modal.getInstance(document.getElementById("edit-account-modal")).hide();
         loadAccounts();
     } catch (e) {

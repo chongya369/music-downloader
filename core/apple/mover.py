@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from core.downloader import Downloader, build_filename, sanitize_filename
+from core.path_template import render as render_path_template
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +47,13 @@ def split_primary_artist(artists: str) -> str:
 def move_to_deen(cache_path: str | Path, output_dir: str | Path, *,
                  title: str, artists: str, album: str = "",
                  ext: str | None = None, file_size: int | None = None,
-                 include_album: bool = True, overwrite: bool = False) -> MoveOutcome:
-    """将缓存文件按 Deen 规则搬到 output_dir/<主歌手>/<歌手> - 歌名 [专辑].ext。
+                 include_album: bool = True, overwrite: bool = False,
+                 path_template: str = "{artist}",
+                 playlist_name: str = "") -> MoveOutcome:
+    """将缓存文件按 Deen 规则搬到 output_dir/<分类路径模板>/<歌手> - 歌名 [专辑].ext。
 
+    path_template / playlist_name 为新增带默认值形参：默认 {artist} 与旧行为等价，
+    playlist_name 提供 {playlist} 变量的值（Apple 侧由调用方传入 task.playlist_name）。
     抛出 MoveError（中文原因）表示搬运未完成；缓存文件在可恢复场景下保留。
     """
     src = Path(cache_path)
@@ -75,10 +80,20 @@ def move_to_deen(cache_path: str | Path, output_dir: str | Path, *,
     primary = split_primary_artist(artist_text)
     filename = build_filename(artist_text, title_text, use_ext,
                               album if include_album else "")
+    # Apple 侧变量：{artist}/{artists}/{album}/{title}/{playlist} 有值；
+    # {year} 无来源、{quality} 语义与三平台音质档不可比，对应段按空值丢弃
+    sub_dir = "/".join(render_path_template(path_template, {
+        "artist": primary,
+        "artists": artist_text,
+        "album": album or "",
+        "title": title_text,
+        "platform": "apple",
+        "playlist": playlist_name or "",
+    }))
 
     try:
         downloader = Downloader(output_dir=Path(output_dir), overwrite=bool(overwrite))
-        target = downloader.target_path(sub_dir=primary, filename=filename)
+        target = downloader.target_path(sub_dir=sub_dir, filename=filename)
     except OSError as e:
         raise MoveError(f"目标目录不可写: {e}") from e
 

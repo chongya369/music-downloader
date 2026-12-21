@@ -43,6 +43,7 @@ def _apple_settings() -> dict:
     """读取 Apple 相关设置（默认值兜底；不依赖 app context）。"""
     out = {}
     for k in ("output_dir", "overwrite_existing", "filename_include_album",
+              "path_template",
               "apple_api_auto_start", "apple_api_port",
               "apple_storefront", "apple_lossless_format",
               "apple_quality_priority", "apple_timeout_seconds",
@@ -999,6 +1000,8 @@ class AppleManager:
                 title=title or album_name, artists=artists,
                 album=album, file_size=_to_int(fsize, 0) or None,
                 include_album=include_album, overwrite=overwrite,
+                path_template=str(settings.get("path_template") or "{artist}"),
+                playlist_name=task.playlist_name or "",
             )
         except MoveError as e:
             self._fail_job(job, ReasonCode.APPLE_MOVE_FAILED, str(e))

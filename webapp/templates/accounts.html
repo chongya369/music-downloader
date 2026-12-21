@@ -204,9 +204,11 @@
             </div>
             <div class="modal-body">
                 <input type="hidden" id="edit-id">
+                <input type="hidden" id="edit-platform-key">
                 <div class="mb-3">
                     <label class="form-label">平台</label>
                     <input type="text" class="form-control" id="edit-platform" readonly>
+                    <div class="form-text" id="edit-last-check-hint"></div>
                 </div>
                 <div class="mb-3">
                     <label class="form-label">账号别名</label>
@@ -215,6 +217,42 @@
                 <div class="mb-3">
                     <label class="form-label">Cookie（留空不修改）</label>
                     <textarea class="form-control" id="edit-cookie" rows="3" placeholder="留空表示不修改 Cookie"></textarea>
+                    <div class="form-text" id="edit-cookie-hint"></div>
+                </div>
+                <!-- 网易云扫码登录（编辑态，仅 netease 显示） -->
+                <div class="mb-3 d-none" id="edit-ncm-qr-section">
+                    <button type="button" class="btn btn-outline-danger btn-sm" id="edit-ncm-qr-btn">
+                        <i class="bi bi-qr-code"></i> 扫码登录（网易云APP扫码，自动填入 Cookie）
+                    </button>
+                    <div id="edit-ncm-qr-panel" class="text-center mt-2 d-none">
+                        <img id="edit-ncm-qr-img" alt="网易云登录二维码" class="img-thumbnail" style="max-width:200px;">
+                        <div class="form-text" id="edit-ncm-qr-status">请使用网易云音乐APP扫描二维码登录</div>
+                    </div>
+                </div>
+                <!-- 酷狗扫码登录（编辑态，仅 kugou 显示） -->
+                <div class="mb-3 d-none" id="edit-kugou-qr-section">
+                    <button type="button" class="btn btn-outline-success btn-sm" id="edit-kugou-qr-btn">
+                        <i class="bi bi-qr-code"></i> 扫码登录（酷狗APP扫码，自动填入 Cookie）
+                    </button>
+                    <div id="edit-kugou-qr-panel" class="text-center mt-2 d-none">
+                        <img id="edit-kugou-qr-img" alt="酷狗登录二维码" class="img-thumbnail" style="max-width:200px;">
+                        <div class="form-text" id="edit-kugou-qr-status">请使用酷狗音乐APP扫描二维码登录</div>
+                    </div>
+                </div>
+                <!-- QQ音乐扫码登录（编辑态，仅 qq 显示，QQ/微信二选一） -->
+                <div class="mb-3 d-none" id="edit-qq-qr-section">
+                    <div class="btn-group btn-group-sm" role="group">
+                        <button type="button" class="btn btn-outline-success" id="edit-qq-qr-btn">
+                            <i class="bi bi-qr-code"></i> QQ扫码登录
+                        </button>
+                        <button type="button" class="btn btn-outline-success" id="edit-qq-wx-qr-btn">
+                            <i class="bi bi-wechat"></i> 微信扫码登录
+                        </button>
+                    </div>
+                    <div id="edit-qq-qr-panel" class="text-center mt-2 d-none">
+                        <img id="edit-qq-qr-img" alt="QQ音乐登录二维码" class="img-thumbnail" style="max-width:200px;">
+                        <div class="form-text" id="edit-qq-qr-status">请扫描二维码登录</div>
+                    </div>
                 </div>
                 <div class="mb-3">
                     <label class="form-label">月度总额度（0=不限制）</label>

@@ -16,7 +16,7 @@
 - DELETE /api/songs/<pk>          删除记录（?delete_file=1 删文件并级联删除所有关联记录）
 - POST   /api/songs/batch-delete  批量删除选中的下载历史记录
 - POST   /api/songs/redownload    批量重新下载选中的下载历史记录
-- GET    /api/accounts/<aid>/playlists 获取指定账号的全部歌单（自建 + 收藏，本地分页）
+- GET    /api/accounts/<aid>/playlists 获取指定账号的全部歌单（四平台，本地分页）
 - GET    /api/discover/album-songs 获取专辑内歌曲列表（展示用；Apple 支持 kind=album|playlist）
 - GET    /api/apple/status         Apple Music（AMDL）服务状态（所有登录用户只读）
 - POST   /api/apple/start          启动内置 Apple Music（AMDL）服务（仅管理员，幂等）
@@ -454,8 +454,8 @@ def add_playlist():
         {"source": "3778678" 或 "https://music.163.com/playlist?id=xxx" 或榜单ID,
          "type": "official" 或 "user",
          "limit": 100,
-         "platform": "netease" / "qq" / "kugou",
-         "account_id": 可选，添加该歌单所用账号 ID（收藏歌单弹窗传入）}
+         "platform": "netease" / "qq" / "kugou" / "apple",
+         "account_id": 可选，添加该歌单所用账号 ID（收藏歌单弹窗传入，Apple 传则拒绝）}
     """
     data = _json_body()
     source = (data.get("source") or "").strip()
@@ -1612,6 +1612,15 @@ def save_settings():
             if out_err:
                 return jsonify({"code": 1, "msg": out_err}), 400
 
+    # 分类路径模板校验：非法直接 400 拒绝且不落库任何字段（不静默重置）；
+    # 必须在任何 Setting.set 之前执行
+    if "path_template" in data:
+        from core.path_template import validate as _validate_path_template
+        tpl_val = str(data.get("path_template") or "").strip()
+        tpl_err = _validate_path_template(tpl_val)
+        if tpl_err:
+            return jsonify({"code": 1, "msg": tpl_err}), 400
+
     port_changed = False
     warns = []
     for key, value in data.items():
@@ -1650,6 +1659,8 @@ def save_settings():
                 sf = ""
                 warns.append("apple_storefront 应为两位区域码，已重置为空")
             value = sf
+        elif key == "path_template":
+            value = str(value or "").strip()
         if key == "web_port" and str(value) != Setting.get("web_port", ""):
             port_changed = True
         Setting.set(key, str(value))
@@ -2576,6 +2587,28 @@ def _fetch_provider_user_playlists(client, platform: str, acc) -> dict:
             "notice": notice}
 
 
+def _validate_account_cookie(platform: str, cookie: str) -> str:
+    """Cookie 核心字段强校验：网易云 MUSIC_U / QQ uin(或 musicid) / 酷狗 token
+
+    添加与编辑账号共用同一校验，避免两套判定漂移。
+
+    Returns:
+        错误提示；空串表示通过
+    """
+    cookie = (cookie or "").strip()
+    if platform == "netease":
+        if "MUSIC_U" not in cookie:
+            return "Cookie 必须包含 MUSIC_U"
+    elif platform == "qq":
+        # 兼容网页 Cookie（uin/qqmusic_key）与新版服务端字段（musicid/musickey）
+        if "uin" not in cookie and "musicid" not in cookie:
+            return "Cookie 必须包含 uin（或 musicid）"
+    elif platform == "kugou":
+        if "token" not in cookie:
+            return "Cookie 必须包含 token（酷狗登录态核心字段）"
+    return ""
+
+
 @api_bp.route("/accounts", methods=["POST"])
 def add_account():
     """添加账号
@@ -2599,16 +2632,9 @@ def add_account():
         return jsonify({"code": 1, "msg": "请填写账号别名"})
 
     # Cookie 核心字段强校验：网易云 MUSIC_U / QQ uin / 酷狗 token
-    if platform == "netease":
-        if not cookie or "MUSIC_U" not in cookie:
-            return jsonify({"code": 1, "msg": "Cookie 必须包含 MUSIC_U"})
-    if platform == "qq":
-        # 兼容网页 Cookie（uin/qqmusic_key）与新版服务端字段（musicid/musickey）
-        if not cookie or ("uin" not in cookie and "musicid" not in cookie):
-            return jsonify({"code": 1, "msg": "Cookie 必须包含 uin（或 musicid）"})
-    if platform == "kugou":
-        if not cookie or "token" not in cookie:
-            return jsonify({"code": 1, "msg": "Cookie 必须包含 token（酷狗登录态核心字段）"})
+    cookie_err = _validate_account_cookie(platform, cookie)
+    if cookie_err:
+        return jsonify({"code": 1, "msg": cookie_err})
 
     # 新账号的 sort_order = 当前平台内最大值 + 1
     max_order = models.max_account_sort_order(platform)
@@ -2648,7 +2674,8 @@ def update_account(aid: int):
     """更新账号信息
 
     请求体：{"name","cookie","quota_limit","enabled"} 中任意字段
-    platform 在添加后不可修改；cookie 非空时重新测试登录（仅网易云）。
+    platform 在添加后不可修改；cookie 非空时先做与添加一致的核心字段校验，
+    再刷新账号信息（网易云 / QQ / 酷狗）。
     """
     acc = get_account(aid)
     if not acc:
@@ -2668,20 +2695,40 @@ def update_account(aid: int):
         changes["quota_limit"] = _safe_int(data["quota_limit"], acc.quota_limit, lo=0, hi=1000000)
     if "enabled" in data:
         changes["enabled"] = bool(data["enabled"])
-    if "cookie" in data and data["cookie"]:
-        changes["cookie"] = data["cookie"]
-        # cookie 变更需重新校验登录态：刷新字段并入同一条 UPDATE
-        refresh_fields, _hint = _refresh_account_info(acc, cookie=data["cookie"])
-        changes.update(refresh_fields)
+    cookie_submitted = False
+    refresh_fields: dict = {}
+    refresh_hint = ""
+    if "cookie" in data:
+        new_cookie = (data.get("cookie") or "").strip()
+        if new_cookie:
+            cookie_err = _validate_account_cookie(acc.platform, new_cookie)
+            if cookie_err:
+                return jsonify({"code": 1, "msg": cookie_err})
+            cookie_submitted = True
+            changes["cookie"] = new_cookie
+            # cookie 变更需重新校验登录态：刷新字段并入同一条 UPDATE
+            refresh_fields, refresh_hint = _refresh_account_info(acc, cookie=new_cookie)
+            changes.update(refresh_fields)
 
     if changes:
         with db_conn(write=True) as conn:
             models.update_account(conn, aid, **changes)
         for k, v in changes.items():
             setattr(acc, k, v)
+    platform_name = PLATFORM_NAMES.get(acc.platform, acc.platform)
+    extra = f" ({acc.nickname})" if acc.nickname else ""
+    msg = f"已更新: [{platform_name}] {acc.name}" + extra
+    if refresh_hint:
+        # 如网易云「Cookie 未生效，请重新扫码获取」以 hint 文案覆盖通用提示
+        msg = refresh_hint
+    elif cookie_submitted and not refresh_fields:
+        # 统一失败判定：本次提交了 cookie 且 refresh_fields 为空（覆盖 QQ/酷狗
+        # ok=False 与网易云异常 ({}, "") 路径），明确提示不静默
+        msg += "；Cookie 已更新，但账号信息刷新失败"
     return jsonify({
         "code": 0,
         "data": acc.to_dict(monthly_downloaded=_monthly_downloaded(acc.id)),
+        "msg": msg,
     })
 
 

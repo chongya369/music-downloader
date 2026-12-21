@@ -259,8 +259,17 @@ class Downloader:
     def target_path(self, sub_dir: str | None, filename: str) -> Path:
         base = self.output_dir
         if sub_dir:
-            base = base / sanitize_filename(sub_dir)
-            base.mkdir(parents=True, exist_ok=True)
+            # 支持模板渲染出的多级相对子目录（按 / 拆段），空段与 ./.. 丢弃
+            # 后再逐段 sanitize；单级 sub_dir 行为与原先逐字节一致
+            for raw_seg in str(sub_dir).split("/"):
+                raw_text = raw_seg.strip()
+                if not raw_text or raw_text in (".", ".."):
+                    continue
+                seg = sanitize_filename(raw_seg)
+                if not seg or seg in (".", ".."):
+                    continue
+                base = base / seg
+                base.mkdir(parents=True, exist_ok=True)
         path = base / filename
         # 路径长度保护：自动截断过长的文件名
         path = _fit_path(path)

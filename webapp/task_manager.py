@@ -47,6 +47,10 @@ from core.downloader import (
     sanitize_filename,
 )
 from core.metadata import write_tags
+from core.path_template import (
+    render as render_path_template,
+    variables as path_template_vars,
+)
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
 from core.apple.playlist_adapter import ApplePlaylistAdapter
@@ -1924,13 +1928,16 @@ class TaskManager:
     def _rebuilt_part_candidates(self, payload: dict) -> list[Path]:
         """按 R1-6 兜底规则重建 .part 候选路径
 
-        - 目录 = 输出目录 / 清洗后的主歌手名（artists 按 / 与 、拆分首段，
-          空值回退「群星」）
+        - 目录按下载同一路径模板渲染（默认 {artist} 等价旧「主歌手」目录）；
+          payload 只含 artists / song_name / platform，故模板引用 {album} /
+          {year} / {quality} / {playlist} 等不可重建变量时跳过并记 warning
+          （宁可残留 .part，绝不误删）
         - 文件主干 = 清洗后的「全部歌手 - 歌名」，覆盖带专辑后缀的变体
         - 扩展名不可知 ⇒ 匹配该目录下所有「以该主干开头且以 .part 结尾」的文件
         """
         artists = str(payload.get("artists") or "")
         song_name = str(payload.get("song_name") or "")
+        platform = str(payload.get("platform") or "")
         try:
             output_dir = Setting.get("output_dir", "downloads")
         except Exception:
@@ -1938,9 +1945,26 @@ class TaskManager:
         base = Path(output_dir)
         if not base.is_absolute():
             base = _ROOT / output_dir
+        try:
+            template = Setting.get("path_template", "{artist}") or "{artist}"
+        except Exception:
+            template = "{artist}"
+        non_rebuilt = path_template_vars(template) & {"album", "year", "quality", "playlist"}
+        if non_rebuilt:
+            logger.warning(
+                "兜底清理跳过：路径模板 %r 含无法重建的变量 %s（payload 仅含 artists/song_name/platform）",
+                template, ",".join(sorted(non_rebuilt)),
+            )
+            return []
         primary = re.split(r"[/、]", artists)[0].strip() if artists.strip() else ""
         primary = sanitize_filename(primary) if primary else "群星"
-        folder = base / primary
+        segments = render_path_template(template, {
+            "artist": primary,
+            "artists": artists,
+            "title": song_name,
+            "platform": platform,
+        })
+        folder = base.joinpath(*segments)
         if not folder.is_dir():
             return []
         stem = f"{sanitize_filename(artists or '未知歌手')} - {sanitize_filename(song_name or '未知歌曲')}"
@@ -2285,12 +2309,25 @@ class TaskManager:
             if _source_artists.strip() else ""
         primary_artist = sanitize_filename(primary_artist) if primary_artist else "群星"
 
+        # 分类目录路径模板渲染（仅影响落盘子目录；默认 {artist} 与现状逐字节等价）。
+        # 模板在 worker 线程读取：Setting.get 走进程级兜底路径（同 _get_downloader）。
+        path_template = Setting.get("path_template", "{artist}") or "{artist}"
+        sub_dir = "/".join(render_path_template(path_template, {
+            "artist": primary_artist,
+            "artists": artists or "",
+            "album": album_name or "",
+            "title": sname or "",
+            "year": year or "",
+            "platform": account.platform or "",
+            "quality": actual_level or "",
+            "playlist": pl_name or "",
+        }))
+
         # 下载文件（文件名保留全部歌手：build_filename(artists, sname)；
         # filename_include_album 开启时附加专辑名，同歌手同名不同版本
         # 不再生成同名文件互相冲突/被同名跳过误判为已下载。
-        # include_album 由 _get_downloader 在 app context 内读出带回——
-        # 本函数运行于 worker 线程，context 已在 _process_task 内退出，
-        # 此处不可再裸调 Setting.get）
+        # include_album 由 _get_downloader 读取；worker 线程无 app context 时
+        # Setting.get 走进程级兜底路径（models.get_db_path），可直接调用）
         downloader, include_album = self._get_downloader()
         filename = build_filename(artists, sname, ext, album_name if include_album else "")
 
@@ -2320,7 +2357,7 @@ class TaskManager:
             self._cur_stage = "transfer"
             outcome = downloader.download(
                 url=url,
-                sub_dir=primary_artist,
+                sub_dir=sub_dir,
                 filename=filename,
                 expected_size=size,
                 progress_callback=progress_cb,

@@ -218,6 +218,28 @@
                         <label class="form-label">下载目录</label>
                         <input type="text" class="form-control" name="output_dir" placeholder="downloads">
                     </div>
+                    <div class="col-md-12">
+                        <label class="form-label">分类路径模板</label>
+                        <div class="row g-2">
+                            <div class="col-md-4">
+                                <select class="form-select" id="path-template-preset" name="path_template_preset">
+                                    <option value="{artist}">按歌手（默认）</option>
+                                    <option value="{artist}/{album}">歌手 / 专辑</option>
+                                    <option value="{platform}/{artist}">平台 / 歌手</option>
+                                    <option value="{artist}/{year}">歌手 / 年份</option>
+                                    <option value="__custom__">自定义…</option>
+                                </select>
+                            </div>
+                            <div class="col-md-8">
+                                <input type="text" class="form-control d-none" id="path-template-custom" name="path_template" placeholder="{artist}/{album}">
+                            </div>
+                        </div>
+                        <div class="form-text">
+                            可用变量：<code>{artist}</code> 主歌手、<code>{artists}</code> 全部歌手、<code>{album}</code> 专辑名、<code>{title}</code> 曲名、<code>{year}</code> 发行年份、<code>{platform}</code> 平台、<code>{quality}</code> 实际音质档、<code>{playlist}</code> 来源歌单名；用 <code>/</code> 分隔多级目录（最多 6 级，模板最长 120 字符）。
+                            <br>仅影响后续新下载文件，不迁移已有文件；修改模板后「历史重下」会落到新路径，旧文件保留。Apple Music 无 <code>{year}</code>/<code>{quality}</code> 数据（对应段自动跳过）。
+                            <br>下载目录路径过长 + 多级模板在 Windows 下可能触发下载失败；渲染后相对路径超过 100 字符时自动回退为仅歌手目录。
+                        </div>
+                    </div>
                     <div class="col-md-4">
                         <label class="form-label">网易云音质</label>
                         <!-- 选项按音质从高到低排列（纯展示秩序，不参与降级逻辑） -->
