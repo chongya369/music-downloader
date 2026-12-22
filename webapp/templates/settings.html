@@ -199,8 +199,8 @@
                         <input type="text" class="form-control form-control-sm" name="apple_quality_priority" placeholder="alac,aac">
                     </div>
                     <div class="col-md-9">
-                        <label class="form-label small">缓存目录（留空 = 下载目录/.apple-cache）</label>
-                        <input type="text" class="form-control form-control-sm" name="apple_cache_dir" placeholder="留空使用 下载目录/.apple-cache">
+                        <label class="form-label small">缓存目录（固定为 下载目录/.apple-cache，自动推导）</label>
+                        <input type="text" class="form-control form-control-sm" name="apple_cache_dir" value="下载目录/.apple-cache" readonly>
                     </div>
                 </div>
                 <div class="form-text mt-2">Apple Music 功能依赖 AGPL-3.0 组件 AMDL（独立进程运行）；下载先落缓存目录，再按 Deen 命名规则搬运到下载目录。Apple 账号登录与账号管理已迁移至「账号管理」页的 Apple Music 页签。</div>
@@ -217,6 +217,7 @@
                     <div class="col-md-12">
                         <label class="form-label">下载目录</label>
                         <input type="text" class="form-control" name="output_dir" placeholder="downloads">
+                        <div class="form-text text-warning d-none" id="output-dir-fallback-hint"></div>
                     </div>
                     <div class="col-md-12">
                         <label class="form-label">分类路径模板</label>

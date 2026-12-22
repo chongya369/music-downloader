@@ -46,8 +46,7 @@ def _apple_settings() -> dict:
               "path_template",
               "apple_api_auto_start", "apple_api_port",
               "apple_storefront", "apple_lossless_format",
-              "apple_quality_priority", "apple_timeout_seconds",
-              "apple_cache_dir"):
+              "apple_quality_priority", "apple_timeout_seconds"):
         if k in models.DEFAULT_SETTINGS:
             out[k] = Setting.get(k, models.DEFAULT_SETTINGS[k])
     return out
@@ -990,7 +989,7 @@ class AppleManager:
             artists = artist_name
         if not album and kind == "album":
             album = str(record.get("name") or "")
-        output_dir = _resolve_output_dir(settings)
+        output_dir = _resolve_output_dir(settings, create_default=True)
         overwrite = str(settings.get("overwrite_existing") or "").lower() == "true"
         include_album = str(settings.get("filename_include_album") or "true").lower() != "false"
         fsize = main_slot.get("file_size")

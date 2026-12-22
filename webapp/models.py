@@ -621,6 +621,7 @@ DEFAULT_SETTINGS = {
     "apple_lossless_format": "alac",
     "apple_quality_priority": "alac,aac",
     "apple_timeout_seconds": "20",
+    # 已废弃、恒空：缓存目录固定为 <有效下载目录>/.apple-cache（保留键仅为兼容）
     "apple_cache_dir": "",
 }
 

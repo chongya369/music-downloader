@@ -36,6 +36,17 @@ async function loadSettings() {
         toggleCustomKugouUrl();
 
         form.output_dir.value = s.output_dir || "";
+        // 下载目录回退提示（配置目录不存在/非目录时后端回退默认目录）
+        const outHint = document.getElementById("output-dir-fallback-hint");
+        if (outHint) {
+            if (s.output_dir_fallback === "true" && s.output_dir_effective) {
+                outHint.textContent = "当前配置的下载目录不存在或不可用，实际使用默认下载目录：" + s.output_dir_effective;
+                outHint.classList.remove("d-none");
+            } else {
+                outHint.textContent = "";
+                outHint.classList.add("d-none");
+            }
+        }
         // 分类路径模板：匹配内置预设则选中预设，否则选「自定义」并填入文本框
         const tplVal = s.path_template || "{artist}";
         const tplPreset = document.getElementById("path-template-preset");
@@ -51,7 +62,6 @@ async function loadSettings() {
         form.apple_storefront.value = s.apple_storefront || "";
         form.apple_lossless_format.value = s.apple_lossless_format || "alac";
         form.apple_quality_priority.value = s.apple_quality_priority || "alac,aac";
-        form.apple_cache_dir.value = s.apple_cache_dir || "";
         // 音质按平台独立设置（后端未单独设置时已回填旧全局 level）
         form.level_netease.value = s.level_netease || "exhigh";
         form.level_qq.value = s.level_qq || "exhigh";
@@ -113,7 +123,6 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         apple_storefront: form.apple_storefront.value.trim(),
         apple_lossless_format: form.apple_lossless_format.value,
         apple_quality_priority: form.apple_quality_priority.value.trim(),
-        apple_cache_dir: form.apple_cache_dir.value.trim(),
         level_netease: form.level_netease.value,
         level_qq: form.level_qq.value,
         level_kugou: form.level_kugou.value,

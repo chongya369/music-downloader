@@ -24,6 +24,7 @@ import requests
 
 from core.providers import _proc
 from core.apple.client import AmdlClient, AmdlError
+from core.paths import resolve_output_dir as _resolve_paths_output_dir
 
 logger = logging.getLogger(__name__)
 
@@ -53,30 +54,38 @@ def _resolve_base_dir() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _resolve_output_dir(settings: dict, base_dir: Path | None = None) -> Path:
-    raw = str(settings.get("output_dir") or "downloads").strip() or "downloads"
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = (base_dir or _resolve_base_dir()) / raw
-    return p.resolve()
+def _resolve_output_dir(settings: dict, base_dir: Path | None = None,
+                        *, create_default: bool = False) -> Path:
+    """解析有效下载目录（委托 core.paths 统一解析器）。"""
+    out = _resolve_paths_output_dir(
+        settings.get("output_dir") if settings else None,
+        base_dir or _resolve_base_dir(),
+        create_default=create_default,
+    )
+    return out.path
 
 
-def resolve_cache_dir(settings: dict, base_dir: Path | None = None) -> Path:
-    """解析缓存目录：apple_cache_dir 非空时用其值，否则 <output_dir>/.apple-cache。"""
-    raw = str(settings.get("apple_cache_dir") or "").strip()
-    if raw:
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = (base_dir or _resolve_base_dir()) / raw
-        return p.resolve()
-    return (_resolve_output_dir(settings, base_dir) / ".apple-cache").resolve()
+def resolve_cache_dir(settings: dict, base_dir: Path | None = None,
+                      *, create_default: bool = False) -> Path:
+    """缓存目录恒等于 <有效下载目录>/.apple-cache（apple_cache_dir 已废弃忽略）。"""
+    out_dir = _resolve_output_dir(settings, base_dir,
+                                  create_default=create_default)
+    return (out_dir / ".apple-cache").resolve()
 
 
 def build_config_patch(settings: dict, data_dir: Path,
-                       base_dir: Path | None = None) -> dict:
-    """按方案 §5.5 构造 PUT /api/v1/config 的配置补丁（只含要改的键）。"""
+                       base_dir: Path | None = None,
+                       cache_dir: Path | None = None) -> dict:
+    """按方案 §5.5 构造 PUT /api/v1/config 的配置补丁（只含要改的键）。
+
+    ``cache_dir`` 传入时直接使用（与 spawn 时 env 覆盖同源派生，避免两次
+    解析产生字符串差异触发 422 剔除重试）；未传时按统一解析器推导。
+    """
     data_dir = Path(data_dir)
-    cache_dir = resolve_cache_dir(settings, base_dir)
+    if cache_dir is None:
+        cache_dir = resolve_cache_dir(settings, base_dir)
+    else:
+        cache_dir = Path(cache_dir)
     storefront = str(settings.get("apple_storefront") or "").strip().lower() or "cn"
     lossless = str(settings.get("apple_lossless_format") or "alac").strip().lower()
     if lossless not in ("alac", "flac"):
@@ -219,6 +228,22 @@ class AmdlBridge:
             except OSError as e:
                 raise RuntimeError(f"无法创建 AMDL 数据目录 {self.data_dir}: {e}") from e
 
+            # 启动期目录准备：与后续 _provision_config 的补丁同源派生
+            # （NR-2：只解析一次），并通过环境变量注入覆盖 amdl.db 中可能
+            # 残留的旧设备绝对路径（env 层级高于 DB，启动期 MkdirAll 用
+            # 生效配置，避免旧库路径不存在导致进程退出形成死锁）。
+            out_dir = _resolve_output_dir(settings or {}, create_default=True)
+            cache_dir = (out_dir / ".apple-cache").resolve()
+            tmp_dir = (self.data_dir / "tmp").resolve()
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise RuntimeError(f"无法创建 Apple 缓存目录 {cache_dir}: {e}") from e
+            try:
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise RuntimeError(f"无法创建 AMDL 临时目录 {tmp_dir}: {e}") from e
+
             last_exc: Exception | None = None
             for attempt in range(2):
                 if attempt:
@@ -233,6 +258,8 @@ class AmdlBridge:
                     "--no-console",
                 ]
                 env = sanitized_env()
+                env["AMDL_DOWNLOAD_DOWNLOADS_DIR"] = str(cache_dir)
+                env["AMDL_DOWNLOAD_TEMP_DIR"] = str(tmp_dir)
                 log_fh, log_path = _proc.open_api_log("amdl")
                 self._log_fh = log_fh
                 self._log_path = log_path
@@ -249,7 +276,8 @@ class AmdlBridge:
                 self.base_url = f"http://127.0.0.1:{self.port}"
                 try:
                     self._wait_ready(self.timeout)
-                    self._provision_config(settings or {}, timeout_seconds)
+                    self._provision_config(settings or {}, timeout_seconds,
+                                           cache_dir=cache_dir)
                     return self.base_url
                 except Exception as e:
                     self._kill_proc()
@@ -257,6 +285,10 @@ class AmdlBridge:
                     self.port = None
                     self.base_url = None
                     last_exc = e
+                    if ("create downloads dir" in str(e)
+                            or "create temp dir" in str(e)):
+                        logger.warning("AMDL 启动目录类错误，跳过换端口重试: %s", e)
+                        break
             assert last_exc is not None
             if isinstance(last_exc, RuntimeError):
                 raise last_exc
@@ -305,6 +337,21 @@ class AmdlBridge:
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
+    def _log_tail(self, max_chars: int = 800) -> str:
+        """读取 AMDL 日志尾部（仅用于异常信息增强，失败返回空串）。"""
+        if not self._log_path:
+            return ""
+        try:
+            with open(self._log_path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - max_chars * 4))
+                data = f.read()
+        except OSError:
+            return ""
+        return data[-max_chars:].strip()
+
     def _wait_ready(self, timeout: float) -> None:
         deadline = time.time() + timeout
         url = f"{self.base_url}/api/v1/health"
@@ -312,6 +359,9 @@ class AmdlBridge:
             if self.proc.poll() is not None:
                 tail = (f"（exit code={self.proc.returncode}，输出见 {self._log_path}）"
                         if self._log_path else "")
+                log_tail = self._log_tail()
+                if log_tail:
+                    tail += f"；日志尾部: {log_tail}"
                 raise RuntimeError(f"AMDL 进程异常退出{tail}")
             try:
                 r = requests.get(url, timeout=2, proxies={"http": None, "https": None})
@@ -323,8 +373,10 @@ class AmdlBridge:
         raise RuntimeError("AMDL 服务启动超时")
 
     def _provision_config(self, settings: dict,
-                          timeout_seconds: float | None) -> None:
-        patch = build_config_patch(settings, self.data_dir)
+                          timeout_seconds: float | None,
+                          cache_dir: Path | None = None) -> None:
+        patch = build_config_patch(settings, self.data_dir,
+                                   cache_dir=cache_dir)
         client = AmdlClient(self.base_url, timeout=timeout_seconds or 20)
         self._config_error = ""
         try:

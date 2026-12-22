@@ -246,6 +246,16 @@ if GATEWAY_SOCKET and os.environ.get("APP_DATA_DIR"):
             Setting.set("output_dir", _default_downloads)
             logger.info("网关模式首启：默认下载目录固定为 %s", _default_downloads)
 
+# 缓存目录固定为 <有效下载目录>/.apple-cache：apple_cache_dir 独立配置已废弃
+# （保留键仅为兼容旧前端/脚本），启动时一次性清空库内非空旧值并留痕
+with app.app_context():
+    _legacy_cache_dir = str(Setting.get("apple_cache_dir", "") or "").strip()
+    if _legacy_cache_dir:
+        Setting.set("apple_cache_dir", "")
+        logger.warning(
+            "apple_cache_dir 已废弃（缓存目录固定为 <下载目录>/.apple-cache），"
+            "已清空库内旧值: %s", _legacy_cache_dir)
+
 # 注册蓝图
 app.register_blueprint(views_bp)
 app.register_blueprint(api_bp, url_prefix="/api")
@@ -410,8 +420,9 @@ def main() -> None:
             apple_timeout = 20.0
         apple_settings = {k: Setting.get(k, v) for k, v in
                           DEFAULT_SETTINGS.items()
-                          if k.startswith("apple_") or k in
-                          ("output_dir", "overwrite_existing", "filename_include_album")}
+                          if (k.startswith("apple_") and k != "apple_cache_dir")
+                          or k in ("output_dir", "overwrite_existing",
+                                   "filename_include_album")}
     ncm_bridge = bridge.get_bridge(auto_start=auto_start, port=ncm_api_port)
     # atexit 注册必须写在 main() 内（此时单例已用真实 auto_start 创建）；
     # 若放模块顶层会在 import 时以默认 auto_start=True 先建单例，忽略用户配置

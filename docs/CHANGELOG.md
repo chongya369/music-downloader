@@ -2,6 +2,26 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.11.2（2026-12-22）
+
+### 重大变更
+
+- **目录解析统一与回退**：新增 `core/paths.py` 统一解析下载目录；配置目录不存在/非目录时回退默认 `downloads`（不写库、不建配置目录），`GET /api/settings` 暴露 `output_dir_effective` / `output_dir_fallback`
+- **Apple 缓存目录固定推导**：`resolve_cache_dir()` 恒等于 `<有效下载目录>/.apple-cache`；`apple_cache_dir` 已废弃（保留键、保存强制置空、启动清空库值、设置页只读说明）
+- **AMDL 启动修复**：spawn 前预建缓存/临时目录并注入 `AMDL_DOWNLOAD_DOWNLOADS_DIR` / `AMDL_DOWNLOAD_TEMP_DIR` 环境覆盖（层级高于 amdl.db），旧设备绝对路径不再阻断启动；env 与 PUT 配置同源派生
+
+### 修复
+
+- **迁移设备后 AMDL 启动失败**：amdl.db 残留旧设备目录路径导致启动期 `MkdirAll` 失败进程退出、PUT 纠正永远执行不到的死锁；目录类错误跳过换端口重试，异常附带 amdl 日志尾部
+- **回退态历史记录无法删除/重下**：删除安全边界改为生效目录或配置目录任一命中即放行，旧目录文件不存在时仍可继续删库
+- **默认目录创建失败静默**：默认下载目录创建失败抛中文错误；只读路径（设置展示/删除边界/`.part` 清理）不产生建目录副作用
+
+### 其他
+
+- 三平台下载、Apple 搬运/GC、删除边界与 `.part` 兜底清理统一走 `core/paths.py`，回退 WARNING 按状态去重
+- 新增 `test_paths.py`（8 项）；适配 `test_apple_bridge.py`、`test_apple_routes.py`、`test_path_template.py`
+- 版本升至 0.11.2（version.txt / README / 技术文档 / test_app_smoke）
+
 ## 0.11.1（2026-12-21）
 
 ### 重大变更

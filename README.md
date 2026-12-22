@@ -74,7 +74,7 @@ python -m venv .venv
 ## 快速上手
 
 1. **登录**：浏览器打开 `http://localhost:45600`（fnOS 经统一网关打开；Docker 为映射端口），默认账号 `admin / admin123`，**首次登录会强制要求修改密码**后方可使用
-2. **设置下载目录与分类路径**：「设置」页「下载设置」中确认下载目录可读写（保存时校验）；「分类路径模板」默认按主歌手分目录，可选「歌手 / 专辑」「平台 / 歌手」「歌手 / 年份」或自定义模板（可用 `{artist}`/`{artists}`/`{album}`/`{title}`/`{year}`/`{platform}`/`{quality}`/`{playlist}`，`/` 分隔最多 6 级）。模板仅影响后续新下载，不迁移已有文件
+2. **设置下载目录与分类路径**：「设置」页「下载设置」中确认下载目录可读写（保存时校验；配置目录之后不存在或不是目录时自动回退默认的 `downloads`，设置页会提示实际生效目录，旧目录恢复后自动回到原目录）；Apple Music 缓存目录固定为 `下载目录/.apple-cache`（自动推导，无需配置）；「分类路径模板」默认按主歌手分目录，可选「歌手 / 专辑」「平台 / 歌手」「歌手 / 年份」或自定义模板（可用 `{artist}`/`{artists}`/`{album}`/`{title}`/`{year}`/`{platform}`/`{quality}`/`{playlist}`，`/` 分隔最多 6 级）。模板仅影响后续新下载，不迁移已有文件
 3. **添加账号**：「账号管理」页添加网易云 / QQ / 酷狗账号（粘贴浏览器 Cookie：网易云须含 `MUSIC_U`，QQ 须含 `uin` 或 `musicid`，酷狗须含 `token`；也可直接扫码登录，QQ 同时支持微信扫码），或选择 Apple Music 输入 Apple ID 与密码（按提示完成两步验证）；网易云 / QQ / 酷狗账号 Cookie 失效时点击【编辑】可直接扫码重新登录并回填 Cookie
 4. **添加歌单**：「歌单管理」页选择平台后粘贴歌单链接或 ID（支持四平台），按设置的同步时间自动同步；也可用「获取收藏歌单」按账号拉取全部歌单后勾选批量添加
 5. **下载**：等待定时同步，或在「歌曲搜索」页搜索 / 浏览榜单与热门歌单后即时下载，进度见「下载」页；等待中任务可点右侧箭头按钮优先下载（插队），已置顶可再次点击取消
@@ -146,10 +146,10 @@ chmod +x build_linux.sh && ./build_linux.sh
 
 - 产物位于 `dist/deen-music-downloader/`，自动复制 `api/` 当前平台二进制并创建 `downloads/` 占位目录
 - PyInstaller 不支持交叉编译，各平台产物须在对应平台构建
-- 推送版本标签（如 `0.11.1`，任意 tag 均可触发）时 GitHub Actions 自动构建 Windows / Linux zip 与 fnOS `.fpk` 三份产物并发布 Release
+- 推送版本标签（如 `0.11.2`，任意 tag 均可触发）时 GitHub Actions 自动构建 Windows / Linux zip 与 fnOS `.fpk` 三份产物并发布 Release
 
 更多开发细节（技术栈、目录结构、核心机制、配置说明、数据模型、API 接口、运行模式）见 [docs/技术文档.md](docs/技术文档.md)。
 
 ## 版本
 
-当前版本：**0.11.1**（见 [version.txt](version.txt)，更新日志见 [docs/CHANGELOG.md](docs/CHANGELOG.md)）
+当前版本：**0.11.2**（见 [version.txt](version.txt)，更新日志见 [docs/CHANGELOG.md](docs/CHANGELOG.md)）
