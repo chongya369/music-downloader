@@ -112,15 +112,18 @@ class ImportManagerTest(unittest.TestCase):
         mgr = ImportManager(search_fn=failing, sleep_fn=lambda s: None,
                             interval=(0, 0), backoff=(0, 0, 0))
         rows = [{"title": "晴天", "artist": "周杰伦", "album": "", "duration": 0},
-                {"title": "十年", "artist": "陈奕迅", "album": "", "duration": 0}]
+                {"title": "十年", "artist": "陈奕迅", "album": "", "duration": 0},
+                {"title": "红豆", "artist": "王菲", "album": "", "duration": 0}]
         batch_id = store.create_batch("失败测试", "text", "", "qq", rows)
         mgr._process_batch(batch_id)
         batch = store.get_batch(batch_id)
         self.assertEqual(batch["status"], "paused")
-        self.assertIn("连续失败", batch["error_msg"])
-        self.assertEqual(calls["n"], 3)
-        # 条目保持 pending，恢复后可续跑
-        self.assertTrue(all(i["status"] == "pending" for i in store.list_items(batch_id)))
+        self.assertIn("连续", batch["error_msg"])
+        self.assertIn("搜索失败", batch["error_msg"])
+        self.assertEqual(calls["n"], 9)  # 3 首 × 每首 3 次
+        items = store.list_items(batch_id)
+        self.assertTrue(all(i["status"] == "not_found" for i in items))
+        self.assertTrue(all("搜索失败" in (i["reason"] or "") for i in items))
 
     def test_research_on_other_platform_and_enqueue(self):
         def search(platform, keyword):
@@ -156,7 +159,32 @@ class ImportManagerTest(unittest.TestCase):
         item = store.list_items(batch_id)[0]
         skipped = mgr.select_item(item["id"], skip=True)
         self.assertEqual(skipped["status"], "skipped")
-        self.assertIsNone(skipped["selected"])
+        # 跳过保留候选与跳过前状态，供恢复使用
+        self.assertEqual(skipped["prev_status"], "matched")
+        self.assertEqual(skipped["selected"]["id"], "1")
+        restored = mgr.restore_item(item["id"])
+        self.assertEqual(restored["status"], "matched")
+
+    def test_single_failed_item_does_not_block_batch(self):
+        def search(platform, keyword):
+            if "坏歌" in keyword:
+                raise RuntimeError("单条上游异常")
+            if "晴天" in keyword:
+                return [cand("1", "晴天", "周杰伦", "叶惠美", platform)]
+            return []
+
+        mgr = ImportManager(search_fn=search, sleep_fn=lambda s: None,
+                            interval=(0, 0), backoff=(0, 0))
+        batch_id = store.create_batch("单条失败", "text", "", "qq", [
+            {"title": "坏歌", "artist": "某人", "album": "", "duration": 0},
+            {"title": "晴天", "artist": "周杰伦", "album": "叶惠美", "duration": 0},
+        ])
+        mgr._process_batch(batch_id)
+        self.assertEqual(store.get_batch(batch_id)["status"], "completed")
+        items = store.list_items(batch_id)
+        self.assertEqual(items[0]["status"], "not_found")
+        self.assertIn("搜索失败", items[0]["reason"])
+        self.assertEqual(items[1]["status"], "matched")
 
 
 if __name__ == "__main__":

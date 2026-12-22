@@ -1,50 +1,65 @@
 {% extends "base.html" %}
 {% block title %}导入批次 - Deen音乐下载器{% endblock %}
 {% block content %}
-<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
-    <h4 class="mb-0"><i class="bi bi-clock-history"></i> 历史导入批次</h4>
+{% set status_text = {"pending": "排队中", "matching": "匹配中", "paused": "已暂停", "completed": "匹配完成"} %}
+{% set status_cls = {"pending": "badge-soft-info", "matching": "badge-soft-info", "paused": "badge-soft-warning", "completed": "badge-soft-success"} %}
+<div class="d-flex align-items-start justify-content-between flex-wrap gap-2 mb-3">
+    <div>
+        <div class="page-eyebrow">歌单导入</div>
+        <h4 class="page-title mb-0"><i class="bi bi-clock-history"></i> 历史导入批次</h4>
+    </div>
     <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('views.playlists') }}">
         <i class="bi bi-list-music"></i> 返回歌单管理
     </a>
 </div>
 <div class="card">
-    <div class="card-body">
+    <div class="card-body p-0">
         <div class="table-responsive">
-            <table class="table table-hover align-middle">
+            <table class="table table-hover align-middle mb-0">
                 <thead>
                     <tr>
-                        <th width="60">批次</th>
-                        <th>名称</th>
-                        <th width="90">平台</th>
-                        <th width="90">状态</th>
-                        <th width="70">总数</th>
-                        <th width="80">已匹配</th>
-                        <th width="80">待确认</th>
-                        <th width="80">未找到</th>
-                        <th width="80">已入队</th>
-                        <th width="150">创建时间</th>
-                        <th width="100">操作</th>
+                        <th width="62">批次</th>
+                        <th style="min-width:180px">名称</th>
+                        <th width="84">平台</th>
+                        <th width="96">状态</th>
+                        <th width="64">总数</th>
+                        <th width="74">已匹配</th>
+                        <th width="74">待确认</th>
+                        <th width="70">未找到</th>
+                        <th width="84">已下载无损</th>
+                        <th width="96">已下载非无损</th>
+                        <th width="64">失败</th>
+                        <th width="74">跳过</th>
+                        <th width="146">创建时间</th>
+                        <th width="92">操作</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for b in batches %}
+                    {% set s = batch_stats.get(b.id, {}) %}
                     <tr>
-                        <td>{{ b.id }}</td>
-                        <td>{{ b.name }}</td>
-                        <td>{{ platform_names.get(b.platform, b.platform) }}</td>
-                        <td>{{ b.status }}</td>
+                        <td class="text-muted small">#{{ b.id }}</td>
+                        <td>
+                            <div class="fw-semibold">{{ b.name }}</div>
+                            {% if b.source_type == 'link' %}<div class="small text-muted">链接导入</div>{% endif %}
+                        </td>
+                        <td><span class="badge badge-soft-secondary">{{ platform_names.get(b.platform, b.platform) }}</span></td>
+                        <td><span class="badge {{ status_cls.get(b.status, 'badge-soft-secondary') }}">{{ status_text.get(b.status, b.status) }}</span></td>
                         <td>{{ b.total }}</td>
                         <td>{{ b.matched_count }}</td>
-                        <td>{{ b.confirm_count }}</td>
+                        <td>{% if b.confirm_count %}<span class="badge badge-soft-warning">{{ b.confirm_count }}</span>{% else %}0{% endif %}</td>
                         <td>{{ b.notfound_count }}</td>
-                        <td>{{ b.enqueued_count }}</td>
-                        <td>{{ b.created_at[:19] if b.created_at else '' }}</td>
+                        <td>{% if s.get('lossless') %}<span class="text-success fw-semibold">{{ s.get('lossless') }}</span>{% else %}0{% endif %}</td>
+                        <td>{% if s.get('lossy') %}<span class="text-warning-emphasis fw-semibold">{{ s.get('lossy') }}</span>{% else %}0{% endif %}</td>
+                        <td>{% if s.get('failed') %}<span class="text-danger fw-semibold">{{ s.get('failed') }}</span>{% else %}0{% endif %}</td>
+                        <td>{{ s.get('skipped', 0) }}</td>
+                        <td class="small text-muted">{{ b.created_at[:19] if b.created_at else '' }}</td>
                         <td>
                             <a class="btn btn-sm btn-outline-primary" href="{{ url_for('views.import_detail', batch_id=b.id) }}">查看</a>
                         </td>
                     </tr>
                     {% else %}
-                    <tr><td colspan="11" class="text-center text-muted">暂无导入批次</td></tr>
+                    <tr><td colspan="14" class="text-center text-muted py-5">暂无导入批次，可在「歌单管理 → 添加歌单 → 导入歌单」中导入清单</td></tr>
                     {% endfor %}
                 </tbody>
             </table>

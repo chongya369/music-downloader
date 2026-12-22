@@ -208,8 +208,13 @@ def same_track(title_a, artist_a, title_b, artist_b) -> bool:
         return False
     if tags_a != tags_b:
         return False
-    if art_a and art_b and not (art_a & art_b):
-        return False
+    # 歌手归属：一方缺失即无法确认是否同一首（不能凭歌名相同就认作同一首歌，
+    # 否则只剩 {title} 命中、无标签的同名文件会被误判为「已下载」而跳过）
+    if art_a != art_b:
+        if not art_a or not art_b:
+            return False
+        if not (art_a & art_b):
+            return False
     return True
 
 

@@ -185,27 +185,7 @@ function togglePathTemplateInput() {
 
 document.getElementById("path-template-preset").addEventListener("change", togglePathTemplateInput);
 
-// 落盘路径实时预览：按当前分类路径模板与文件名规则，用两首示例歌曲
-// 展示最终保存位置（仅界面提示，不参与后端校验；与后端渲染规则保持一致）
-const PATH_PREVIEW_SAMPLES = [
-    { artist: "周杰伦", artists: "周杰伦", album: "叶惠美", title: "晴天", year: "2003", platform: "qq", quality: "lossless", playlist: "我喜欢的音乐" },
-    { artist: "陈奕迅", artists: "陈奕迅", album: "", title: "十年", year: "2003", platform: "netease", quality: "lossless", playlist: "我喜欢的音乐" },
-];
-
-function previewPathSegments(template, ctx) {
-    const tpl = String(template || "").trim();
-    if (tpl === "__flat__") return [];
-    const out = [];
-    for (const rawSeg of tpl.split("/")) {
-        const names = [...rawSeg.matchAll(/\{([^{}]*)\}/g)].map(m => m[1]);
-        if (names.some(n => !String(ctx[n] ?? "").trim())) continue;
-        const raw = rawSeg.replace(/\{([^{}]*)\}/g, (_, n) => String(ctx[n] ?? "")).trim();
-        if (!raw || raw === "." || raw === "..") continue;
-        out.push(raw);
-    }
-    return out.length ? out : [ctx.artist || "群星"];
-}
-
+// 落盘路径预览统一调用后端 /api/settings/preview-output，前端不再保留简化渲染规则
 function currentPathTemplateValue() {
     const preset = document.getElementById("path-template-preset");
     const custom = document.getElementById("path-template-custom");
@@ -220,33 +200,6 @@ function currentFilenameTemplateValue() {
     if (!preset) return "";
     if (preset.value === "__custom__") return (custom ? custom.value : "").trim();
     return preset.value;
-}
-
-function escapeRegExp(s) {
-    return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-// 文件名模板预览：与后端 core/filename_template.py 同规则的简化实现，仅用于示例展示
-function previewFilename(template, ctx, ext) {
-    const tpl = String(template || "").trim();
-    if (!tpl) return "";
-    let work = tpl;
-    for (const pair of [["[", "]"], ["(", ")"], ["（", "）"], ["【", "】"]]) {
-        const left = pair[0], right = pair[1];
-        const re = new RegExp(escapeRegExp(left) + "([^" + escapeRegExp(left) + escapeRegExp(right) + "]*)" + escapeRegExp(right), "g");
-        work = work.replace(re, function(m, inner) {
-            const names = [...inner.matchAll(/\{([^{}]*)\}/g)].map(x => x[1]);
-            return names.length && names.some(n => !String(ctx[n] ?? "").trim()) ? "" : m;
-        });
-    }
-    let s = work.replace(/\{([^{}]*)\}/g, (_, n) => String(ctx[n] ?? ""));
-    s = s.replace(/\s+/g, " ").trim();
-    s = s.replace(/[\[\(（【]\s*[\]\)）】]/g, "");
-    s = s.replace(/(\s*)([-–—_|·,，、])(?:\s*[-–—_|·,，、])+(\s*)/g, (m, a, sep, b) => (a || "") + sep + (b || ""));
-    s = s.replace(/\s+/g, " ").trim();
-    s = s.replace(/^[\s\-–—_|·,，、]+|[\s\-–—_|·,，、]+$/g, "").trim();
-    if (!s) return "";
-    return s + "." + String(ext || "flac").replace(/^\./, "").toLowerCase();
 }
 
 function updateFilenameTemplateHints() {
@@ -279,31 +232,55 @@ function toggleFilenameTemplateInput() {
     updatePathPreview();
 }
 
+let _previewTimer = null;
+let _previewSeq = 0;
+
 function updatePathPreview() {
+    // 防抖后调用后端预览接口：直接复用 path_template / filename_template 的
+    // 真实渲染与 sanitize_filename 规则，避免前端简化实现与落盘结果不一致
+    clearTimeout(_previewTimer);
+    _previewTimer = setTimeout(runPathPreview, 150);
+}
+
+async function runPathPreview() {
     const box = document.getElementById("path-template-preview");
     if (!box) return;
     const form = document.getElementById("settings-form");
     const base = (form && form.output_dir ? form.output_dir.value.trim() : "") || "downloads";
-    const template = currentPathTemplateValue();
-    const fnTemplate = currentFilenameTemplateValue();
-    const includeAlbum = !(form && form.filename_include_album && !form.filename_include_album.checked);
-    box.textContent = "";
-    const caption = document.createElement("div");
-    caption.className = "text-muted";
-    caption.textContent = "落盘路径预览（示例）：";
-    box.appendChild(caption);
-    for (const sample of PATH_PREVIEW_SAMPLES) {
-        const segs = previewPathSegments(template, sample);
-        let fname = previewFilename(fnTemplate, sample, "flac");
-        if (!fname) {
-            fname = `${sample.artists} - ${sample.title}`;
-            if (includeAlbum && sample.album) fname += ` [${sample.album}]`;
-            fname += ".flac";
+    const payload = {
+        path_template: currentPathTemplateValue(),
+        filename_template: currentFilenameTemplateValue(),
+        output_dir: base,
+        filename_include_album: !(form && form.filename_include_album && !form.filename_include_album.checked),
+    };
+    const seq = ++_previewSeq;
+    try {
+        const r = await api("/api/settings/preview-output", {
+            method: "POST", body: JSON.stringify(payload),
+        });
+        if (seq !== _previewSeq) return;
+        const d = r.data || {};
+        const lines = d.lines || [];
+        box.innerHTML = "";
+        const caption = document.createElement("div");
+        caption.className = "text-muted preview-caption";
+        caption.textContent = "落盘路径预览（示例，按真实保存规则生成）：";
+        box.appendChild(caption);
+        lines.forEach(line => {
+            const lineEl = document.createElement("div");
+            lineEl.className = "font-monospace preview-path-line";
+            lineEl.textContent = line;
+            box.appendChild(lineEl);
+        });
+        if (d.path_error || d.filename_error) {
+            const warn = document.createElement("div");
+            warn.className = "text-danger small mt-1";
+            warn.textContent = "模板当前不合法，保存会被拒绝：" + (d.path_error || d.filename_error);
+            box.appendChild(warn);
         }
-        const line = document.createElement("div");
-        line.className = "font-monospace";
-        line.textContent = [base, ...segs, fname].join("/").replace(/\/+/g, "/");
-        box.appendChild(line);
+    } catch (e) {
+        if (seq !== _previewSeq) return;
+        box.innerHTML = '<div class="text-danger small">预览生成失败：' + escapeHtml(e.message) + '</div>';
     }
 }
 

@@ -268,5 +268,153 @@
     });
     document.getElementById("tab-trash-btn").addEventListener("shown.bs.tab", loadTrash);
 
+    // ---------------- 全库音质体检 ----------------
+    const Q_LOSSLESS = new Set(["lossless", "hires", "jymaster", "jyeffect", "dolby", "vivid", "sky"]);
+    const Q_LABELS = {
+        standard: "标准", higher: "较高", exhigh: "极高（约320K）", lossless: "无损",
+        hires: "Hi-Res", jymaster: "母带", jyeffect: "沉浸环绕声", dolby: "杜比全景声",
+        vivid: "超清母带", sky: "天空环绕声",
+    };
+    const Q_PLATFORM = { netease: "网易云音乐", qq: "QQ音乐", kugou: "酷狗音乐", apple: "Apple Music" };
+    let QDATA = null;
+    const qSelected = new Map();   // "platform|id" -> {id, platform}
+    const qKey = (it) => `${it.platform}|${it.id}`;
+
+    function qLabels(key) {
+        if (!key) return "未设置";
+        return Q_LABELS[key] || key;
+    }
+
+    function renderQuality() {
+        const d = QDATA || { summary: {}, items: [] };
+        const s = d.summary || {};
+        const items = d.items || [];
+        document.getElementById("cnt-quality").textContent = String(items.length);
+        const bp = s.by_platform || {};
+        const platHtml = Object.keys(Q_PLATFORM).map(p => {
+            const st = bp[p] || {};
+            const tq = st.target_quality || "";
+            const warn = st.lossy && !Q_LOSSLESS.has(tq) ? ' <span class="badge badge-soft-danger">目标非无损档</span>' : "";
+            return `<span class="me-3 d-inline-block">${Q_PLATFORM[p]}：非无损 ${st.lossy || 0} / 共 ${st.total || 0}，目标音质 <strong>${escapeHtml(qLabels(tq))}</strong>${warn}</span>`;
+        }).join("");
+        document.getElementById("quality-summary").innerHTML =
+            `共 <strong>${s.total || 0}</strong> 条成功记录：无损 <strong class="text-success">${s.lossless || 0}</strong> 首，非无损/未知 <strong class="text-warning-emphasis">${s.lossy || 0}</strong> 首。${platHtml}`;
+        const box = document.getElementById("quality-list");
+        if (!items.length) {
+            box.innerHTML = '<div class="text-muted text-center py-5">当前没有非无损歌曲，全部已是无损</div>';
+            updateQualityBar();
+            return;
+        }
+        box.innerHTML = `<div class="card"><div class="card-body p-0"><div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead><tr>
+                    <th width="40" class="text-center"><input class="form-check-input" type="checkbox" id="quality-check-all" title="全选可选条目"></th>
+                    <th>歌曲</th><th width="110">平台</th><th width="120">当前音质</th>
+                    <th width="150">本次目标音质</th><th style="min-width:200px">文件</th>
+                </tr></thead>
+                <tbody>${items.map((it, i) => {
+                    const tq = (bp[it.platform] || {}).target_quality || "";
+                    const targetOk = Q_LOSSLESS.has(tq);
+                    const key = qKey(it);
+                    const checked = qSelected.has(key) ? "checked" : "";
+                    const disabled = targetOk ? "" : "disabled";
+                    return `<tr class="${qSelected.has(key) ? "row-selected" : ""}">
+                        <td class="text-center"><input class="form-check-input q-check" type="checkbox" data-idx="${i}" ${checked} ${disabled}></td>
+                        <td><div class="fw-semibold">${escapeHtml(it.name || "")}</div>
+                            <div class="small text-muted">${escapeHtml(it.artists || "")}</div></td>
+                        <td><span class="badge badge-soft-secondary">${escapeHtml(Q_PLATFORM[it.platform] || it.platform)}</span></td>
+                        <td><span class="badge badge-soft-warning">${escapeHtml(it.quality_label || it.quality || "未知")}</span>
+                            <div class="small text-muted mt-1">${it.file_size ? fmtSize(it.file_size) : ""}</div></td>
+                        <td>${targetOk ? `<span class="badge badge-soft-success">${escapeHtml(qLabels(tq))}</span>` :
+                            `<span class="badge badge-soft-danger">${escapeHtml(qLabels(tq))}</span>
+                             <div class="small text-danger mt-1">非无损档，需先到设置中改选</div>`}</td>
+                        <td>${it.file_exists
+                            ? `<div class="small text-muted text-truncate quality-path" title="${escapeHtml(it.file_path)}">${escapeHtml(it.file_path)}</div>`
+                            : '<span class="badge badge-soft-danger">文件不存在</span>'}</td>
+                    </tr>`;
+                }).join("")}</tbody>
+            </table></div></div></div>`;
+        box.querySelectorAll(".q-check").forEach(cb => {
+            cb.addEventListener("change", function() {
+                const it = items[Number(this.dataset.idx)];
+                if (!it) return;
+                const key = qKey(it);
+                if (this.checked) qSelected.set(key, { id: it.id, platform: it.platform });
+                else qSelected.delete(key);
+                updateQualityBar();
+                this.closest("tr").classList.toggle("row-selected", this.checked);
+            });
+        });
+        const all = document.getElementById("quality-check-all");
+        if (all) {
+            all.checked = false;
+            all.addEventListener("change", function() {
+                items.forEach((it, i) => {
+                    const tq = (bp[it.platform] || {}).target_quality || "";
+                    if (!Q_LOSSLESS.has(tq)) return;
+                    const key = qKey(it);
+                    if (this.checked) qSelected.set(key, { id: it.id, platform: it.platform });
+                    else qSelected.delete(key);
+                });
+                renderQuality();
+            });
+        }
+        updateQualityBar();
+    }
+
+    function updateQualityBar() {
+        const bar = document.getElementById("quality-action-bar");
+        const n = qSelected.size;
+        bar.classList.toggle("d-none", n === 0);
+        document.getElementById("quality-selected-count").textContent = String(n);
+        document.getElementById("quality-upgrade-label").textContent = `升级所选 ${n} 首为无损`;
+        document.getElementById("btn-quality-upgrade").disabled = n === 0;
+    }
+
+    async function loadQuality() {
+        try {
+            const r = await api("/api/library/quality");
+            QDATA = r.data || {};
+            // 清理已不存在的选择
+            const valid = new Set((QDATA.items || []).map(qKey));
+            for (const k of [...qSelected.keys()]) if (!valid.has(k)) qSelected.delete(k);
+            renderQuality();
+        } catch (e) {
+            document.getElementById("quality-list").innerHTML =
+                `<div class="text-danger text-center py-4">${escapeHtml(e.message)}</div>`;
+        }
+    }
+
+    document.getElementById("btn-quality-refresh").addEventListener("click", loadQuality);
+    document.getElementById("btn-quality-clear").addEventListener("click", function() {
+        qSelected.clear();
+        renderQuality();
+    });
+    document.getElementById("btn-quality-upgrade").addEventListener("click", async function() {
+        const n = qSelected.size;
+        if (!n) return;
+        const delOld = document.getElementById("quality-delete-old").checked;
+        if (!confirm(`将所选 ${n} 首按各平台当前目标音质重新下载？\n${delOld ? "重下成功后会删除旧文件（路径、大小校验通过才删）；" : "重下成功后保留旧文件；"}失败时保留旧文件与记录。`)) return;
+        const btn = this;
+        btn.disabled = true;
+        try {
+            const r = await api("/api/library/quality/upgrade", {
+                method: "POST", body: JSON.stringify({ items: [...qSelected.values()], delete_old: delOld }),
+                timeout: 60000,
+            });
+            const d = r.data || {};
+            let msg = r.msg || "已提交升级";
+            if (d.skipped && d.skipped.length) {
+                msg += `（${d.skipped.slice(0, 2).map(x => x.reason).join("；")}${d.skipped.length > 2 ? " 等" : ""}）`;
+            }
+            showToast(msg, "升级已入队");
+            qSelected.clear();
+            await loadQuality();
+        } catch (e) { showToast(e.message, "升级失败"); }
+        finally { btn.disabled = qSelected.size === 0; }
+    });
+    document.getElementById("tab-quality-btn").addEventListener("shown.bs.tab", loadQuality);
+
     loadTrash();
+    loadQuality();
 })();

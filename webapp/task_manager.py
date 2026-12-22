@@ -2389,6 +2389,23 @@ class TaskManager:
                          models._dt_to_str(datetime.now()), task_pk),
                     )
 
+        # 写入前同名归属终检：目标路径已被另一首歌的成功记录占用时直接停下，
+        # 不覆盖也不把原文件登记成本曲目的成功产物（只靠 {title} 命中等场景兜底）
+        try:
+            target_path = downloader.target_path(sub_dir, filename)
+            occupied = models.get_song_by_path(str(target_path))
+            if (occupied is not None
+                    and (str(occupied.id) != str(sid)
+                         or str(occupied.platform or "") != str(account.platform or ""))):
+                self._mark_failed(
+                    task_pk, sid, sname, artists, pl_id, pl_name,
+                    f"同名文件冲突：目标已存在《{occupied.name or ''}》"
+                    f"（{occupied.artists or '未知歌手'}）的文件，本次未下载，原文件未改动",
+                    account_id=account.id, platform=account.platform)
+                return
+        except OSError:
+            pass
+
         try:
             # 阶段 4/4：传输
             self._cur_stage = "transfer"

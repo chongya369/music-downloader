@@ -335,3 +335,155 @@ def empty_trash() -> dict:
         with db_conn(write=True) as conn:
             records_deleted = _delete_song_rows(conn, removed_paths)
     return {"deleted": deleted, "freed_bytes": freed, "records_deleted": records_deleted}
+
+
+# ----------------------------------------------------------------------
+# 全库音质体检：列出非无损记录，批量升级为无损（复用升级替换与旧文件清理）
+# ----------------------------------------------------------------------
+def _target_quality(platform: str) -> str:
+    """当前设置下该平台的目标音质档（与下载 worker 口径一致）。"""
+    return str(Setting.get(f"level_{platform}", "")
+               or Setting.get("level", "exhigh") or "exhigh").strip().lower()
+
+
+def quality_report() -> dict:
+    """扫描 songs 表全部成功记录，列出非无损/音质未知的可升级清单。"""
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, platform, name, artists, quality, file_path, file_size, downloaded_at "
+            "FROM songs WHERE status = 'success' ORDER BY platform, name"
+        ).fetchall()
+    root = output_dir()
+    lossy: list[dict] = []
+    by_platform: dict[str, dict] = {}
+    platforms = ("netease", "qq", "kugou", "apple")
+    total = lossless_n = 0
+    for r in rows:
+        d = dict(r)
+        platform = str(d.get("platform") or "netease")
+        q = str(d.get("quality") or "")
+        ok = bool(q) and ai.is_lossless(q)
+        total += 1
+        st = by_platform.setdefault(platform, {
+            "total": 0, "lossless": 0, "lossy": 0,
+            "target_quality": _target_quality(platform),
+        })
+        st["total"] += 1
+        if ok:
+            lossless_n += 1
+            st["lossless"] += 1
+            continue
+        st["lossy"] += 1
+        fp = str(d.get("file_path") or "")
+        exists = False
+        if fp:
+            try:
+                exists = Path(fp).is_file() and _is_within(Path(fp), root)
+            except OSError:
+                exists = False
+        lossy.append({
+            "id": str(d["id"]),
+            "platform": platform,
+            "name": str(d.get("name") or ""),
+            "artists": str(d.get("artists") or ""),
+            "quality": q,
+            "quality_label": ai.quality_label(q) if q else "未知",
+            "file_path": fp,
+            "file_size": int(d.get("file_size") or 0),
+            "downloaded_at": str(d.get("downloaded_at") or ""),
+            "file_exists": exists,
+        })
+    for p in platforms:
+        if p not in by_platform:
+            by_platform[p] = {"total": 0, "lossless": 0, "lossy": 0,
+                              "target_quality": _target_quality(p)}
+    lossless_n = sum(1 for r in rows if ai.is_lossless(r["quality"]))
+    return {
+        "summary": {
+            "total": total,
+            "lossless": lossless_n,
+            "lossy": len(lossy),
+            "by_platform": by_platform,
+        },
+        "items": lossy,
+    }
+
+
+def upgrade_songs(items: list[dict], tm, delete_old=None) -> dict:
+    """把所选非无损歌曲按当前目标音质重新入队下载（升级替换）。
+
+    - 目标音质不是无损档的平台直接拒绝并说明（避免把 320K 再下一遍）；
+    - 已有进行中任务跳过；已选中重复条目去重；
+    - delete_old 为真且旧记录路径在下载目录内时，把旧路径/大小写入任务，
+      成功后由任务管理器按校验规则删除旧文件（失败或大小不符则保留并提示）。
+    """
+    if not isinstance(items, list) or not items:
+        raise ValueError("未选择要升级的歌曲")
+    if len(items) > 500:
+        raise ValueError("一次最多升级 500 首，请分批处理")
+    if delete_old is None:
+        del_old = str(Setting.get("delete_old_on_upgrade", "true")).lower() == "true"
+    else:
+        del_old = bool(delete_old)
+    from task_manager import _enqueue_lock
+    root = output_dir()
+    seen: set[tuple[str, str]] = set()
+    enqueued = 0
+    skipped: list[dict] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        sid = str(raw.get("id") or "").strip()
+        platform = str(raw.get("platform") or "").strip() or "netease"
+        key = (platform, sid)
+        if not sid or key in seen:
+            continue
+        seen.add(key)
+        song = models.get_success_song(sid, platform)
+        if not song:
+            skipped.append({"id": sid, "platform": platform, "reason": "下载记录不存在"})
+            continue
+        if ai.is_lossless(song.quality):
+            skipped.append({"id": sid, "platform": platform, "reason": "已是无损，无需升级"})
+            continue
+        tq = _target_quality(platform)
+        if not ai.is_lossless(tq):
+            skipped.append({
+                "id": sid, "platform": platform,
+                "reason": f"该平台当前目标音质为 {ai.quality_label(tq)}，不是无损档；请先在设置里改选无损",
+            })
+            continue
+        replace_path = ""
+        replace_size = 0
+        if del_old and song.file_path:
+            try:
+                fp = Path(song.file_path).resolve()
+            except (OSError, ValueError):
+                fp = None
+            if fp is not None and _is_within(fp, root) and fp.is_file():
+                replace_path = str(song.file_path)
+                replace_size = int(song.file_size or 0)
+        task = models.DownloadTask(
+            platform=platform,
+            song_id=sid,
+            song_name=str(song.name or ""),
+            artists=str(song.artists or ""),
+            playlist_id=None,
+            playlist_name="音质体检：升级无损",
+            status="pending",
+            fee=0,
+            replace_old_path=replace_path,
+            replace_old_size=replace_size,
+        )
+        with _enqueue_lock:
+            with db_conn(write=True) as conn:
+                if models.find_active_task(sid, platform, conn=conn):
+                    skipped.append({"id": sid, "platform": platform,
+                                    "reason": "已有进行中任务"})
+                    continue
+                pk = models.insert_task(conn, task)
+            tm._enqueue(pk)
+        enqueued += 1
+    logger.info("音质体检升级：入队 %d 首，跳过 %d 首（删除旧文件=%s）",
+                enqueued, len(skipped), del_old)
+    return {"enqueued": enqueued, "skipped": skipped, "delete_old": del_old}

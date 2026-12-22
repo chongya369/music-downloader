@@ -711,6 +711,8 @@ def update_playlist(pid: int):
           if platform else get_playlist(pid))
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
+    if getattr(pl, "type", "") == "import":
+        return jsonify({"code": 1, "msg": "导入批次虚拟歌单不可修改，请在导入批次页面操作"}), 400
 
     # 统一用 body（非 dict 时为空 dict），避免 data 为 list/标量时下标或 .get 崩 500
     changes: dict = {}
@@ -741,6 +743,8 @@ def delete_playlist(pid: int):
           if platform else get_playlist(pid))
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
+    if getattr(pl, "type", "") == "import":
+        return jsonify({"code": 1, "msg": "导入批次虚拟歌单请在导入批次页面删除"}), 400
     name = pl.name
     with db_conn(write=True) as conn:
         models.delete_playlist(conn, pid)
@@ -757,6 +761,8 @@ def sync_playlist(pid: int):
     pl = get_playlist(pid)
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
+    if getattr(pl, "type", "") == "import":
+        return jsonify({"code": 1, "msg": "导入批次虚拟歌单不支持同步，请到导入批次页面查看"}), 400
     tm = _get_task_manager()
     errors: list = []
     # 兜底为业务错误码：上游/解析层意外异常时前端能正常提示，而不是弹 HTML 报错页
@@ -1563,6 +1569,39 @@ def _validate_api_url(key: str, value: str) -> str:
     if not parts.netloc:
         return f"{key} 缺少主机名（形如 http://127.0.0.1:45602）"
     return ""
+
+
+@api_bp.route("/settings/preview-output", methods=["POST"])
+def preview_settings_output():
+    """设置页落盘路径预览：直接复用后端路径/文件名渲染与清洗规则，保证预览与实际一致。"""
+    data = _json_body()
+    path_tpl = str(data.get("path_template") or "{artist}").strip() or "{artist}"
+    fn_tpl = str(data.get("filename_template") or "").strip()
+    out_dir = str(data.get("output_dir") or "downloads").strip() or "downloads"
+    include_album = bool(data.get("filename_include_album", True))
+    from core.path_template import render as _render_path, validate as _validate_path
+    from core.filename_template import render as _render_fn, validate as _validate_fn
+    from core.downloader import build_filename as _build_filename
+    samples = [
+        {"artist": "周杰伦", "artists": "周杰伦", "album": "叶惠美", "title": "晴天",
+         "year": "2003", "platform": "qq", "quality": "lossless", "playlist": "我喜欢的音乐"},
+        {"artist": "陈奕迅", "artists": "陈奕迅", "album": "", "title": "十年",
+         "year": "2003", "platform": "netease", "quality": "lossless", "playlist": "我喜欢的音乐"},
+    ]
+    lines = []
+    for ctx in samples:
+        segs = _render_path(path_tpl, ctx)
+        fname = _render_fn(fn_tpl, ctx, "flac")
+        if not fname:
+            fname = _build_filename(ctx["artists"], ctx["title"], "flac",
+                                    ctx["album"] if include_album else "")
+        parts = [out_dir.rstrip("/\\")] + [str(s) for s in segs] + [fname]
+        lines.append("/".join(p for p in parts if p) or fname)
+    return jsonify({"code": 0, "data": {
+        "lines": lines,
+        "path_error": _validate_path(path_tpl),
+        "filename_error": _validate_fn(fn_tpl),
+    }})
 
 
 @api_bp.route("/settings", methods=["PUT"])
@@ -4175,10 +4214,14 @@ def create_import_batch():
     if im is None:
         return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
     from core import import_list
+    from import_manager import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
 
     upload = request.files.get("file")
     if upload is not None:
-        raw = upload.read()
+        raw = upload.read(MAX_IMPORT_BYTES + 1)
+        if len(raw) > MAX_IMPORT_BYTES:
+            limit_mb = MAX_IMPORT_BYTES // (1024 * 1024)
+            return jsonify({"code": 1, "msg": f"清单文件过大（上限 {limit_mb} MB）"}), 400
         filename = upload.filename or ""
         rows = import_list.parse_file(filename, raw)
         platform = (request.form.get("platform") or "qq").strip().lower()
@@ -4193,6 +4236,8 @@ def create_import_batch():
             link = (data.get("link") or "").strip()
             if not link:
                 return jsonify({"code": 1, "msg": "请输入歌单链接"})
+            if len(link) > 2000:
+                return jsonify({"code": 1, "msg": "歌单链接过长"}), 400
             try:
                 info = im.fetch_link_playlist(link)
             except ValueError as e:
@@ -4213,6 +4258,11 @@ def create_import_batch():
             source_ref = link
         else:
             text = data.get("content") or ""
+            if not isinstance(text, str):
+                text = str(text)
+            if len(text.encode("utf-8")) > MAX_IMPORT_BYTES:
+                limit_mb = MAX_IMPORT_BYTES // (1024 * 1024)
+                return jsonify({"code": 1, "msg": f"粘贴内容过长（上限 {limit_mb} MB）"}), 400
             fmt = (data.get("format") or "auto").strip().lower()
             rows = import_list.parse_text(text, fmt)
             name = (data.get("name") or "").strip() or "粘贴清单导入"
@@ -4222,6 +4272,9 @@ def create_import_batch():
         return jsonify({"code": 1, "msg": "请选择下载平台（网易云 / QQ音乐 / 酷狗音乐）"}), 400
     if not rows:
         return jsonify({"code": 1, "msg": "未解析到有效歌曲：请检查格式（CSV 需有「歌名」列，M3U8 需有 #EXTINF 行）"})
+    if len(rows) > MAX_IMPORT_ROWS:
+        return jsonify({"code": 1,
+                        "msg": f"清单条数超出上限（{len(rows)} 首，最多 {MAX_IMPORT_ROWS} 首），请拆分后分批导入"}), 400
     try:
         batch_id = im.create_batch(str(name)[:100], source_type, source_ref, platform, rows)
     except ValueError as e:
@@ -4252,6 +4305,118 @@ def get_import_batch(batch_id: int):
         "items": items,
         "platform_name": PLATFORM_NAMES.get(batch.get("platform"), batch.get("platform")),
     }})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/items")
+def list_import_batch_items(batch_id: int):
+    """服务端筛选 / 搜索 / 排序 / 分页（每页 50），返回当前页与各标签计数。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    view = (request.args.get("view") or request.args.get("status") or "all").strip().lower()
+    q = request.args.get("q") or ""
+    sort = request.args.get("sort") or "seq"
+    order = request.args.get("order") or ""
+    page = _safe_int(request.args.get("page"), 1, lo=1)
+    page_size = _safe_int(request.args.get("page_size"), 50, lo=1, hi=200)
+    try:
+        data = im.list_items_view(batch_id, view=view, q=q, sort=sort,
+                                  order=order, page=page, page_size=page_size)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    data["platform_name"] = PLATFORM_NAMES.get(data["batch"].get("platform"),
+                                                data["batch"].get("platform"))
+    return jsonify({"code": 0, "data": data})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/item-ids")
+def list_import_batch_item_ids(batch_id: int):
+    """当前筛选 / 搜索命中的全部条目编号（用于跨页选择当前筛选全部）。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    view = (request.args.get("view") or "all").strip().lower()
+    q = request.args.get("q") or ""
+    try:
+        ids = im.list_item_ids(batch_id, view=view, q=q)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    return jsonify({"code": 0, "data": {"ids": ids, "total": len(ids)}})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/progress")
+def import_batch_progress(batch_id: int):
+    """轻量轮询：批次状态、计数与预计剩余时间（不返回条目）。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        return jsonify({"code": 0, "data": im.progress(batch_id)})
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+
+
+@api_bp.route("/import/items/batch", methods=["POST"])
+def batch_import_items():
+    """批量确认 / 跳过 / 恢复 / 确认预检：逐条校验，返回成功数与跳过原因。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    action = str(data.get("action") or "").strip().lower()
+    batch_id = _safe_int(data.get("batch_id"), 0, lo=0)
+    raw_ids = data.get("item_ids")
+    if not batch_id or not isinstance(raw_ids, list) or not raw_ids:
+        return jsonify({"code": 1, "msg": "缺少批次或条目编号"}), 400
+    if len(raw_ids) > 5000:
+        return jsonify({"code": 1, "msg": "一次最多处理 5000 条"}), 400
+    try:
+        item_ids = [int(x) for x in raw_ids]
+    except (TypeError, ValueError):
+        return jsonify({"code": 1, "msg": "条目编号格式错误"}), 400
+    min_score = data.get("min_score")
+    if min_score is not None:
+        try:
+            min_score = int(min_score)
+        except (TypeError, ValueError):
+            return jsonify({"code": 1, "msg": "min_score 必须为整数"}), 400
+    try:
+        result = im.batch_items(batch_id, item_ids, action, min_score=min_score)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    if action == "plan":
+        return jsonify({"code": 0, "data": result})
+    done, skipped = result["done"], result["skipped"]
+    msg = f"已处理 {done} 首"
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 首"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/import/items/<int:item_id>/confirm", methods=["POST"])
+def confirm_import_item(item_id: int):
+    """确认单条待确认条目：采纳已选候选（或首位候选）。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        item = im.confirm_item(item_id)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({"code": 0, "msg": "已确认", "data": item})
+
+
+@api_bp.route("/import/items/<int:item_id>/restore", methods=["POST"])
+def restore_import_item(item_id: int):
+    """恢复已跳过条目到跳过前状态。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        item = im.restore_item(item_id)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({"code": 0, "msg": "已恢复", "data": item})
 
 
 @api_bp.route("/import/batches/<int:batch_id>/pause", methods=["POST"])
@@ -4397,7 +4562,24 @@ def export_import_batch(batch_id: int):
     kind = (request.args.get("kind") or "unmatched").strip().lower()
     buf = io.StringIO()
     writer = _csv.writer(buf)
-    if kind == "summary":
+    if kind == "downloaded":
+        im = _get_import_manager()
+        if im is None:
+            return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+        summary = im.batch_summary(batch_id)
+        writer.writerow(["歌名", "歌手", "平台", "音质", "保存路径"])
+        items_all = {int(it["id"]): it for it in import_store.list_items(batch_id)}
+        for it in summary["items"]:
+            if it["status"] not in ("lossless", "lossy"):
+                continue
+            src = items_all.get(int(it["item_id"])) or {}
+            sel = src.get("selected") or {}
+            writer.writerow([it["title"], it["artist"],
+                             PLATFORM_NAMES.get(sel.get("platform") or "", sel.get("platform") or ""),
+                             it["quality"] or "",
+                             it.get("file_path") or ""])
+        fname = f"导入批次{batch_id}-已下载清单.csv"
+    elif kind == "summary":
         im = _get_import_manager()
         if im is None:
             return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
@@ -4561,6 +4743,42 @@ def library_delete():
         msg += f"，同时清理 {result['records_deleted']} 条失效记录"
     if result.get("failed"):
         msg += f"，{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/quality")
+def library_quality():
+    """全库音质体检（只读）：列出 songs 表中非无损/音质未知的成功记录。"""
+    try:
+        import library as lib
+        return jsonify({"code": 0, "data": lib.quality_report()})
+    except Exception as e:
+        logger.exception("音质体检失败: %s", e)
+        return jsonify({"code": 1, "msg": f"音质体检失败: {e}"})
+
+
+@api_bp.route("/library/quality/upgrade", methods=["POST"])
+def library_quality_upgrade():
+    """把所选非无损记录按当前目标音质重新入队（升级替换）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return jsonify({"code": 1, "msg": "未选择要升级的歌曲"}), 400
+    tm = _get_task_manager()
+    try:
+        import library as lib
+        result = lib.upgrade_songs(items, tm, delete_old=data.get("delete_old"))
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 400
+    except Exception as e:
+        logger.exception("音质体检升级入队失败: %s", e)
+        return jsonify({"code": 1, "msg": f"升级入队失败: {e}"})
+    msg = f"已加入下载队列 {result['enqueued']} 首"
+    if result.get("skipped"):
+        msg += f"，跳过 {len(result['skipped'])} 首"
     return jsonify({"code": 0, "data": result, "msg": msg})
 
 

@@ -62,6 +62,8 @@ FAV_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 ACCOUNT_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 # Apple 歌单合成主键起点（正整数、小于 2^53，避开三平台现有数字 id 区间）
 APPLE_PLAYLIST_ID_BASE = 8_000_000_000_000
+# 导入批次虚拟歌单的合成主键起点（与真实平台歌单、Apple 合成主键均不重叠）
+IMPORT_PLAYLIST_ID_BASE = 9_000_000_000_000
 
 
 def vip_text_for(platform: str, vip_type: int) -> str:
@@ -851,10 +853,14 @@ def get_playlist_by_platform(pid: int, platform: str) -> Playlist | None:
 
 
 def list_playlists(only_enabled: bool = False) -> list[Playlist]:
-    """歌单列表：默认按 created_at 升序（enabled 过滤时同样按 created_at）"""
+    """歌单列表：默认按 created_at 升序（enabled 过滤时同样按 created_at）
+
+    only_enabled=True 用于自动同步：始终排除 type='import' 的导入批次虚拟歌单
+    （它没有上游歌单 ID，误启用后每次同步都会对合成 ID 发起请求并报错）。
+    """
     sql = f'SELECT {_select_list(_PLAYLIST_COLS)} FROM playlists'
     if only_enabled:
-        sql += " WHERE enabled = 1"
+        sql += " WHERE enabled = 1 AND COALESCE(type, '') != 'import'"
     sql += " ORDER BY created_at"
     with db_conn() as conn:
         rows = conn.execute(sql).fetchall()
@@ -903,6 +909,22 @@ def allocate_apple_playlist_id(conn: sqlite3.Connection) -> int:
     return nid
 
 
+def allocate_import_playlist_id(conn: sqlite3.Connection) -> int:
+    """分配导入批次虚拟歌单的主键（>= IMPORT_PLAYLIST_ID_BASE，基线 + 冲突循环）
+
+    与 allocate_apple_playlist_id 同款：在事务内取基线以上最大值 +1，再逐号
+    探测冲突；不依赖「MAX(id)+1」抢占真实平台歌单号段，并发建批次也不会撞主键。
+    """
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), ?) FROM playlists WHERE id >= ?",
+        (IMPORT_PLAYLIST_ID_BASE - 1, IMPORT_PLAYLIST_ID_BASE),
+    ).fetchone()
+    nid = _to_int(row[0], IMPORT_PLAYLIST_ID_BASE - 1) + 1
+    while conn.execute("SELECT 1 FROM playlists WHERE id = ?", (nid,)).fetchone():
+        nid += 1
+    return nid
+
+
 def delete_playlist(conn: sqlite3.Connection, pid: int) -> int:
     return conn.execute("DELETE FROM playlists WHERE id = ?", (pid,)).rowcount
 
@@ -910,7 +932,7 @@ def delete_playlist(conn: sqlite3.Connection, pid: int) -> int:
 def count_playlists(only_enabled: bool = False) -> int:
     sql = "SELECT COUNT(*) FROM playlists"
     if only_enabled:
-        sql += " WHERE enabled = 1"
+        sql += " WHERE enabled = 1 AND COALESCE(type, '') != 'import'"
     with db_conn() as conn:
         return _to_int(conn.execute(sql).fetchone()[0], 0)
 
@@ -1023,6 +1045,17 @@ def get_success_song(sid: str, platform: str) -> Song | None:
             f'SELECT {_select_list(_SONG_COLS)} FROM songs '
             "WHERE id = ? AND platform = ? AND status = 'success'",
             (str(sid), platform),
+        ).fetchone()
+    return _row_to(Song, row) if row else None
+
+
+def get_song_by_path(file_path: str) -> Song | None:
+    """按保存路径取成功记录（同名文件归属判定用；路径比较由调用方归一）。"""
+    with db_conn() as conn:
+        row = conn.execute(
+            f'SELECT {_select_list(_SONG_COLS)} FROM songs '
+            "WHERE file_path = ? AND status = 'success' LIMIT 1",
+            (str(file_path),),
         ).fetchone()
     return _row_to(Song, row) if row else None
 
@@ -1989,6 +2022,7 @@ CREATE TABLE IF NOT EXISTS import_items (
     candidates_json TEXT DEFAULT '[]',
     task_pk INTEGER,
     error_msg VARCHAR(300) DEFAULT '',
+    prev_status VARCHAR(20) DEFAULT '',
     created_at DATETIME,
     updated_at DATETIME
 )
@@ -2251,6 +2285,9 @@ def init_db(app, db_path: str = "downloads.db") -> None:
             conn.execute("ALTER TABLE accounts ADD COLUMN external_id TEXT")
         if _table_exists(conn, "accounts") and "region" not in _column_names(conn, "accounts"):
             conn.execute("ALTER TABLE accounts ADD COLUMN region TEXT")
+        # 导入条目跳过前状态（0.11.4）：用于「跳过 → 恢复」回到跳过前的匹配状态
+        if _table_exists(conn, "import_items") and "prev_status" not in _column_names(conn, "import_items"):
+            conn.execute("ALTER TABLE import_items ADD COLUMN prev_status VARCHAR(20) DEFAULT ''")
 
     # 3) songs.id / download_tasks.song_id Integer → VARCHAR(64)
     #    （QQ songmid 字符串化，须在补列迁移之后执行）

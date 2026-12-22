@@ -1,0 +1,115 @@
+"""全库音质体检与批量升级入队测试（临时 SQLite）。"""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "webapp"))
+
+import models  # noqa: E402
+import library as lib  # noqa: E402
+
+
+class FakeTM:
+    def __init__(self):
+        self.enqueued = []
+
+    def _enqueue(self, pk, priority=None):
+        self.enqueued.append(pk)
+
+
+class QualityUpgradeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self.tmp.name)
+        models.init_db(None, str(self.tmpdir / "test.db"))
+        self.out = (self.tmpdir / "downloads").resolve()
+        self.out.mkdir(parents=True, exist_ok=True)
+        models.Setting.set("output_dir", str(self.out))
+        models.Setting.set("level_qq", "lossless")
+        models.Setting.set("level_netease", "lossless")
+        models.Setting.set("level", "lossless")
+        self.tm = FakeTM()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _song(self, sid, platform, quality, size=100):
+        p = self.out / f"{platform}-{sid}.flac"
+        p.write_bytes(b"x" * size)
+        with models.db_conn(write=True) as conn:
+            conn.execute(
+                "INSERT INTO songs (id, platform, name, artists, quality, file_path, file_size, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'success')",
+                (sid, platform, f"歌{sid}", "歌手", quality, str(p), size),
+            )
+        return p
+
+    def test_report_lists_only_non_lossless(self):
+        self._song("s1", "qq", "exhigh")
+        self._song("s2", "qq", "lossless")
+        self._song("s3", "netease", "standard")
+        self._song("s4", "netease", "")
+        rep = lib.quality_report()
+        self.assertEqual(rep["summary"]["total"], 4)
+        self.assertEqual(rep["summary"]["lossless"], 1)
+        self.assertEqual(rep["summary"]["lossy"], 3)
+        ids = {x["id"] for x in rep["items"]}
+        self.assertEqual(ids, {"s1", "s3", "s4"})
+        self.assertEqual(rep["summary"]["by_platform"]["qq"]["target_quality"], "lossless")
+        # 非无损项的 quality_label 可读，未知音质显示「未知」
+        by_id = {x["id"]: x for x in rep["items"]}
+        self.assertEqual(by_id["s4"]["quality_label"], "未知")
+        self.assertTrue(by_id["s1"]["file_exists"])
+
+    def test_upgrade_enqueues_replace_tasks_and_skips(self):
+        p1 = self._song("s1", "qq", "exhigh", size=120)
+        self._song("s2", "qq", "lossless")
+        p3 = self._song("s3", "netease", "standard", size=80)
+        self._song("s4", "qq", "exhigh")
+        # s4 已有进行中任务
+        active = models.DownloadTask(platform="qq", song_id="s4", song_name="歌s4",
+                                     artists="歌手", status="pending")
+        with models.db_conn(write=True) as conn:
+            models.insert_task(conn, active)
+        res = lib.upgrade_songs([
+            {"id": "s1", "platform": "qq"},
+            {"id": "s2", "platform": "qq"},
+            {"id": "s3", "platform": "netease"},
+            {"id": "s4", "platform": "qq"},
+        ], self.tm, delete_old=True)
+        self.assertEqual(res["enqueued"], 2)
+        self.assertEqual(len(self.tm.enqueued), 2)
+        reasons = {x["id"]: x["reason"] for x in res["skipped"]}
+        self.assertIn("已是无损", reasons["s2"])
+        self.assertIn("已有进行中任务", reasons["s4"])
+        t1 = models.get_task(self.tm.enqueued[0])
+        self.assertEqual(Path(t1.replace_old_path).resolve(), p1.resolve())
+        self.assertEqual(t1.replace_old_size, 120)
+        self.assertIn("音质体检", t1.playlist_name)
+        t3 = models.get_task(self.tm.enqueued[1])
+        self.assertEqual(Path(t3.replace_old_path).resolve(), p3.resolve())
+
+    def test_upgrade_without_delete_old_and_non_lossless_target_rejected(self):
+        self._song("s1", "qq", "exhigh")
+        res = lib.upgrade_songs([{"id": "s1", "platform": "qq"}], self.tm, delete_old=False)
+        self.assertEqual(res["enqueued"], 1)
+        task = models.get_task(self.tm.enqueued[0])
+        self.assertEqual(task.replace_old_path, "")
+        self.assertEqual(task.replace_old_size, 0)
+
+        models.Setting.set("level_qq", "exhigh")
+        res2 = lib.upgrade_songs([{"id": "s1", "platform": "qq"}], self.tm)
+        self.assertEqual(res2["enqueued"], 0)
+        self.assertIn("不是无损档", res2["skipped"][0]["reason"])
+
+    def test_upgrade_empty_selection_rejected(self):
+        with self.assertRaises(ValueError):
+            lib.upgrade_songs([], self.tm)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,6 +31,11 @@
         </button>
     </li>
     <li class="nav-item" role="presentation">
+        <button class="nav-link" id="tab-quality-btn" data-bs-toggle="tab" data-bs-target="#tab-quality" type="button" role="tab">
+            <i class="bi bi-soundwave"></i> 音质体检 <span class="badge bg-secondary" id="cnt-quality">0</span>
+        </button>
+    </li>
+    <li class="nav-item" role="presentation">
         <button class="nav-link" id="tab-trash-btn" data-bs-toggle="tab" data-bs-target="#tab-trash" type="button" role="tab">
             <i class="bi bi-trash3"></i> 回收站 <span class="badge bg-secondary" id="cnt-trash">0</span>
         </button>
@@ -45,6 +50,35 @@
     <div class="tab-pane fade" id="tab-version" role="tabpanel">
         <div class="small text-muted mb-2">同一首歌的不同文件（如 320K MP3 与无损 FLAC）。默认推荐保留音质最高的一份；现场版与录音室版不会归为一组。</div>
         <div id="version-list"><div class="text-muted text-center py-4">尚未扫描</div></div>
+    </div>
+    <div class="tab-pane fade" id="tab-quality" role="tabpanel">
+        <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
+            <div class="small text-muted">
+                检查下载记录中所有非无损歌曲（如 320K MP3），按各平台当前设置的目标音质一键重新下载为无损。升级任务强制不降档，成功后按校验规则删除旧文件；失败时保留旧文件与记录。
+            </div>
+            <button class="btn btn-sm btn-outline-secondary" id="btn-quality-refresh">
+                <i class="bi bi-arrow-repeat"></i> 重新检查
+            </button>
+        </div>
+        <div class="card mb-3" id="quality-summary-card">
+            <div class="card-body py-2 small" id="quality-summary">加载中…</div>
+        </div>
+        <div class="card mb-3 d-none" id="quality-action-bar">
+            <div class="card-body py-2 d-flex align-items-center justify-content-between flex-wrap gap-2">
+                <div class="d-flex align-items-center gap-3 flex-wrap small">
+                    <span>已选 <strong id="quality-selected-count">0</strong> 首</span>
+                    <button class="btn btn-sm btn-link p-0 text-decoration-none" id="btn-quality-clear">清空</button>
+                    <label class="form-check mb-0 ms-2">
+                        <input class="form-check-input" type="checkbox" id="quality-delete-old" checked>
+                        <span class="form-check-label">重下成功后删除旧文件</span>
+                    </label>
+                </div>
+                <button class="btn btn-sm btn-primary" id="btn-quality-upgrade" disabled>
+                    <i class="bi bi-arrow-up-circle"></i> <span id="quality-upgrade-label">升级所选为无损</span>
+                </button>
+            </div>
+        </div>
+        <div id="quality-list"><div class="text-muted text-center py-4">加载中…</div></div>
     </div>
     <div class="tab-pane fade" id="tab-trash" role="tabpanel">
         <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">

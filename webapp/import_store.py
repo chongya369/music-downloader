@@ -17,7 +17,7 @@ _BATCH_COLS = (
 _ITEM_COLS = (
     "id", "batch_id", "seq", "title", "artist", "album", "duration",
     "status", "score", "reason", "selected_json", "candidates_json",
-    "task_pk", "error_msg", "created_at", "updated_at",
+    "task_pk", "error_msg", "prev_status", "created_at", "updated_at",
 )
 _BATCH_UPDATABLE = frozenset(_BATCH_COLS) - {"id", "created_at"}
 _ITEM_UPDATABLE = frozenset(_ITEM_COLS) - {"id", "batch_id", "created_at"}
@@ -57,8 +57,9 @@ def create_batch(name: str, source_type: str, source_ref: str,
     now = _now()
     pl_name = f"导入：{name}"[:200]
     with db_conn(write=True) as conn:
-        max_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM playlists").fetchone()[0]
-        pid = int(max_id) + 1
+        # 虚拟歌单主键走「基线 + 冲突循环」，不再用 MAX(id)+1，避免与真实歌单
+        # 抢占号段及并发创建批次时撞主键
+        pid = models.allocate_import_playlist_id(conn)
         pl = models.Playlist(
             id=pid, platform=platform, name=pl_name, type="import",
             enabled=False, limit_count=0, track_count=0,
@@ -172,6 +173,46 @@ def recount_batch(batch_id: int) -> dict:
              counts.get("not_found", 0), counts.get("enqueued", 0), _now(), batch_id),
         )
     return counts
+
+
+def batch_stats(batch_ids: list[int]) -> dict[int, dict]:
+    """按批次汇总：各匹配状态计数与已下载（无损/非无损）、失败、进行中数量。"""
+    from core import audio_identity
+    out: dict[int, dict] = {
+        int(bid): {"pending": 0, "needs_confirm": 0, "matched": 0, "not_found": 0,
+                   "skipped": 0, "enqueued": 0, "lossless": 0, "lossy": 0,
+                   "failed": 0, "active": 0}
+        for bid in batch_ids
+    }
+    if not batch_ids:
+        return out
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT i.batch_id, i.status AS item_status, t.status AS task_status, "
+            "s.quality AS quality FROM import_items i "
+            "LEFT JOIN download_tasks t ON t.pk = i.task_pk "
+            "LEFT JOIN songs s ON s.id = t.song_id AND s.platform = t.platform "
+            " AND s.status = 'success'"
+        ).fetchall()
+    for r in rows:
+        bid = int(r["batch_id"])
+        st = out.get(bid)
+        if st is None:
+            continue
+        ist = str(r["item_status"] or "")
+        if ist in st:
+            st[ist] += 1
+        tst = str(r["task_status"] or "")
+        if tst == "done":
+            if audio_identity.is_lossless(r["quality"]):
+                st["lossless"] += 1
+            else:
+                st["lossy"] += 1
+        elif tst == "failed":
+            st["failed"] += 1
+        elif tst in ("pending", "downloading", "paused"):
+            st["active"] += 1
+    return out
 
 
 def delete_batch(batch_id: int) -> bool:

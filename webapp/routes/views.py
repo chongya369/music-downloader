@@ -252,11 +252,14 @@ def playlists():
 def imports():
     """导入批次列表页"""
     import import_store
+    batches = import_store.list_batches(100)
+    stats = import_store.batch_stats([int(b["id"]) for b in batches])
     return render_template(
         "imports.html",
         active_page="playlists",
         current_user=current_user(),
-        batches=import_store.list_batches(100),
+        batches=batches,
+        batch_stats=stats,
         platform_names=PLATFORM_NAMES,
     )
 
