@@ -57,14 +57,7 @@ from core.filename_template import (
     render as render_filename_template,
     variables as filename_template_vars,
 )
-from core.providers.netease import NeteaseProvider
-from core.providers import get_provider
-from core.apple.playlist_adapter import ApplePlaylistAdapter
-from core.apple.media_library_adapter import (
-    AppleLibraryPlaylistAdapter,
-    is_library_playlist_id,
-)
-from failure_reasons import (
+from core.paths import resolve_output_dir as _paths_resolve_output_dir
     ReasonCode,
     TERMINAL_REASONS,
     classify_fetch,
@@ -809,9 +802,10 @@ class TaskManager:
         max_retries = _setting_int("max_retries", 3)
         overwrite = Setting.get("overwrite_existing", "false") == "true"
         include_album = Setting.get("filename_include_album", "true") == "true"
-        p = Path(output_dir)
-        if not p.is_absolute():
-            p = _ROOT / output_dir
+        # 统一解析器：配置目录不存在/非目录时回退默认 downloads（每次调用
+        # 会产生默认目录，与 Downloader.__init__ 现有 mkdir 语义一致）
+        p = _paths_resolve_output_dir(output_dir, _ROOT,
+                                      create_default=True).path
         return Downloader(output_dir=p, max_retries=max_retries, overwrite=overwrite), include_album
 
     # ------------------------------------------------------------------
@@ -1948,9 +1942,12 @@ class TaskManager:
             output_dir = Setting.get("output_dir", "downloads")
         except Exception:
             output_dir = "downloads"
-        base = Path(output_dir)
-        if not base.is_absolute():
-            base = _ROOT / output_dir
+        try:
+            # 只读扫描：不得触发默认目录创建
+            base = _paths_resolve_output_dir(output_dir, _ROOT,
+                                             create_default=False).path
+        except Exception:
+            base = _ROOT / "downloads"
         try:
             template = Setting.get("path_template", "{artist}") or "{artist}"
         except Exception:

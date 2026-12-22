@@ -48,8 +48,8 @@
 - DELETE /api/tasks/<pk>/prioritize     取消置顶（回到队尾）
 - POST   /api/tasks/prioritize          批量置顶（pks，上限 500 截断）
 - GET    /api/stats               获取统计数据（总览页用）
-- GET    /api/settings            获取配置
-- PUT    /api/settings            保存配置
+- GET    /api/settings            获取配置（含 output_dir_effective / output_dir_fallback）
+- PUT    /api/settings            保存配置（提交 apple_cache_dir 强制置空；改 output_dir 校验可读写）
 - GET    /api/announcement        获取应展示的公告（最新一期；?force=1 绕过已读与本次登录已展示）
 - POST   /api/announcement/dismiss 记录「不再提示」（按公告日期）
 - GET    /api/announcement/status 公告抓取状态（仅管理员）
@@ -83,6 +83,7 @@ from flask import Blueprint, current_app, jsonify, request, Response, session
 
 from auth import current_user
 import models
+from core.paths import resolve_output_dir as _paths_resolve_output_dir
 from task_manager import SyncBusyError
 from models import (
     ACCOUNT_PLATFORMS,
@@ -1211,21 +1212,32 @@ def redownload_songs():
     })
 
 
-def _resolve_output_dir(output_dir: str | None = None) -> Path:
-    """解析下载输出目录（与 task_manager._get_downloader 同款逻辑）
+def _output_dir_base() -> Path:
+    """相对 output_dir 的基准目录（冻结态 = exe 所在目录；源码态 = code 根）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    # api.py 位于 webapp/routes/，项目根为上上级目录
+    return Path(__file__).resolve().parent.parent.parent
 
-    ``output_dir`` 为 None 时读取当前配置；传入候选值用于保存配置前校验。
+
+def _resolve_output_dir(output_dir: str | None = None, *,
+                        create_default: bool = False):
+    """解析有效下载目录（委托 core.paths 统一解析器，返回 OutputDir）。
+
+    ``output_dir`` 为 None 时读取当前配置；配置目录不存在/非目录时回退
+    默认下载目录。只读场景默认 ``create_default=False``，不产生建目录副作用。
     """
     if output_dir is None:
         output_dir = Setting.get("output_dir", "downloads")
+    return _paths_resolve_output_dir(output_dir, _output_dir_base(),
+                                     create_default=create_default)
+
+
+def _resolve_candidate_output_dir(output_dir: str) -> Path:
+    """解析保存设置时的候选目录（不回退：候选目录不可用需拒绝保存）。"""
     p = Path(output_dir)
     if not p.is_absolute():
-        if getattr(sys, "frozen", False):
-            root = Path(sys.executable).resolve().parent
-        else:
-            # api.py 位于 webapp/routes/，项目根为上上级目录
-            root = Path(__file__).resolve().parent.parent.parent
-        p = root / output_dir
+        p = _output_dir_base() / output_dir
     return p.resolve()
 
 
@@ -1244,7 +1256,7 @@ def _check_output_dir_writable(output_dir: str) -> str:
     Returns:
         空串表示通过；否则返回用户可见错误提示
     """
-    path = _resolve_output_dir(output_dir)
+    path = _resolve_candidate_output_dir(output_dir)
     tmp = None
     try:
         path.mkdir(parents=True, exist_ok=True)
@@ -1280,9 +1292,10 @@ def _delete_song_file(file_path: str) -> tuple[bool, str]:
     except (OSError, ValueError) as e:
         return False, f"无效的文件路径（{e}）"
 
-    # 安全校验：只允许删除下载目录内的文件，防止误删任意路径
-    out_dir = _resolve_output_dir()
-    if not path.is_relative_to(out_dir):
+    # 安全校验：只允许删除下载目录内的文件，防止误删任意路径。
+    # 回退态下生效目录与配置目录可能不同，两者均由配置派生，任一命中即放行
+    out = _resolve_output_dir()
+    if not any(path.is_relative_to(d) for d in (out.path, out.configured)):
         return False, "文件不在下载目录内，为安全起见未删除"
 
     if not path.exists():
@@ -1521,6 +1534,10 @@ def get_settings():
     for p in PLATFORMS:
         if not data.get(f"level_{p}"):
             data[f"level_{p}"] = legacy_level
+    # 下载目录实际生效值与回退标记（只读展示，不写库；不创建默认目录）
+    out = _resolve_output_dir(create_default=False)
+    data["output_dir_effective"] = str(out.path)
+    data["output_dir_fallback"] = "true" if out.fallback else "false"
     return jsonify({"code": 0, "data": data})
 
 
@@ -1724,19 +1741,14 @@ def save_settings():
             value = sf
         elif key == "path_template":
             value = str(value or "").strip()
+        elif key == "apple_cache_dir":
+            # 缓存目录固定为 <有效下载目录>/.apple-cache，独立配置已废弃：
+            # 兼容旧前端/脚本提交（不 400），一律强制置空
+            if str(value or "").strip():
+                logger.info("apple_cache_dir 已废弃，忽略提交值并置空: %s", value)
+            value = ""
         elif key == "filename_template":
             value = str(value or "").strip()
-        if key == "web_port" and str(value) != Setting.get("web_port", ""):
-            port_changed = True
-        Setting.set(key, str(value))
-
-    # 刷新调度
-    tm = _get_task_manager()
-    tm.refresh_schedule()
-    msg = "设置已保存"
-    if port_changed:
-        msg += "（Web监听地址修改需重启服务生效）"
-    if warns:
         msg += "；" + "；".join(warns)
     return jsonify({"code": 0, "msg": msg})
 
