@@ -95,12 +95,15 @@ class UpgradeFlowTest(unittest.TestCase):
         task = models.get_task(self.tm.enqueued[0])
         self.assertEqual(Path(task.replace_old_path).resolve(), old.resolve())
         self.assertEqual(task.replace_old_size, 100)
+        self.assertEqual(task.replace_delete_old, 1)
 
-    def test_enqueue_replace_without_delete_old_keeps_path_blank(self):
+    def test_enqueue_replace_without_delete_old_still_marks_upgrade(self):
         self._existing_song("exhigh")
         self.im.enqueue_batch(self.batch_id, upgrade="replace", delete_old=False)
         task = models.get_task(self.tm.enqueued[0])
-        self.assertEqual(task.replace_old_path, "")
+        # 仍写入旧路径作为升级标记（强制不降档），但 replace_delete_old=0 不删旧文件
+        self.assertTrue(task.replace_old_path)
+        self.assertEqual(task.replace_delete_old, 0)
 
     def test_existing_lossless_is_skipped(self):
         self._existing_song("lossless")

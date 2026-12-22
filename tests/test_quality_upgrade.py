@@ -94,17 +94,37 @@ class QualityUpgradeTest(unittest.TestCase):
         self.assertEqual(Path(t3.replace_old_path).resolve(), p3.resolve())
 
     def test_upgrade_without_delete_old_and_non_lossless_target_rejected(self):
-        self._song("s1", "qq", "exhigh")
+        p1 = self._song("s1", "qq", "exhigh")
         res = lib.upgrade_songs([{"id": "s1", "platform": "qq"}], self.tm, delete_old=False)
         self.assertEqual(res["enqueued"], 1)
         task = models.get_task(self.tm.enqueued[0])
-        self.assertEqual(task.replace_old_path, "")
-        self.assertEqual(task.replace_old_size, 0)
+        # 不删旧文件仍要保留升级标记（强制不降档），由 replace_delete_old=0 控制不删
+        self.assertEqual(Path(task.replace_old_path).resolve(), p1.resolve())
+        self.assertEqual(task.replace_delete_old, 0)
 
         models.Setting.set("level_qq", "exhigh")
         res2 = lib.upgrade_songs([{"id": "s1", "platform": "qq"}], self.tm)
         self.assertEqual(res2["enqueued"], 0)
         self.assertIn("不是无损档", res2["skipped"][0]["reason"])
+
+    def test_apple_records_blocked_from_upgrade(self):
+        self._song("a1", "apple", "exhigh")
+        rep = lib.quality_report()
+        apple = next(x for x in rep["items"] if x["platform"] == "apple")
+        self.assertFalse(apple["can_upgrade"])
+        self.assertIn("Apple Music", apple["block_reason"])
+        res = lib.upgrade_songs([{"id": "a1", "platform": "apple"}], self.tm)
+        self.assertEqual(res["enqueued"], 0)
+        self.assertIn("Apple Music", res["skipped"][0]["reason"])
+
+    def test_missing_old_file_still_marks_upgrade(self):
+        p = self._song("s1", "qq", "exhigh")
+        p.unlink()
+        res = lib.upgrade_songs([{"id": "s1", "platform": "qq"}], self.tm, delete_old=True)
+        self.assertEqual(res["enqueued"], 1)
+        task = models.get_task(self.tm.enqueued[0])
+        self.assertTrue(task.replace_old_path)
+        self.assertEqual(task.replace_delete_old, 1)
 
     def test_upgrade_empty_selection_rejected(self):
         with self.assertRaises(ValueError):

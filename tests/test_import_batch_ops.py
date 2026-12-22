@@ -253,6 +253,8 @@ class ImportBatchOpsTest(unittest.TestCase):
         bid = store.create_batch("节奏", "text", "", "qq",
                                  [{"title": "晴天", "artist": "周杰伦", "album": "叶惠美"}])
         item = store.list_items(bid)[0]
+        # 研究搜索针对已匹配/待确认/未找到等状态；pending 条目仍由后台线程匹配
+        store.update_item(item["id"], status="not_found")
         # 第一次研究搜索：应等待一个 1.5~3 秒的间隔
         out = mgr.research_item(item["id"], "netease")
         self.assertEqual(out["status"], "matched")
@@ -274,6 +276,60 @@ class ImportBatchOpsTest(unittest.TestCase):
         self.assertEqual(p["total"], 65)
         self.assertIn("eta", p)
         self.assertNotIn("items", p)
+
+
+    def test_done_task_without_song_record_is_record_missing(self):
+        bid = store.create_batch("缺失", "text", "", "qq", [{"title": "晴天", "artist": "周杰伦"}])
+        item = store.list_items(bid)[0]
+        c = cand("gone1", "晴天", "周杰伦")
+        pk = self._task("done", "gone1", "qq")
+        store.update_item(item["id"], status="enqueued", score=100,
+                          candidates_json=json.dumps([]),
+                          selected_json=json.dumps(c, ensure_ascii=False), task_pk=pk)
+        store.recount_batch(bid)
+        d = self.mgr.list_items_view(bid, view="todo")
+        self.assertEqual(d["total"], 1)
+        self.assertEqual(d["items"][0]["view_status"], "record_missing")
+        self.assertIn("记录", d["items"][0]["error_text"])
+        s = self.mgr.batch_summary(bid)
+        self.assertEqual(s["items"][0]["status"], "record_missing")
+        self.assertEqual(s["counts"].get("record_missing"), 1)
+        stats = store.batch_stats([bid])[bid]
+        self.assertEqual(stats["missing"], 1)
+        self.assertEqual(stats["lossy"], 0)
+
+    def test_delete_batch_keeps_files_referenced_by_other_batch(self):
+        paths = []
+        for name in ("A", "B"):
+            bid = store.create_batch(name, "text", "", "qq", [{"title": "晴天", "artist": "周杰伦"}])
+            item = store.list_items(bid)[0]
+            c = cand("same1", "晴天", "周杰伦")
+            task_pk = self._task("done", "same1", "qq")
+            store.update_item(item["id"], status="enqueued", candidates_json="[]",
+                              selected_json=json.dumps(c, ensure_ascii=False),
+                              task_pk=task_pk)
+            store.recount_batch(bid)
+            paths.append(bid)
+        song_path = self.out / "same1.flac"
+        self._song("same1", "qq", "lossless", song_path)
+        # 删 A：B 还有同记录已完成任务引用同一文件，文件与记录保留
+        res_a = self.mgr.delete_batch(paths[0], delete_files=True)
+        self.assertEqual(res_a["files_deleted"], 0)
+        self.assertEqual(res_a["files_kept"], 1)
+        self.assertTrue(song_path.exists())
+        self.assertIsNotNone(models.get_success_song("same1", "qq"))
+        # 删 B：已无其他引用，文件与记录一并删除
+        res_b = self.mgr.delete_batch(paths[1], delete_files=True)
+        self.assertEqual(res_b["files_deleted"], 1)
+        self.assertFalse(song_path.exists())
+        self.assertIsNone(models.get_success_song("same1", "qq"))
+
+    def test_enqueued_item_rejects_research_and_skip(self):
+        bid, items = self._build_list_batch()
+        with self.assertRaises(ValueError):
+            self.mgr.select_item(items[13]["id"], skip=True)
+        with self.assertRaises(ValueError):
+            self.mgr.research_item(items[13]["id"], "netease")
 
 
 if __name__ == "__main__":

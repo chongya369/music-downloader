@@ -427,13 +427,15 @@ class DownloadTask(_Model):
         # 校验通过后才删，校验不过只提示不删（见 task_manager 收尾逻辑）
         ("replace_old_path", ""),
         ("replace_old_size", 0),
+        # 升级替换成功后是否删除旧文件（0=保留旧文件，仅强制不降档重下）
+        ("replace_delete_old", 1),
         ("created_at", datetime.now),
         ("updated_at", datetime.now),
     )
     _DT_FIELDS = ("created_at", "updated_at")
     _BOOL_FIELDS = ()
     _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee", "priority",
-                   "replace_old_size")
+                   "replace_old_size", "replace_delete_old")
 
     def to_dict(self) -> dict:
         return {
@@ -710,8 +712,8 @@ _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
 _TASK_COLS = ("pk", "platform", "song_id", "song_name", "artists", "playlist_id",
               "playlist_name", "status", "progress", "error_msg", "account_id",
-              "fee", "priority", "replace_old_path", "replace_old_size",
-              "created_at", "updated_at")
+    "fee", "priority", "replace_old_path", "replace_old_size", "replace_delete_old",
+    "created_at", "updated_at")
 _USER_COLS = ("id", "username", "password_hash", "is_admin", "enabled",
               "created_at", "last_login_at", "must_change_password", "fnos_uid")
 
@@ -1961,6 +1963,7 @@ CREATE TABLE IF NOT EXISTS download_tasks (
     priority INTEGER DEFAULT 0,
     replace_old_path VARCHAR(500) DEFAULT '',
     replace_old_size INTEGER DEFAULT 0,
+    replace_delete_old INTEGER DEFAULT 1,
     created_at DATETIME,
     updated_at DATETIME,
     PRIMARY KEY (pk)
@@ -2164,6 +2167,7 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
                 priority INTEGER DEFAULT 0,
                 replace_old_path VARCHAR(500) DEFAULT '',
                 replace_old_size INTEGER DEFAULT 0,
+                replace_delete_old INTEGER DEFAULT 1,
                 created_at DATETIME,
                 updated_at DATETIME,
                 PRIMARY KEY (pk)
@@ -2173,12 +2177,13 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
             INSERT INTO download_tasks_new
                 (pk, platform, song_id, song_name, artists, playlist_id,
                  playlist_name, status, progress, error_msg, account_id, fee,
-                 priority, replace_old_path, replace_old_size,
+                 priority, replace_old_path, replace_old_size, replace_delete_old,
                  created_at, updated_at)
             SELECT pk, platform, CAST(song_id AS TEXT), song_name, artists,
                    playlist_id, playlist_name, status, progress, error_msg,
                    account_id, fee, COALESCE(priority, 0),
                    COALESCE(replace_old_path, ''), COALESCE(replace_old_size, 0),
+                   COALESCE(replace_delete_old, 1),
                    created_at, updated_at
             FROM download_tasks
         """)
@@ -2280,6 +2285,8 @@ def init_db(app, db_path: str = "downloads.db") -> None:
             conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_old_path VARCHAR(500) DEFAULT ''")
         if _table_exists(conn, "download_tasks") and "replace_old_size" not in _column_names(conn, "download_tasks"):
             conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_old_size INTEGER DEFAULT 0")
+        if _table_exists(conn, "download_tasks") and "replace_delete_old" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_delete_old INTEGER DEFAULT 1")
         # Apple 账号同步键与区域（0.10.0）：三平台账号为空
         if _table_exists(conn, "accounts") and "external_id" not in _column_names(conn, "accounts"):
             conn.execute("ALTER TABLE accounts ADD COLUMN external_id TEXT")

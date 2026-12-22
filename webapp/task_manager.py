@@ -47,7 +47,7 @@ from core.downloader import (
     build_filename,
     sanitize_filename,
 )
-from core.audio_identity import quality_label
+from core.audio_identity import quality_label, same_track
 from core.metadata import write_tags
 from core.path_template import (
     render as render_path_template,
@@ -2390,19 +2390,24 @@ class TaskManager:
                     )
 
         # 写入前同名归属终检：目标路径已被另一首歌的成功记录占用时直接停下，
-        # 不覆盖也不把原文件登记成本曲目的成功产物（只靠 {title} 命中等场景兜底）
+        # 不覆盖也不把原文件登记成本曲目的成功产物。
+        # 同一首歌（可能是另一平台记录，或换平台重下）不在这里拦：交给下载器
+        # 按 existing_file_policy 判定（同曲音质偏低→覆盖，否则→沿用），
+        # 只有确认是不同歌曲或无法确认归属时才拦。
         try:
             target_path = downloader.target_path(sub_dir, filename)
             occupied = models.get_song_by_path(str(target_path))
-            if (occupied is not None
-                    and (str(occupied.id) != str(sid)
-                         or str(occupied.platform or "") != str(account.platform or ""))):
-                self._mark_failed(
-                    task_pk, sid, sname, artists, pl_id, pl_name,
-                    f"同名文件冲突：目标已存在《{occupied.name or ''}》"
-                    f"（{occupied.artists or '未知歌手'}）的文件，本次未下载，原文件未改动",
-                    account_id=account.id, platform=account.platform)
-                return
+            if occupied is not None:
+                same_record = (str(occupied.id) == str(sid)
+                               and str(occupied.platform or "") == str(account.platform or ""))
+                if not same_record and not same_track(
+                        occupied.name, occupied.artists, sname, artists):
+                    self._mark_failed(
+                        task_pk, sid, sname, artists, pl_id, pl_name,
+                        f"同名文件冲突：目标已存在《{occupied.name or ''}》"
+                        f"（{occupied.artists or '未知歌手'}）的文件，本次未下载，原文件未改动",
+                        account_id=account.id, platform=account.platform)
+                    return
         except OSError:
             pass
 
@@ -2417,7 +2422,7 @@ class TaskManager:
                 expected_size=size,
                 progress_callback=progress_cb,
                 abort_check=abort_check,
-                identity={"title": sname, "artists": artists},
+                identity={"title": sname, "artists": artists, "album": album_name or ""},
                 file_policy=file_policy,
                 target_quality=str(actual_level or level or ""),
             )
@@ -2489,13 +2494,16 @@ class TaskManager:
         tag_hint = ""
         adopt_hint = ""
         adopted_quality = ""
-        if outcome and getattr(outcome, "status", "downloaded") == "adopted":
+        adopted = bool(outcome and getattr(outcome, "status", "downloaded") == "adopted")
+        if adopted:
             # 目标文件早于本次任务存在（同一首歌）：不改写它的标签，按文件实际
             # 音质登记，并在任务行写明「跳过下载、已登记为已下载」
             adopted_quality = str(getattr(outcome, "quality", "") or "")
             q_desc = quality_label(adopted_quality) if adopted_quality else "音质未知"
             adopt_hint = f"目标文件已存在同一首歌（{q_desc}），跳过下载并登记为已下载"
-        if (write_meta or write_lyric) and not adopted_quality:
+        # 只要命中了沿用（adopted），无论音质是否识别得出都不能改写它—
+        # 该文件早于本次任务存在，属于用户既有文件
+        if (write_meta or write_lyric) and not adopted:
             try:
                 ok = write_tags(
                     path,
@@ -2554,7 +2562,7 @@ class TaskManager:
                 artists=artists or "",
                 album=album_name or "",
                 duration_ms=duration_ms or 0,
-                quality=adopted_quality or actual_level,
+                quality=adopted_quality if adopted else actual_level,
                 file_path=str(path),
                 file_size=path.stat().st_size if path.exists() else 0,
                 playlist_id=pl_id,
@@ -2598,6 +2606,9 @@ class TaskManager:
         old_raw = str(getattr(task, "replace_old_path", "") or "").strip() if task else ""
         if not old_raw:
             return
+        if not int(getattr(task, "replace_delete_old", 1) or 0):
+            # 用户选择「保留旧文件」：新文件已入库，旧文件不动
+            return
         old_size = int(getattr(task, "replace_old_size", 0) or 0)
         hint = ""
         try:
@@ -2615,11 +2626,17 @@ class TaskManager:
                 hint = f"旧文件位于下载目录之外，未删除，请人工核对：{old_raw}"
             elif not old_p.exists():
                 hint = ""
-            elif old_size > 0 and old_p.stat().st_size != old_size:
+            elif old_size <= 0:
+                hint = f"旧文件大小记录缺失，未删除，请人工核对：{old_raw}"
+            elif old_p.stat().st_size != old_size:
                 hint = f"旧文件大小与记录不一致，未删除，请人工核对：{old_raw}"
             else:
-                old_p.unlink()
-                logger.info("升级替换完成，已删除旧文件: %s", old_p)
+                other = models.get_song_by_path(str(old_p))
+                if other is not None:
+                    hint = f"旧文件仍被其他下载记录引用，未删除，请人工核对：{old_raw}"
+                else:
+                    old_p.unlink()
+                    logger.info("升级替换完成，已删除旧文件: %s", old_p)
         except OSError as e:
             hint = f"旧文件删除失败（{e}），请人工核对：{old_raw}"
         except ValueError as e:

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from core import import_list
@@ -208,19 +209,36 @@ def same_track(title_a, artist_a, title_b, artist_b) -> bool:
         return False
     if tags_a != tags_b:
         return False
-    # 歌手归属：一方缺失即无法确认是否同一首（不能凭歌名相同就认作同一首歌，
-    # 否则只剩 {title} 命中、无标签的同名文件会被误判为「已下载」而跳过）
-    if art_a != art_b:
-        if not art_a or not art_b:
-            return False
-        if not (art_a & art_b):
-            return False
+    # 歌手归属：任一方缺失即无法确认是否同一首（包括双方都缺失——此时空集合
+    # 相等，不能顺势判为同曲；否则只剩 {title} 命中、无标签的同名文件会被
+    # 误判为「已下载」而跳过，或把其他歌覆盖掉）
+    if not art_a or not art_b:
+        return False
+    if not (art_a & art_b):
+        return False
     return True
+
+
+def _strip_album_suffix(title: str, album: str) -> str:
+    """无标签文件按「歌手 - 歌名 [专辑]」解析时，末尾方括号是专辑名而非版本标记。
+
+    只有括号内容与候选专辑名一致时才剥离（避免把歌名里真正的 [Live] 等
+    版本标记当专辑删掉）。
+    """
+    if not title or not album:
+        return title
+    m = re.match(r"^(.+?)\s*\[([^\[\]]+)\]\s*$", title)
+    if not m:
+        return title
+    if import_list._core(m.group(2)) != import_list._core(album):
+        return title
+    return m.group(1).strip()
 
 
 def classify_existing(path, *, title: str, artists: str = "",
                       target_quality: str = "", policy: str = "smart",
-                      expected_size: int | None = None, probe=None) -> dict:
+                      expected_size: int | None = None, probe=None,
+                      album: str = "") -> dict:
     """目标路径已有同名文件时的判定。
 
     policy:
@@ -254,8 +272,12 @@ def classify_existing(path, *, title: str, artists: str = "",
         return res
 
     same = False
-    if info.get("title") or info.get("artist"):
-        same = same_track(info.get("title"), info.get("artist"), title, artists)
+    file_title = str(info.get("title") or "")
+    file_artist = str(info.get("artist") or "")
+    if info.get("source") == "filename":
+        file_title = _strip_album_suffix(file_title, str(album or ""))
+    if file_title or file_artist:
+        same = same_track(file_title, file_artist, title, artists)
     elif expected_size and info.get("size"):
         # 读不出任何标签时，退回文件大小判断（同平台同一首文件大小一致）
         same = abs(int(info["size"]) - int(expected_size)) <= 1024

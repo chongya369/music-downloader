@@ -49,6 +49,7 @@
         lossy: { text: "已下载 · 非无损", cls: "badge-soft-warning" },
         existing: { text: "库中已有", cls: "badge-soft-success" },
         failed: { text: "下载失败", cls: "badge-soft-danger" },
+        record_missing: { text: "记录缺失", cls: "badge-soft-danger" },
         skipped: { text: "已跳过", cls: "badge-soft-secondary" },
         not_found: { text: "未找到", cls: "badge-soft-danger" },
     };
@@ -345,7 +346,9 @@
         $("batch-eta").innerHTML = etaHtml;
 
         renderTabs();
-        $("import-search").value = state.q;
+        // 仅在输入框未聚焦时回填，避免轮询刷新把正在输入的搜索词冲掉
+        const searchEl = $("import-search");
+        if (searchEl && document.activeElement !== searchEl) searchEl.value = state.q;
         $("import-sort").value = state.sort;
         const desc = data.order === "desc";
         $("sort-order-label").textContent = desc ? "降序" : "升序";
@@ -404,12 +407,6 @@
             const r = await api(`/api/import/batches/${BATCH_ID}/items?${p.toString()}`);
             state.data = r.data;
             state.page = r.data.page;
-            if (!opts.silent) {
-                // 新数据加载时清理已不存在的选中条目数（保留仍存在的）
-                const validIds = new Set((r.data.items || []).map(x => x.id));
-                // 跨页选择无法从当前页判断有效性，仅清理本页未选中的旧 ID 不做删除
-                void validIds;
-            }
             render();
             schedulePoll();
         } catch (e) {
@@ -773,7 +770,7 @@
         if (data.unconfirmed && data.unconfirmed.length) {
             parts.push(`<div class="small text-muted mb-1">另有 ${data.unconfirmed.length} 首尚未确认或未匹配，本次不会入队；可先回到列表确认候选或稍后处理。</div>`);
         }
-        if (!parts.length || (!c.ready && !(c.upgrade && c.upgrade.length) && !c.existing && !c.active)) {
+        if (!c.ready && !c.upgrade && !c.existing && !c.active) {
             parts.push('<div class="text-muted">没有可入队的条目：请先确认待确认项，或筛选「待入队」后勾选。</div>');
         }
         $("enqueue-preview-body").innerHTML = parts.join("");

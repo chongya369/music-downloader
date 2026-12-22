@@ -335,6 +335,7 @@ class Downloader:
                         target_quality=target_quality,
                         policy=file_policy or "smart",
                         expected_size=expected_size,
+                        album=str(identity.get("album") or ""),
                     )
                     action = check["action"]
                 if action == "adopt":

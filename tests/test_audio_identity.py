@@ -56,6 +56,12 @@ class SameTrackTest(unittest.TestCase):
         self.assertFalse(ai.same_track("晴天", "周杰伦", "晴天", "某翻唱"))
         self.assertTrue(ai.same_track("珊瑚海", "周杰伦/Lara", "珊瑚海", "Lara"))
 
+    def test_missing_artists_never_same_track(self):
+        # 双方歌手都为空时集合相等，也不得判为同曲
+        self.assertFalse(ai.same_track("晴天", "", "晴天", ""))
+        self.assertFalse(ai.same_track("晴天", "", "晴天", "周杰伦"))
+        self.assertFalse(ai.same_track("晴天", "周杰伦", "晴天", ""))
+
 
 class ClassifyTest(unittest.TestCase):
     def test_same_track_higher_or_equal_quality_is_adopt(self):
@@ -111,6 +117,24 @@ class ClassifyTest(unittest.TestCase):
             "x.mp3", title="晴天", artists="周杰伦", target_quality="exhigh",
             probe=probe("", "", "", 0, size=0, source=""))
         self.assertEqual(res["action"], "conflict")
+
+    def test_filename_album_suffix_is_not_version_tag(self):
+        # 无标签文件按默认命名「周杰伦 - 晴天 [叶惠美].flac」解析：末尾方括号是专辑
+        res = ai.classify_existing(
+            "x.flac", title="晴天", artists="周杰伦", album="叶惠美",
+            target_quality="lossless",
+            probe=probe("晴天 [叶惠美]", "周杰伦", "exhigh", 3, source="filename"))
+        self.assertEqual(res["action"], "overwrite")
+        self.assertTrue(res["same"])
+
+    def test_filename_square_bracket_version_tag_kept(self):
+        # 括号内容不是候选专辑名时保留为版本标记，不误判为同曲
+        res = ai.classify_existing(
+            "x.flac", title="晴天", artists="周杰伦", album="叶惠美",
+            target_quality="lossless",
+            probe=probe("晴天 [Live]", "周杰伦", "lossless", 4, source="filename"))
+        self.assertEqual(res["action"], "conflict")
+        self.assertFalse(res["same"])
 
 
 if __name__ == "__main__":

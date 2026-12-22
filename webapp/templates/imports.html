@@ -28,6 +28,7 @@
                         <th width="70">未找到</th>
                         <th width="84">已下载无损</th>
                         <th width="96">已下载非无损</th>
+                        <th width="78">记录缺失</th>
                         <th width="64">失败</th>
                         <th width="74">跳过</th>
                         <th width="146">创建时间</th>
@@ -51,6 +52,7 @@
                         <td>{{ b.notfound_count }}</td>
                         <td>{% if s.get('lossless') %}<span class="text-success fw-semibold">{{ s.get('lossless') }}</span>{% else %}0{% endif %}</td>
                         <td>{% if s.get('lossy') %}<span class="text-warning-emphasis fw-semibold">{{ s.get('lossy') }}</span>{% else %}0{% endif %}</td>
+                        <td>{% if s.get('missing') %}<span class="text-danger fw-semibold" title="下载任务已完成，但歌曲记录已不存在（可能已被清理）">{{ s.get('missing') }}</span>{% else %}0{% endif %}</td>
                         <td>{% if s.get('failed') %}<span class="text-danger fw-semibold">{{ s.get('failed') }}</span>{% else %}0{% endif %}</td>
                         <td>{{ s.get('skipped', 0) }}</td>
                         <td class="small text-muted">{{ b.created_at[:19] if b.created_at else '' }}</td>
@@ -59,7 +61,7 @@
                         </td>
                     </tr>
                     {% else %}
-                    <tr><td colspan="14" class="text-center text-muted py-5">暂无导入批次，可在「歌单管理 → 添加歌单 → 导入歌单」中导入清单</td></tr>
+                    <tr><td colspan="15" class="text-center text-muted py-5">暂无导入批次，可在「歌单管理 → 添加歌单 → 导入歌单」中导入清单</td></tr>
                     {% endfor %}
                 </tbody>
             </table>

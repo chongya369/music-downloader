@@ -381,6 +381,15 @@ def quality_report() -> dict:
                 exists = Path(fp).is_file() and _is_within(Path(fp), root)
             except OSError:
                 exists = False
+        tq = st["target_quality"]
+        block_reason = ""
+        if platform == "apple":
+            # Apple Music 记录走独立的 Apple 下载通道，普通下载队列不处理
+            # platform='apple' 任务，在此入队只会永久停在排队中
+            block_reason = "Apple Music 记录不支持在此升级，请到 Apple 音乐页面重新下载"
+        elif not ai.is_lossless(tq):
+            block_reason = (f"该平台当前目标音质为 {ai.quality_label(tq)}，不是无损档；"
+                            "请先在设置里改选无损")
         lossy.append({
             "id": str(d["id"]),
             "platform": platform,
@@ -392,6 +401,8 @@ def quality_report() -> dict:
             "file_size": int(d.get("file_size") or 0),
             "downloaded_at": str(d.get("downloaded_at") or ""),
             "file_exists": exists,
+            "can_upgrade": not block_reason,
+            "block_reason": block_reason,
         })
     for p in platforms:
         if p not in by_platform:
@@ -446,6 +457,16 @@ def upgrade_songs(items: list[dict], tm, delete_old=None) -> dict:
         if ai.is_lossless(song.quality):
             skipped.append({"id": sid, "platform": platform, "reason": "已是无损，无需升级"})
             continue
+        if platform == "apple":
+            skipped.append({
+                "id": sid, "platform": platform,
+                "reason": "Apple Music 记录不支持在此升级，请到 Apple 音乐页面重新下载",
+            })
+            continue
+        if platform not in ("netease", "qq", "kugou"):
+            skipped.append({"id": sid, "platform": platform,
+                            "reason": "不支持的平台，无法升级"})
+            continue
         tq = _target_quality(platform)
         if not ai.is_lossless(tq):
             skipped.append({
@@ -453,16 +474,11 @@ def upgrade_songs(items: list[dict], tm, delete_old=None) -> dict:
                 "reason": f"该平台当前目标音质为 {ai.quality_label(tq)}，不是无损档；请先在设置里改选无损",
             })
             continue
-        replace_path = ""
-        replace_size = 0
-        if del_old and song.file_path:
-            try:
-                fp = Path(song.file_path).resolve()
-            except (OSError, ValueError):
-                fp = None
-            if fp is not None and _is_within(fp, root) and fp.is_file():
-                replace_path = str(song.file_path)
-                replace_size = int(song.file_size or 0)
+        # 只要已有记录带路径就写入升级标记（replace_old_path 非空 = 升级任务，
+        # 强制不降档，拿不到无损就失败）；是否删除旧文件由 replace_delete_old
+        # 单独控制，避免「保留旧文件」时降档重下被当成成功
+        replace_path = str(song.file_path or "")
+        replace_size = int(song.file_size or 0) if replace_path else 0
         task = models.DownloadTask(
             platform=platform,
             song_id=sid,
@@ -474,6 +490,7 @@ def upgrade_songs(items: list[dict], tm, delete_old=None) -> dict:
             fee=0,
             replace_old_path=replace_path,
             replace_old_size=replace_size,
+            replace_delete_old=1 if del_old else 0,
         )
         with _enqueue_lock:
             with db_conn(write=True) as conn:

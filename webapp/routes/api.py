@@ -1595,8 +1595,11 @@ def preview_settings_output():
         if not fname:
             fname = _build_filename(ctx["artists"], ctx["title"], "flac",
                                     ctx["album"] if include_album else "")
-        parts = [out_dir.rstrip("/\\")] + [str(s) for s in segs] + [fname]
-        lines.append("/".join(p for p in parts if p) or fname)
+        # 分隔符与实际落盘一致：Windows 用 \，其他系统用 /
+        sep = "\\" if os.sep == "\\" else "/"
+        head = out_dir.replace("/", sep).replace("\\", sep).rstrip(sep)
+        parts = [head] + [str(s) for s in segs] + [fname]
+        lines.append(sep.join(p for p in parts if p) or fname)
     return jsonify({"code": 0, "data": {
         "lines": lines,
         "path_error": _validate_path(path_tpl),
@@ -4364,6 +4367,8 @@ def batch_import_items():
         return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
     data = _json_body()
     action = str(data.get("action") or "").strip().lower()
+    if action not in ("plan", "confirm", "skip", "restore"):
+        return jsonify({"code": 1, "msg": "不支持的批量操作（可选 confirm / skip / restore）"}), 400
     batch_id = _safe_int(data.get("batch_id"), 0, lo=0)
     raw_ids = data.get("item_ids")
     if not batch_id or not isinstance(raw_ids, list) or not raw_ids:
@@ -4478,16 +4483,42 @@ def research_import_item(item_id: int):
     return jsonify({"code": 0, "msg": "已重新搜索", "data": item})
 
 
+def _parse_item_ids(data):
+    """校验入队/预检请求里的 item_ids：省略为全部；给了必须是整数数组。
+
+    返回 (ids, error_response)。数组元素逐个转 int，非整数返回 400（此前直接
+    传到下层 int() 抛 ValueError 被当成 404「批次不存在」）；空数组拒绝，避免
+    被误当成「处理全部」而把整批入队。
+    """
+    raw = data.get("item_ids")
+    if raw is None:
+        return None, None
+    if not isinstance(raw, list):
+        return None, (jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400)
+    if not raw:
+        return None, (jsonify({"code": 1, "msg": "item_ids 不能为空数组；不传表示处理全部已确认条目"}), 400)
+    if len(raw) > 5000:
+        return None, (jsonify({"code": 1, "msg": "一次最多处理 5000 条"}), 400)
+    ids = []
+    for x in raw:
+        if isinstance(x, bool) or not isinstance(x, (int, str)):
+            return None, (jsonify({"code": 1, "msg": "条目编号格式错误"}), 400)
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            return None, (jsonify({"code": 1, "msg": "条目编号格式错误"}), 400)
+    return ids, None
+
+
 @api_bp.route("/import/batches/<int:batch_id>/enqueue/preview", methods=["POST"])
 def preview_import_enqueue(batch_id: int):
     """入队预检（只读）：分可直接入队 / 库中已有 / 待确认升级 / 进行中 / 未确认。"""
     im = _get_import_manager()
     if im is None:
         return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
-    data = _json_body()
-    item_ids = data.get("item_ids")
-    if item_ids is not None and not isinstance(item_ids, list):
-        return jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400
+    item_ids, err = _parse_item_ids(_json_body())
+    if err:
+        return err
     try:
         result = im.enqueue_preview(batch_id, item_ids=item_ids)
     except ValueError as e:
@@ -4501,9 +4532,9 @@ def enqueue_import_batch(batch_id: int):
     if im is None:
         return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
     data = _json_body()
-    item_ids = data.get("item_ids")
-    if item_ids is not None and not isinstance(item_ids, list):
-        return jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400
+    item_ids, err = _parse_item_ids(data)
+    if err:
+        return err
     upgrade = str(data.get("upgrade") or "later").lower()
     delete_old = data.get("delete_old")
     try:
@@ -4535,7 +4566,8 @@ def delete_import_batch(batch_id: int):
     if delete_files:
         msg += f"，同时删除 {result['files_deleted']} 个已下载文件"
         if result.get("files_kept"):
-            msg += f"（{result['files_kept']} 个未删除：不在下载目录或文件已移动）"
+            msg += (f"（{result['files_kept']} 个未删除：不在下载目录、文件已移动，"
+                    "或仍被其他批次/下载记录引用）")
     return jsonify({"code": 0, "data": result, "msg": msg})
 
 
@@ -4586,7 +4618,8 @@ def export_import_batch(batch_id: int):
         summary = im.batch_summary(batch_id)
         writer.writerow(["歌名", "歌手", "匹配状态", "下载结果", "实际音质", "说明"])
         label = {"lossless": "无损", "lossy": "未拿到无损", "failed": "下载失败",
-                 "pending": "下载中/排队", "skipped": "已跳过", "not_enqueued": "未加入下载"}
+                 "pending": "下载中/排队", "skipped": "已跳过", "not_enqueued": "未加入下载",
+                 "record_missing": "已下载但记录缺失"}
         for it in summary["items"]:
             writer.writerow([it["title"], it["artist"], it["match_status"],
                              label.get(it["status"], it["status"]), it["quality"], it["error"]])

@@ -181,7 +181,7 @@ def batch_stats(batch_ids: list[int]) -> dict[int, dict]:
     out: dict[int, dict] = {
         int(bid): {"pending": 0, "needs_confirm": 0, "matched": 0, "not_found": 0,
                    "skipped": 0, "enqueued": 0, "lossless": 0, "lossy": 0,
-                   "failed": 0, "active": 0}
+                   "missing": 0, "failed": 0, "active": 0}
         for bid in batch_ids
     }
     if not batch_ids:
@@ -204,7 +204,10 @@ def batch_stats(batch_ids: list[int]) -> dict[int, dict]:
             st[ist] += 1
         tst = str(r["task_status"] or "")
         if tst == "done":
-            if audio_identity.is_lossless(r["quality"]):
+            if r["quality"] is None:
+                # 任务完成但 songs 表里已没有对应成功记录
+                st["missing"] += 1
+            elif audio_identity.is_lossless(r["quality"]):
                 st["lossless"] += 1
             else:
                 st["lossy"] += 1

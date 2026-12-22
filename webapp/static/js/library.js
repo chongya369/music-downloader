@@ -294,6 +294,9 @@
         const platHtml = Object.keys(Q_PLATFORM).map(p => {
             const st = bp[p] || {};
             const tq = st.target_quality || "";
+            if (p === "apple") {
+                return `<span class="me-3 d-inline-block">${Q_PLATFORM[p]}：非无损 ${st.lossy || 0} / 共 ${st.total || 0}（Apple 记录请到 Apple 音乐页面重新下载升级）</span>`;
+            }
             const warn = st.lossy && !Q_LOSSLESS.has(tq) ? ' <span class="badge badge-soft-danger">目标非无损档</span>' : "";
             return `<span class="me-3 d-inline-block">${Q_PLATFORM[p]}：非无损 ${st.lossy || 0} / 共 ${st.total || 0}，目标音质 <strong>${escapeHtml(qLabels(tq))}</strong>${warn}</span>`;
         }).join("");
@@ -314,20 +317,27 @@
                 </tr></thead>
                 <tbody>${items.map((it, i) => {
                     const tq = (bp[it.platform] || {}).target_quality || "";
-                    const targetOk = Q_LOSSLESS.has(tq);
+                    // 是否可升级由后端判定（Apple 记录、目标非无损档会被拦下并给出原因）
+                    const blockReason = it.block_reason || "";
+                    const canUpgrade = it.can_upgrade !== false && !blockReason;
                     const key = qKey(it);
-                    const checked = qSelected.has(key) ? "checked" : "";
-                    const disabled = targetOk ? "" : "disabled";
+                    const checked = canUpgrade && qSelected.has(key) ? "checked" : "";
+                    const disabled = canUpgrade ? "" : "disabled";
+                    const targetCell = it.platform === "apple"
+                        ? '<span class="small text-muted">Apple 记录不支持在此升级</span>'
+                        : (Q_LOSSLESS.has(tq)
+                            ? `<span class="badge badge-soft-success">${escapeHtml(qLabels(tq))}</span>`
+                            : `<span class="badge badge-soft-danger">${escapeHtml(qLabels(tq))}</span>
+                             <div class="small text-danger mt-1">非无损档，需先到设置中改选</div>`);
                     return `<tr class="${qSelected.has(key) ? "row-selected" : ""}">
-                        <td class="text-center"><input class="form-check-input q-check" type="checkbox" data-idx="${i}" ${checked} ${disabled}></td>
+                        <td class="text-center"><input class="form-check-input q-check" type="checkbox" data-idx="${i}" ${checked} ${disabled} title="${escapeHtml(blockReason)}"></td>
                         <td><div class="fw-semibold">${escapeHtml(it.name || "")}</div>
-                            <div class="small text-muted">${escapeHtml(it.artists || "")}</div></td>
+                            <div class="small text-muted">${escapeHtml(it.artists || "")}</div>
+                            ${blockReason ? `<div class="small text-warning-emphasis mt-1">${escapeHtml(blockReason)}</div>` : ""}</td>
                         <td><span class="badge badge-soft-secondary">${escapeHtml(Q_PLATFORM[it.platform] || it.platform)}</span></td>
                         <td><span class="badge badge-soft-warning">${escapeHtml(it.quality_label || it.quality || "未知")}</span>
                             <div class="small text-muted mt-1">${it.file_size ? fmtSize(it.file_size) : ""}</div></td>
-                        <td>${targetOk ? `<span class="badge badge-soft-success">${escapeHtml(qLabels(tq))}</span>` :
-                            `<span class="badge badge-soft-danger">${escapeHtml(qLabels(tq))}</span>
-                             <div class="small text-danger mt-1">非无损档，需先到设置中改选</div>`}</td>
+                        <td>${targetCell}</td>
                         <td>${it.file_exists
                             ? `<div class="small text-muted text-truncate quality-path" title="${escapeHtml(it.file_path)}">${escapeHtml(it.file_path)}</div>`
                             : '<span class="badge badge-soft-danger">文件不存在</span>'}</td>
@@ -349,9 +359,9 @@
         if (all) {
             all.checked = false;
             all.addEventListener("change", function() {
-                items.forEach((it, i) => {
-                    const tq = (bp[it.platform] || {}).target_quality || "";
-                    if (!Q_LOSSLESS.has(tq)) return;
+                items.forEach((it) => {
+                    const blockReason = it.block_reason || "";
+                    if (it.can_upgrade === false || blockReason) return;
                     const key = qKey(it);
                     if (this.checked) qSelected.set(key, { id: it.id, platform: it.platform });
                     else qSelected.delete(key);
@@ -375,8 +385,10 @@
         try {
             const r = await api("/api/library/quality");
             QDATA = r.data || {};
-            // 清理已不存在的选择
-            const valid = new Set((QDATA.items || []).map(qKey));
+            // 清理已不存在的选择与不可升级条目
+            const valid = new Set((QDATA.items || [])
+                .filter(it => it.can_upgrade !== false && !(it.block_reason || ""))
+                .map(qKey));
             for (const k of [...qSelected.keys()]) if (!valid.has(k)) qSelected.delete(k);
             renderQuality();
         } catch (e) {

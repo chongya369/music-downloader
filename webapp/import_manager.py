@@ -42,9 +42,9 @@ VIEW_FILTERS = ("all", "needs_confirm", "todo", "ready", "active",
 SORT_KEYS = ("seq", "score", "title", "artist", "status", "updated")
 # 状态排序优先级：待处理异常在前，其次待处理、已下载，最后未找到
 _STATUS_PRIORITY = {
-    "upgrade": 0, "failed": 1, "needs_confirm": 2, "matched_ready": 3,
-    "active": 4, "downloaded": 5, "existing": 5, "lossy": 6,
-    "skipped": 7, "not_found": 8, "pending": 9,
+    "upgrade": 0, "failed": 1, "record_missing": 1, "needs_confirm": 2,
+    "matched_ready": 3, "active": 4, "downloaded": 5, "existing": 5,
+    "lossy": 6, "skipped": 7, "not_found": 8, "pending": 9,
 }
 _SKIP_ALLOWED = ("needs_confirm", "matched", "not_found")
 _ACTIVE_TASK = ("pending", "downloading", "paused")
@@ -182,67 +182,78 @@ class ImportManager:
         store.update_batch(batch_id, status="matching", error_msg="")
         platform = batch.get("platform") or "qq"
         consecutive_failed = 0
-        for item in store.list_items(batch_id):
-            if item.get("status") != "pending":
-                continue
+        # 外层循环：处理期间若有条目被「恢复」回 pending（或晚到写入），
+        # 再扫一遍；全部条目都不再 pending 才标记批次完成
+        while True:
             if self._is_paused(batch_id):
                 return
-            # 条目可能已被页面操作（跳过/改选），处理前重读当前状态
-            fresh = store.get_item(int(item["id"])) or item
-            if fresh.get("status") != "pending":
-                continue
-            keyword = import_list.build_search_keyword(fresh)
-            if not keyword:
-                store.update_item(fresh["id"], status="not_found", reason="清单缺少歌名")
-                store.recount_batch(batch_id)
-                continue
-            result = None
-            last_err = ""
-            for attempt in range(_MAX_ATTEMPTS):
+            pending = [it for it in store.list_items(batch_id)
+                       if it.get("status") == "pending"]
+            if not pending:
+                break
+            for item in pending:
                 if self._is_paused(batch_id):
                     return
-                try:
-                    candidates = self._paced_search(platform, keyword)
-                    result = import_list.match_row(fresh, candidates)
-                    break
-                except Exception as e:  # 网络/上游异常：退避重试
-                    last_err = str(e)
-                    logger.warning("导入搜索失败 [%s] %s（第 %d 次）: %s",
-                                   platform, keyword, attempt + 1, e)
-                    if attempt < _MAX_ATTEMPTS - 1:
-                        delay = self._backoff[min(attempt, len(self._backoff) - 1)]
-                        self._sleep(delay)
-            if result is None:
-                # 单条持续失败：只标记本条并继续下一首，不再卡死整批
-                consecutive_failed += 1
+                # 条目可能已被页面操作（跳过/改选），处理前重读当前状态
+                fresh = store.get_item(int(item["id"])) or item
+                if fresh.get("status") != "pending":
+                    continue
+                keyword = import_list.build_search_keyword(fresh)
+                if not keyword:
+                    store.update_item(fresh["id"], status="not_found", reason="清单缺少歌名")
+                    store.recount_batch(batch_id)
+                    continue
+                result = None
+                last_err = ""
+                for attempt in range(_MAX_ATTEMPTS):
+                    if self._is_paused(batch_id):
+                        return
+                    try:
+                        candidates = self._paced_search(platform, keyword)
+                        result = import_list.match_row(fresh, candidates)
+                        break
+                    except Exception as e:  # 网络/上游异常：退避重试
+                        last_err = str(e)
+                        logger.warning("导入搜索失败 [%s] %s（第 %d 次）: %s",
+                                       platform, keyword, attempt + 1, e)
+                        if attempt < _MAX_ATTEMPTS - 1:
+                            delay = self._backoff[min(attempt, len(self._backoff) - 1)]
+                            self._sleep(delay)
+                # 搜索耗时期间用户可能已跳过 / 改选 / 删除该条：不得覆盖用户操作
+                current = store.get_item(int(fresh["id"]))
+                if not current or current.get("status") != "pending":
+                    continue
+                if result is None:
+                    # 单条持续失败：只标记本条并继续下一首，不再卡死整批
+                    consecutive_failed += 1
+                    store.update_item(
+                        fresh["id"], status="not_found", score=0,
+                        reason=f"搜索失败（连续 {_MAX_ATTEMPTS} 次）：{last_err}"[:500],
+                        candidates_json="[]", selected_json="",
+                        error_msg=f"搜索失败：{last_err}"[:300],
+                    )
+                    store.recount_batch(batch_id)
+                    if consecutive_failed >= _MAX_CONSECUTIVE_FAILED:
+                        store.update_batch(
+                            batch_id, status="paused",
+                            error_msg=(f"连续 {consecutive_failed} 首搜索失败，已自动暂停："
+                                       f"{last_err}"),
+                        )
+                        return
+                    continue
+                consecutive_failed = 0
                 store.update_item(
-                    fresh["id"], status="not_found", score=0,
-                    reason=f"搜索失败（连续 {_MAX_ATTEMPTS} 次）：{last_err}"[:500],
-                    candidates_json="[]", selected_json="",
-                    error_msg=f"搜索失败：{last_err}"[:300],
+                    fresh["id"],
+                    status=result["status"],
+                    score=int(result["score"]),
+                    reason=str(result["reason"] or "")[:500],
+                    candidates_json=json.dumps(result["candidates"], ensure_ascii=False),
+                    selected_json=json.dumps(result["selected"], ensure_ascii=False)
+                    if result["selected"] else "",
+                    error_msg="",
+                    prev_status="",
                 )
                 store.recount_batch(batch_id)
-                if consecutive_failed >= _MAX_CONSECUTIVE_FAILED:
-                    store.update_batch(
-                        batch_id, status="paused",
-                        error_msg=(f"连续 {consecutive_failed} 首搜索失败，已自动暂停："
-                                   f"{last_err}"),
-                    )
-                    return
-                continue
-            consecutive_failed = 0
-            store.update_item(
-                fresh["id"],
-                status=result["status"],
-                score=int(result["score"]),
-                reason=str(result["reason"] or "")[:500],
-                candidates_json=json.dumps(result["candidates"], ensure_ascii=False),
-                selected_json=json.dumps(result["selected"], ensure_ascii=False)
-                if result["selected"] else "",
-                error_msg="",
-                prev_status="",
-            )
-            store.recount_batch(batch_id)
         if not self._is_paused(batch_id):
             store.update_batch(batch_id, status="completed")
         store.recount_batch(batch_id)
@@ -340,6 +351,10 @@ class ImportManager:
         item = store.get_item(item_id)
         if not item:
             raise ValueError("条目不存在")
+        if item.get("status") == "enqueued":
+            raise ValueError("已入队的条目不能换平台重搜")
+        if item.get("status") == "pending":
+            raise ValueError("该条目仍在等待匹配，请稍后再试")
         keyword = import_list.build_search_keyword(item)
         if not keyword:
             raise ValueError("该条目缺少歌名，无法搜索")
@@ -368,6 +383,8 @@ class ImportManager:
         item = store.get_item(item_id)
         if not item:
             raise ValueError("条目不存在")
+        if item.get("status") == "enqueued":
+            raise ValueError("已入队的条目不能再修改候选或跳过")
         if skip:
             prev = item["status"] if item["status"] != "skipped" else (
                 item.get("prev_status") or "needs_confirm")
@@ -438,7 +455,16 @@ class ImportManager:
             prev = "needs_confirm"
         store.update_item(item_id, status=prev, prev_status="", error_msg="", reason=reason)
         store.recount_batch(int(item["batch_id"]))
+        if prev == "pending":
+            self._wake_if_batch_completed(int(item["batch_id"]))
         return store.get_item(item_id)
+
+    def _wake_if_batch_completed(self, batch_id: int) -> None:
+        """恢复到 pending 后，批次若已标记完成则重新打开并唤醒匹配线程。"""
+        b = store.get_batch(batch_id)
+        if b and b.get("status") == "completed":
+            store.update_batch(batch_id, status="pending", error_msg="")
+            self._ensure_worker()
 
     # ------------------------------------------------------------------
     # 批量操作（确认 / 跳过 / 恢复，逐条校验、部分成功）
@@ -512,6 +538,7 @@ class ImportManager:
         done = 0
         skipped: list[dict] = []
         changed = False
+        restored_pending = False
         for it in items:
             title = str(it.get("title") or "")
             if action == "confirm":
@@ -543,6 +570,8 @@ class ImportManager:
                         prev = "needs_confirm"
                     store.update_item(it["id"], status=prev, prev_status="",
                                       error_msg="", reason="")
+                    if prev == "pending":
+                        restored_pending = True
                     reason = ""
             if reason:
                 skipped.append({"item_id": it["id"], "title": title, "reason": reason})
@@ -551,6 +580,8 @@ class ImportManager:
                 changed = True
         if changed:
             store.recount_batch(batch_id)
+        if restored_pending:
+            self._wake_if_batch_completed(batch_id)
         return {"action": action, "done": done, "skipped": skipped}
 
     # ------------------------------------------------------------------
@@ -641,7 +672,12 @@ class ImportManager:
                         if not it["error_text"]:
                             it["error_text"] = f"未拿到无损，实际音质：{it['actual_quality_label']}"
                 elif st == "done":
-                    it["view_status"] = "downloaded"
+                    # 任务完成但 songs 表里已找不到对应成功记录（可能被音频库
+                    # 清理/合并或删批次时删掉）：不能当「已下载无损」展示
+                    it["view_status"] = "record_missing"
+                    if not it["error_text"]:
+                        it["error_text"] = ("下载任务已完成，但下载记录已不存在"
+                                            "（可能已被清理），文件可能仍在下载目录")
                 elif st == "failed":
                     it["view_status"] = "failed"
                     if d["error"] and not it["error_text"]:
@@ -664,7 +700,7 @@ class ImportManager:
                         it["file_path"] = ex["file_path"]
                     else:
                         it["view_status"] = "matched_ready"
-                elif active_status or (sid and active.get((platform, sid))):
+                elif active_status:
                     it["view_status"] = "active"
                 else:
                     it["view_status"] = "matched_ready"
@@ -689,7 +725,7 @@ class ImportManager:
         if view == "needs_confirm":
             return it.get("status") == "needs_confirm"
         if view == "todo":
-            return vs in ("upgrade", "failed", "lossy")
+            return vs in ("upgrade", "failed", "lossy", "record_missing")
         if view == "ready":
             return vs == "matched_ready"
         if view == "active":
@@ -1010,10 +1046,13 @@ class ImportManager:
                 store.update_item(item["id"], status="skipped", prev_status="matched",
                                   error_msg="已有进行中任务，已跳过")
                 continue
+            # 只要是升级替换（upgrade=replace）：无论是否删除旧文件，都写入
+            # 旧路径作为升级标记，让下载端强制不降档；是否删旧由 delete_old 控制
             replace_path = ""
             replace_size = 0
-            if replace_old is not None and del_old:
-                replace_path = str(replace_old.file_path or "")
+            replace_delete_old = 1 if del_old else 0
+            if replace_old is not None and str(replace_old.file_path or "").strip():
+                replace_path = str(replace_old.file_path)
                 replace_size = int(replace_old.file_size or 0)
             task = DownloadTask(
                 platform=platform,
@@ -1026,6 +1065,7 @@ class ImportManager:
                 fee=int(sel.get("fee") or 0),
                 replace_old_path=replace_path,
                 replace_old_size=replace_size,
+                replace_delete_old=replace_delete_old,
             )
             with _enqueue_lock:
                 with db_conn(write=True) as conn:
@@ -1039,6 +1079,37 @@ class ImportManager:
             enqueued += 1
         store.recount_batch(batch_id)
         return {"enqueued": enqueued, "skipped": skipped, "upgrade_pending": upgrade_pending}
+
+    @staticmethod
+    def _song_referenced_elsewhere(song, task_pk: int) -> bool:
+        """该成功记录对应的文件是否仍被其他成功记录/其他已完成任务引用。
+
+        同一条歌曲记录可能被多个批次的任务下载过（task 各异、song 相同），
+        也可能不同平台记录共用同一文件路径；此时删一个批次不能动文件与记录。
+        """
+        with db_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, platform, file_path FROM songs "
+                "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
+            ).fetchall()
+            mine = (str(song.id), str(song.platform or ""))
+            target = _norm_path(song.file_path)
+            for r in rows:
+                if (str(r["id"]), str(r["platform"] or "")) == mine:
+                    continue
+                if _norm_path(r["file_path"]) == target:
+                    return True
+            # 只数现存导入批次仍在引用的已完成任务；下载历史的旧任务行会
+            # 长期保留，不能拿来判断「还有别处在用」，否则删过一次批次后
+            # 这条文件永远删不掉
+            n = conn.execute(
+                "SELECT COUNT(*) FROM import_items i "
+                "JOIN download_tasks t ON t.pk = i.task_pk "
+                "WHERE i.task_pk != ? AND t.status = 'done' "
+                "AND t.song_id = ? AND t.platform = ?",
+                (int(task_pk), str(song.id), str(song.platform or "")),
+            ).fetchone()[0]
+        return int(n or 0) > 0
 
     def delete_batch(self, batch_id: int, delete_files: bool = False) -> dict:
         """删除导入批次；delete_files=True 时同时删除该批次已下载的歌曲文件与记录。"""
@@ -1075,6 +1146,10 @@ class ImportManager:
                     files_kept += 1
                     continue
                 if not _is_relative_to(fp_res, out_dir) or not fp_res.is_file():
+                    files_kept += 1
+                    continue
+                if self._song_referenced_elsewhere(song, int(pk)):
+                    # 其他批次/下载记录还指向同一文件：保留文件与记录
                     files_kept += 1
                     continue
                 try:
@@ -1120,11 +1195,16 @@ class ImportManager:
                     entry["task_status"] = task["status"]
                     if task["status"] == "done":
                         song = songs.get((str(task["platform"] or ""), str(task["song_id"] or "")))
-                        q = str((song or {}).get("quality") or "")
-                        entry["quality"] = q
-                        entry["file_path"] = str((song or {}).get("file_path") or "")
-                        entry["status"] = ("lossless" if audio_identity.is_lossless(q)
-                                           else "lossy")
+                        if song is None:
+                            entry["status"] = "record_missing"
+                            entry["error"] = ("下载任务已完成，但下载记录已不存在"
+                                              "（可能已被清理）")
+                        else:
+                            q = str(song.get("quality") or "")
+                            entry["quality"] = q
+                            entry["file_path"] = str(song.get("file_path") or "")
+                            entry["status"] = ("lossless" if audio_identity.is_lossless(q)
+                                               else "lossy")
                     elif task["status"] == "failed":
                         entry["status"] = "failed"
                         entry["error"] = task.get("error_msg") or ""
