@@ -4375,3 +4375,54 @@ def export_import_batch(batch_id: int):
     from urllib.parse import quote
     resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(fname)}"
     return resp
+
+
+# ======================================================================
+# 历史文件整理（改名 / 转移目录，先预览后执行）
+# ======================================================================
+@api_bp.route("/history/organize/preview", methods=["POST"])
+def history_organize_preview():
+    """生成整理预览（只读，不写磁盘、不改库）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    rename = bool(data.get("rename", True))
+    move = bool(data.get("move", True))
+    if not rename and not move:
+        return jsonify({"code": 1, "msg": "请至少勾选「按文件名模板重命名」或「按目录结构移动」之一"})
+    try:
+        import history_organize as ho
+        plan = ho.preview(rename=rename, move=move)
+    except Exception as e:
+        logger.exception("生成历史整理预览失败: %s", e)
+        return jsonify({"code": 1, "msg": f"生成预览失败: {e}"})
+    return jsonify({"code": 0, "data": plan})
+
+
+@api_bp.route("/history/organize/apply", methods=["POST"])
+def history_organize_apply():
+    """执行整理：按预览的 key 列表逐条再校验后改名/移动；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    rename = bool(data.get("rename", True))
+    move = bool(data.get("move", True))
+    keys = data.get("keys")
+    if not isinstance(keys, list) or not keys:
+        return jsonify({"code": 1, "msg": "未选择要整理的条目"}), 400
+    if not rename and not move:
+        return jsonify({"code": 1, "msg": "请至少勾选「按文件名模板重命名」或「按目录结构移动」之一"})
+    try:
+        import history_organize as ho
+        result = ho.apply(rename=rename, move=move,
+                          keys=[str(k) for k in keys],
+                          include_unverified=bool(data.get("include_unverified")))
+    except Exception as e:
+        logger.exception("执行历史整理失败: %s", e)
+        return jsonify({"code": 1, "msg": f"执行失败: {e}"})
+    msg = f"已整理 {result['done']} 个文件"
+    if result.get("failed"):
+        msg += "，中途失败已停止（详见结果列表）"
+    return jsonify({"code": 0, "data": result, "msg": msg})
