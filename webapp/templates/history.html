@@ -1,7 +1,12 @@
 {% extends "base.html" %}
 {% block title %}下载 - Deen音乐下载器{% endblock %}
 {% block content %}
-<h4 class="mb-4"><i class="bi bi-download"></i> 下载</h4>
+<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-4">
+    <div>
+        <div class="page-eyebrow">任务与记录</div>
+        <h4 class="page-title mb-0"><i class="bi bi-download"></i> 下载</h4>
+    </div>
+</div>
 
 <!-- 子标签页 -->
 <ul class="nav nav-tabs mb-3" id="download-tabs" role="tablist">
@@ -107,6 +112,11 @@
                 <button class="btn btn-sm btn-outline-danger" id="btn-batch-delete" disabled>
                     <i class="bi bi-trash"></i> 删除选中
                 </button>
+                {% if current_user and current_user.is_admin %}
+                <button class="btn btn-sm btn-outline-secondary" id="btn-organize-history">
+                    <i class="bi bi-folder-symlink"></i> 整理历史文件
+                </button>
+                {% endif %}
                 <small class="text-muted" id="batch-count">已选 0 项</small>
             </div>
             <div class="table-responsive">
@@ -249,8 +259,71 @@
         </div>
     </div>
 </div>
+
+{% if current_user and current_user.is_admin %}
+<!-- 整理历史文件弹窗 -->
+<div class="modal fade" id="organize-modal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-folder-symlink"></i> 整理历史文件</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-light border small mb-2">
+                    只处理「下载历史」里有成功记录、且路径、文件大小与记录对得上的文件；你手动拷进目录的文件不在记录里，不会被动。
+                    执行前请先「生成预览」逐条核对，确认后才会改磁盘。
+                    <div class="mt-1 text-muted" id="organize-current-settings"></div>
+                </div>
+                <div class="d-flex align-items-center flex-wrap gap-3 mb-2">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="organize-rename" checked>
+                        <label class="form-check-label" for="organize-rename">按当前文件名模板重命名</label>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="organize-move" checked>
+                        <label class="form-check-label" for="organize-move">按当前目录结构移动</label>
+                    </div>
+                    <button class="btn btn-sm btn-outline-primary" id="btn-organize-preview">
+                        <i class="bi bi-search"></i> 生成预览
+                    </button>
+                    <button class="btn btn-sm btn-outline-secondary" id="btn-organize-export" disabled>
+                        <i class="bi bi-file-earmark-arrow-down"></i> 导出预览 CSV
+                    </button>
+                </div>
+                <div id="organize-warnings" class="small text-warning-emphasis mb-2"></div>
+                <div id="organize-summary" class="small mb-2"></div>
+                <div class="table-responsive">
+                    <table class="table table-sm align-middle">
+                        <thead>
+                            <tr>
+                                <th width="36"><input type="checkbox" class="form-check-input" id="organize-check-all"></th>
+                                <th>旧路径</th>
+                                <th>新路径</th>
+                                <th width="120">结果</th>
+                                <th width="190">说明</th>
+                            </tr>
+                        </thead>
+                        <tbody id="organize-tbody">
+                            <tr><td colspan="5" class="text-center text-muted">点击「生成预览」查看可整理的文件</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <span class="small text-muted me-auto" id="organize-selected-count">已选 0 项</span>
+                <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+                <button class="btn btn-primary" id="btn-organize-apply" disabled>执行所选整理</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block scripts %}
 <script src="{{ static_v('js/history.js') }}"></script>
+{% if current_user and current_user.is_admin %}
+<script src="{{ static_v('js/history_organize.js') }}"></script>
+{% endif %}
 {% endblock %}

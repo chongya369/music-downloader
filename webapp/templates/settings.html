@@ -1,7 +1,12 @@
 {% extends "base.html" %}
 {% block title %}设置 - Deen音乐下载器{% endblock %}
 {% block content %}
-<h4 class="mb-4"><i class="bi bi-gear"></i> 设置</h4>
+<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-4">
+    <div>
+        <div class="page-eyebrow">系统配置</div>
+        <h4 class="page-title mb-0"><i class="bi bi-gear"></i> 设置</h4>
+    </div>
+</div>
 
 <form id="settings-form" class="needs-validation" novalidate>
 <div class="row g-3">
@@ -224,6 +229,7 @@
                             <div class="col-md-4">
                                 <select class="form-select" id="path-template-preset" name="path_template_preset">
                                     <option value="{artist}">按歌手（默认）</option>
+                                    <option value="__flat__">平铺（全部放下载根目录）</option>
                                     <option value="{artist}/{album}">歌手 / 专辑</option>
                                     <option value="{platform}/{artist}">平台 / 歌手</option>
                                     <option value="{artist}/{year}">歌手 / 年份</option>
@@ -238,7 +244,37 @@
                             可用变量：<code>{artist}</code> 主歌手、<code>{artists}</code> 全部歌手、<code>{album}</code> 专辑名、<code>{title}</code> 曲名、<code>{year}</code> 发行年份、<code>{platform}</code> 平台、<code>{quality}</code> 实际音质档、<code>{playlist}</code> 来源歌单名；用 <code>/</code> 分隔多级目录（最多 6 级，模板最长 120 字符）。
                             <br>仅影响后续新下载文件，不迁移已有文件；修改模板后「历史重下」会落到新路径，旧文件保留。Apple Music 无 <code>{year}</code>/<code>{quality}</code> 数据（对应段自动跳过）。
                             <br>下载目录路径过长 + 多级模板在 Windows 下可能触发下载失败；渲染后相对路径超过 100 字符时自动回退为仅歌手目录。
+                            <br>选「平铺（全部放下载根目录）」时不建任何子目录，所有歌曲直接落在下载目录下；同名冲突由文件名模板（见下方）区分。
                         </div>
+                        <div class="mt-2 small" id="path-template-preview"></div>
+                    </div>
+                    <div class="col-md-12">
+                        <label class="form-label">文件名模板</label>
+                        <div class="row g-2">
+                            <div class="col-md-4">
+                                <select class="form-select" id="filename-template-preset" name="filename_template_preset">
+                                    <option value="">沿用旧规则（歌手 - 歌名 [专辑]）</option>
+                                    <option value="{title}-{artists}-{album}">歌名-歌手-专辑（推荐）</option>
+                                    <option value="{title}-{artists}">歌名-歌手</option>
+                                    <option value="{artists}-{title}-{album}">歌手-歌名-专辑</option>
+                                    <option value="__custom__">自定义…</option>
+                                </select>
+                            </div>
+                            <div class="col-md-8">
+                                <input type="text" class="form-control d-none" id="filename-template-custom" name="filename_template" placeholder="{title}-{artists}-{album}">
+                            </div>
+                        </div>
+                        <div class="form-text">
+                            可用变量：<code>{artist}</code> 主歌手、<code>{artists}</code> 全部歌手、<code>{title}</code> 曲名、<code>{album}</code> 专辑名、<code>{year}</code> 发行年份、<code>{platform}</code> 平台；扩展名自动追加，模板里不要写。
+                            <br>变量为空时不会留下多余符号：括号组（如 <code>[{album}]</code>）整组去掉，连续连字符与首尾多余分隔符自动收掉。
+                            <br>非法字符自动替换为 <code>_</code>，Windows 保留名自动加前缀，结果超过 80 字符自动截断。
+                            <br>选「沿用旧规则」时按原规则命名，下方「文件名包含专辑」开关生效；选了模板后该开关不再生效。
+                            <br>仅影响后续新下载，不改已有文件名。Apple Music 无 <code>{year}</code> 数据，对应位置自动留空。
+                        </div>
+                        <div class="alert alert-warning py-1 px-2 small mt-2 d-none" id="filename-template-warning">
+                            当前模板未包含 <code>{album}</code>，同歌手同名的不同版本（录音室 / Live / 伴奏）可能重名，已存在的文件会被跳过。建议保留 <code>{album}</code>。
+                        </div>
+                        <div class="mt-2 small" id="filename-template-preview"></div>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">网易云音质</label>
@@ -305,7 +341,23 @@
                     <div class="col-md-6">
                         <div class="form-check">
                             <input type="checkbox" class="form-check-input" name="overwrite_existing" value="true">
-                            <label class="form-check-label">同名文件已存在时覆盖重新下载（默认跳过）</label>
+                            <label class="form-check-label">同名文件已存在时覆盖重新下载（旧开关；勾选后等同下方「一律覆盖重下」）</label>
+                        </div>
+                        <div class="form-check mt-2">
+                            <input type="checkbox" class="form-check-input" name="delete_old_on_upgrade" value="true">
+                            <label class="form-check-label">升级重下成功后删除旧文件（320K 换无损后清理旧 MP3；校验路径与大小一致才删）</label>
+                        </div>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">目标位置已有同名文件时</label>
+                        <select class="form-select" name="existing_file_policy">
+                            <option value="smart">智能判断（推荐）：同一首歌跳过并登记为已下载；音质更低则覆盖重下；不同歌曲停下提示</option>
+                            <option value="overwrite">一律覆盖重下</option>
+                            <option value="stop">一律停下提示，等待人工处理</option>
+                        </select>
+                        <div class="form-text">
+                            同一首歌按歌名、版本标记（现场版、伴奏等）与歌手判断；不同歌曲的同名文件绝不自动覆盖。
+                            跳过并登记为已下载时，会按文件实际音质写入下载历史，后续去重、历史整理都能识别它。
                         </div>
                     </div>
                     <div class="col-md-6">

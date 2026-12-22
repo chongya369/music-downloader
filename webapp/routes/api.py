@@ -16,6 +16,13 @@
 - DELETE /api/songs/<pk>          删除记录（?delete_file=1 删文件并级联删除所有关联记录）
 - POST   /api/songs/batch-delete  批量删除选中的下载历史记录
 - POST   /api/songs/redownload    批量重新下载选中的下载历史记录
+- POST   /api/import/batches    创建导入批次（文件上传 / 粘贴文本 / 跨平台歌单链接）
+- GET    /api/import/batches    导入批次列表
+- GET    /api/import/batches/<id> 批次详情（含条目、候选与选中结果）
+- POST   /api/import/batches/<id>/pause|resume|enqueue  暂停/继续匹配、将已确认条目入队
+- POST   /api/import/items/<id>/select|research  人工选候选/跳过、换平台重搜
+- GET    /api/import/batches/<id>/summary|export  下载结果汇总与 CSV 导出
+- GET    /api/import/templates/<fmt>  下载清单模板（csv / m3u8 / txt）
 - GET    /api/accounts/<aid>/playlists 获取指定账号的全部歌单（四平台，本地分页）
 - GET    /api/discover/album-songs 获取专辑内歌曲列表（展示用；Apple 支持 kind=album|playlist）
 - GET    /api/apple/status         Apple Music（AMDL）服务状态（所有登录用户只读）
@@ -704,6 +711,8 @@ def update_playlist(pid: int):
           if platform else get_playlist(pid))
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
+    if getattr(pl, "type", "") == "import":
+        return jsonify({"code": 1, "msg": "导入批次虚拟歌单不可修改，请在导入批次页面操作"}), 400
 
     # 统一用 body（非 dict 时为空 dict），避免 data 为 list/标量时下标或 .get 崩 500
     changes: dict = {}
@@ -734,6 +743,8 @@ def delete_playlist(pid: int):
           if platform else get_playlist(pid))
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
+    if getattr(pl, "type", "") == "import":
+        return jsonify({"code": 1, "msg": "导入批次虚拟歌单请在导入批次页面删除"}), 400
     name = pl.name
     with db_conn(write=True) as conn:
         models.delete_playlist(conn, pid)
@@ -750,6 +761,8 @@ def sync_playlist(pid: int):
     pl = get_playlist(pid)
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
+    if getattr(pl, "type", "") == "import":
+        return jsonify({"code": 1, "msg": "导入批次虚拟歌单不支持同步，请到导入批次页面查看"}), 400
     tm = _get_task_manager()
     errors: list = []
     # 兜底为业务错误码：上游/解析层意外异常时前端能正常提示，而不是弹 HTML 报错页
@@ -1558,6 +1571,42 @@ def _validate_api_url(key: str, value: str) -> str:
     return ""
 
 
+@api_bp.route("/settings/preview-output", methods=["POST"])
+def preview_settings_output():
+    """设置页落盘路径预览：直接复用后端路径/文件名渲染与清洗规则，保证预览与实际一致。"""
+    data = _json_body()
+    path_tpl = str(data.get("path_template") or "{artist}").strip() or "{artist}"
+    fn_tpl = str(data.get("filename_template") or "").strip()
+    out_dir = str(data.get("output_dir") or "downloads").strip() or "downloads"
+    include_album = bool(data.get("filename_include_album", True))
+    from core.path_template import render as _render_path, validate as _validate_path
+    from core.filename_template import render as _render_fn, validate as _validate_fn
+    from core.downloader import build_filename as _build_filename
+    samples = [
+        {"artist": "周杰伦", "artists": "周杰伦", "album": "叶惠美", "title": "晴天",
+         "year": "2003", "platform": "qq", "quality": "lossless", "playlist": "我喜欢的音乐"},
+        {"artist": "陈奕迅", "artists": "陈奕迅", "album": "", "title": "十年",
+         "year": "2003", "platform": "netease", "quality": "lossless", "playlist": "我喜欢的音乐"},
+    ]
+    lines = []
+    for ctx in samples:
+        segs = _render_path(path_tpl, ctx)
+        fname = _render_fn(fn_tpl, ctx, "flac")
+        if not fname:
+            fname = _build_filename(ctx["artists"], ctx["title"], "flac",
+                                    ctx["album"] if include_album else "")
+        # 分隔符与实际落盘一致：Windows 用 \，其他系统用 /
+        sep = "\\" if os.sep == "\\" else "/"
+        head = out_dir.replace("/", sep).replace("\\", sep).rstrip(sep)
+        parts = [head] + [str(s) for s in segs] + [fname]
+        lines.append(sep.join(p for p in parts if p) or fname)
+    return jsonify({"code": 0, "data": {
+        "lines": lines,
+        "path_error": _validate_path(path_tpl),
+        "filename_error": _validate_fn(fn_tpl),
+    }})
+
+
 @api_bp.route("/settings", methods=["PUT"])
 def save_settings():
     """保存配置（仅管理员：设置全局生效，任何登录用户修改都会影响所有人）
@@ -1621,6 +1670,20 @@ def save_settings():
         if tpl_err:
             return jsonify({"code": 1, "msg": tpl_err}), 400
 
+    # 同名文件处理策略：只接受 smart / overwrite / stop
+    if "existing_file_policy" in data:
+        _pol = str(data.get("existing_file_policy") or "").strip().lower()
+        if _pol not in ("smart", "overwrite", "stop"):
+            return jsonify({"code": 1, "msg": "同名文件处理策略不合法（仅支持 smart / overwrite / stop）"}), 400
+
+    # 文件名模板校验：与路径模板同理，非法直接 400 拒绝且不落库任何字段
+    if "filename_template" in data:
+        from core.filename_template import validate as _validate_filename_template
+        fn_val = str(data.get("filename_template") or "").strip()
+        fn_err = _validate_filename_template(fn_val)
+        if fn_err:
+            return jsonify({"code": 1, "msg": fn_err}), 400
+
     port_changed = False
     warns = []
     for key, value in data.items():
@@ -1660,6 +1723,8 @@ def save_settings():
                 warns.append("apple_storefront 应为两位区域码，已重置为空")
             value = sf
         elif key == "path_template":
+            value = str(value or "").strip()
+        elif key == "filename_template":
             value = str(value or "").strip()
         if key == "web_port" and str(value) != Setting.get("web_port", ""):
             port_changed = True
@@ -4113,3 +4178,687 @@ def unbind_user_fnos(uid: int):
     logger.info("解除飞牛绑定: 用户 %s 原 UID %s (操作人: %s)",
                 user.username, old_uid, me.username if me else "unknown")
     return jsonify({"code": 0, "msg": "已解除飞牛账号绑定", "data": user.to_dict()})
+
+
+# ======================================================================
+# 导入歌单（清单文件 / 跨平台歌单链接 → 匹配确认 → 入队）
+# ======================================================================
+_IMPORT_PLATFORMS = ("netease", "qq", "kugou")
+
+
+def _get_import_manager():
+    return current_app.config.get("IMPORT_MANAGER")
+
+
+@api_bp.route("/import/templates/<fmt>")
+def download_import_template(fmt: str):
+    """下载清单模板（csv / m3u8 / txt）；CSV 带 BOM 方便 Excel 直接打开。"""
+    from urllib.parse import quote
+    from core.import_list import TEMPLATES
+    key = str(fmt or "").lower()
+    item = TEMPLATES.get(key)
+    if not item:
+        return jsonify({"code": 1, "msg": "不支持的模板格式（可选 csv / m3u8 / txt）"}), 404
+    filename, content, mime = item
+    data = ("\ufeff" + content) if key == "csv" else content
+    resp = Response(data.encode("utf-8"), content_type=mime)
+    resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
+    return resp
+
+
+@api_bp.route("/import/batches", methods=["POST"])
+def create_import_batch():
+    """创建导入批次：支持文件上传（multipart）、粘贴文本（JSON）与歌单链接（JSON）。
+
+    multipart 字段：file、platform、name
+    JSON：{source_type: text|link, platform, content|link, format?, name?}
+    """
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    from core import import_list
+    from import_manager import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
+
+    upload = request.files.get("file")
+    if upload is not None:
+        raw = upload.read(MAX_IMPORT_BYTES + 1)
+        if len(raw) > MAX_IMPORT_BYTES:
+            limit_mb = MAX_IMPORT_BYTES // (1024 * 1024)
+            return jsonify({"code": 1, "msg": f"清单文件过大（上限 {limit_mb} MB）"}), 400
+        filename = upload.filename or ""
+        rows = import_list.parse_file(filename, raw)
+        platform = (request.form.get("platform") or "qq").strip().lower()
+        base_name = filename.rsplit(".", 1)[0] if "." in filename else filename
+        name = (request.form.get("name") or "").strip() or base_name or "清单导入"
+        source_type, source_ref = "file", filename
+    else:
+        data = _json_body()
+        platform = (data.get("platform") or "qq").strip().lower()
+        source_type = (data.get("source_type") or "text").strip().lower()
+        if source_type == "link":
+            link = (data.get("link") or "").strip()
+            if not link:
+                return jsonify({"code": 1, "msg": "请输入歌单链接"})
+            if len(link) > 2000:
+                return jsonify({"code": 1, "msg": "歌单链接过长"}), 400
+            try:
+                info = im.fetch_link_playlist(link)
+            except ValueError as e:
+                return jsonify({"code": 1, "msg": str(e)})
+            except Exception as e:
+                logger.exception("导入歌单链接解析失败: %s", e)
+                return jsonify({"code": 1, "msg": f"获取歌单曲目失败: {e}"})
+            if info["source_platform"] == platform:
+                pname = PLATFORM_NAMES.get(platform, platform)
+                return jsonify({
+                    "code": 0,
+                    "data": {"same_platform": True, "source_platform": info["source_platform"],
+                             "name": info["name"], "link": link},
+                    "msg": f"来源与下载平台同为「{pname}」，建议直接用「添加歌单」页签同步，无需逐首匹配",
+                })
+            rows = info["rows"]
+            name = (data.get("name") or "").strip() or info["name"]
+            source_ref = link
+        else:
+            text = data.get("content") or ""
+            if not isinstance(text, str):
+                text = str(text)
+            if len(text.encode("utf-8")) > MAX_IMPORT_BYTES:
+                limit_mb = MAX_IMPORT_BYTES // (1024 * 1024)
+                return jsonify({"code": 1, "msg": f"粘贴内容过长（上限 {limit_mb} MB）"}), 400
+            fmt = (data.get("format") or "auto").strip().lower()
+            rows = import_list.parse_text(text, fmt)
+            name = (data.get("name") or "").strip() or "粘贴清单导入"
+            source_type, source_ref = "text", ""
+
+    if platform not in _IMPORT_PLATFORMS:
+        return jsonify({"code": 1, "msg": "请选择下载平台（网易云 / QQ音乐 / 酷狗音乐）"}), 400
+    if not rows:
+        return jsonify({"code": 1, "msg": "未解析到有效歌曲：请检查格式（CSV 需有「歌名」列，M3U8 需有 #EXTINF 行）"})
+    if len(rows) > MAX_IMPORT_ROWS:
+        return jsonify({"code": 1,
+                        "msg": f"清单条数超出上限（{len(rows)} 首，最多 {MAX_IMPORT_ROWS} 首），请拆分后分批导入"}), 400
+    try:
+        batch_id = im.create_batch(str(name)[:100], source_type, source_ref, platform, rows)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({
+        "code": 0,
+        "data": {"batch_id": batch_id, "total": len(rows)},
+        "msg": f"已导入 {len(rows)} 首，开始匹配（慢速串行，可离开页面）",
+    })
+
+
+@api_bp.route("/import/batches")
+def list_import_batches():
+    import import_store
+    batches = import_store.list_batches()
+    return jsonify({"code": 0, "data": batches})
+
+
+@api_bp.route("/import/batches/<int:batch_id>")
+def get_import_batch(batch_id: int):
+    import import_store
+    batch = import_store.get_batch(batch_id)
+    if not batch:
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    items = import_store.list_items(batch_id)
+    return jsonify({"code": 0, "data": {
+        "batch": batch,
+        "items": items,
+        "platform_name": PLATFORM_NAMES.get(batch.get("platform"), batch.get("platform")),
+    }})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/items")
+def list_import_batch_items(batch_id: int):
+    """服务端筛选 / 搜索 / 排序 / 分页（每页 50），返回当前页与各标签计数。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    view = (request.args.get("view") or request.args.get("status") or "all").strip().lower()
+    q = request.args.get("q") or ""
+    sort = request.args.get("sort") or "seq"
+    order = request.args.get("order") or ""
+    page = _safe_int(request.args.get("page"), 1, lo=1)
+    page_size = _safe_int(request.args.get("page_size"), 50, lo=1, hi=200)
+    try:
+        data = im.list_items_view(batch_id, view=view, q=q, sort=sort,
+                                  order=order, page=page, page_size=page_size)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    data["platform_name"] = PLATFORM_NAMES.get(data["batch"].get("platform"),
+                                                data["batch"].get("platform"))
+    return jsonify({"code": 0, "data": data})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/item-ids")
+def list_import_batch_item_ids(batch_id: int):
+    """当前筛选 / 搜索命中的全部条目编号（用于跨页选择当前筛选全部）。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    view = (request.args.get("view") or "all").strip().lower()
+    q = request.args.get("q") or ""
+    try:
+        ids = im.list_item_ids(batch_id, view=view, q=q)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    return jsonify({"code": 0, "data": {"ids": ids, "total": len(ids)}})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/progress")
+def import_batch_progress(batch_id: int):
+    """轻量轮询：批次状态、计数与预计剩余时间（不返回条目）。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        return jsonify({"code": 0, "data": im.progress(batch_id)})
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+
+
+@api_bp.route("/import/items/batch", methods=["POST"])
+def batch_import_items():
+    """批量确认 / 跳过 / 恢复 / 确认预检：逐条校验，返回成功数与跳过原因。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    action = str(data.get("action") or "").strip().lower()
+    if action not in ("plan", "confirm", "skip", "restore"):
+        return jsonify({"code": 1, "msg": "不支持的批量操作（可选 confirm / skip / restore）"}), 400
+    batch_id = _safe_int(data.get("batch_id"), 0, lo=0)
+    raw_ids = data.get("item_ids")
+    if not batch_id or not isinstance(raw_ids, list) or not raw_ids:
+        return jsonify({"code": 1, "msg": "缺少批次或条目编号"}), 400
+    if len(raw_ids) > 5000:
+        return jsonify({"code": 1, "msg": "一次最多处理 5000 条"}), 400
+    try:
+        item_ids = [int(x) for x in raw_ids]
+    except (TypeError, ValueError):
+        return jsonify({"code": 1, "msg": "条目编号格式错误"}), 400
+    min_score = data.get("min_score")
+    if min_score is not None:
+        try:
+            min_score = int(min_score)
+        except (TypeError, ValueError):
+            return jsonify({"code": 1, "msg": "min_score 必须为整数"}), 400
+    try:
+        result = im.batch_items(batch_id, item_ids, action, min_score=min_score)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    if action == "plan":
+        return jsonify({"code": 0, "data": result})
+    done, skipped = result["done"], result["skipped"]
+    msg = f"已处理 {done} 首"
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 首"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/import/items/<int:item_id>/confirm", methods=["POST"])
+def confirm_import_item(item_id: int):
+    """确认单条待确认条目：采纳已选候选（或首位候选）。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        item = im.confirm_item(item_id)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({"code": 0, "msg": "已确认", "data": item})
+
+
+@api_bp.route("/import/items/<int:item_id>/restore", methods=["POST"])
+def restore_import_item(item_id: int):
+    """恢复已跳过条目到跳过前状态。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        item = im.restore_item(item_id)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({"code": 0, "msg": "已恢复", "data": item})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/pause", methods=["POST"])
+def pause_import_batch(batch_id: int):
+    import import_store
+    im = _get_import_manager()
+    if not import_store.get_batch(batch_id):
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    im.pause_batch(batch_id)
+    return jsonify({"code": 0, "msg": "已暂停匹配，已匹配结果已保留"})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/resume", methods=["POST"])
+def resume_import_batch(batch_id: int):
+    import import_store
+    im = _get_import_manager()
+    if not import_store.get_batch(batch_id):
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    im.resume_batch(batch_id)
+    return jsonify({"code": 0, "msg": "已继续匹配（从断点续跑）"})
+
+
+@api_bp.route("/import/items/<int:item_id>/select", methods=["POST"])
+def select_import_item(item_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    try:
+        if data.get("skip"):
+            item = im.select_item(item_id, skip=True)
+        else:
+            if "index" not in data:
+                return jsonify({"code": 1, "msg": "缺少候选序号"})
+            item = im.select_item(item_id, index=_safe_int(data.get("index"), -1))
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({"code": 0, "msg": "已更新", "data": item})
+
+
+@api_bp.route("/import/items/<int:item_id>/research", methods=["POST"])
+def research_import_item(item_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    platform = (data.get("platform") or "").strip().lower()
+    try:
+        item = im.research_item(item_id, platform)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    except Exception as e:
+        logger.exception("换平台重搜失败: %s", e)
+        return jsonify({"code": 1, "msg": f"搜索失败: {e}"})
+    return jsonify({"code": 0, "msg": "已重新搜索", "data": item})
+
+
+def _parse_item_ids(data):
+    """校验入队/预检请求里的 item_ids：省略为全部；给了必须是整数数组。
+
+    返回 (ids, error_response)。数组元素逐个转 int，非整数返回 400（此前直接
+    传到下层 int() 抛 ValueError 被当成 404「批次不存在」）；空数组拒绝，避免
+    被误当成「处理全部」而把整批入队。
+    """
+    raw = data.get("item_ids")
+    if raw is None:
+        return None, None
+    if not isinstance(raw, list):
+        return None, (jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400)
+    if not raw:
+        return None, (jsonify({"code": 1, "msg": "item_ids 不能为空数组；不传表示处理全部已确认条目"}), 400)
+    if len(raw) > 5000:
+        return None, (jsonify({"code": 1, "msg": "一次最多处理 5000 条"}), 400)
+    ids = []
+    for x in raw:
+        if isinstance(x, bool) or not isinstance(x, (int, str)):
+            return None, (jsonify({"code": 1, "msg": "条目编号格式错误"}), 400)
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            return None, (jsonify({"code": 1, "msg": "条目编号格式错误"}), 400)
+    return ids, None
+
+
+@api_bp.route("/import/batches/<int:batch_id>/enqueue/preview", methods=["POST"])
+def preview_import_enqueue(batch_id: int):
+    """入队预检（只读）：分可直接入队 / 库中已有 / 待确认升级 / 进行中 / 未确认。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    item_ids, err = _parse_item_ids(_json_body())
+    if err:
+        return err
+    try:
+        result = im.enqueue_preview(batch_id, item_ids=item_ids)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    return jsonify({"code": 0, "data": result})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/enqueue", methods=["POST"])
+def enqueue_import_batch(batch_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    item_ids, err = _parse_item_ids(data)
+    if err:
+        return err
+    upgrade = str(data.get("upgrade") or "later").lower()
+    delete_old = data.get("delete_old")
+    try:
+        result = im.enqueue_batch(batch_id, item_ids=item_ids,
+                                  upgrade=upgrade, delete_old=delete_old)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    msg = f"已加入下载队列 {result['enqueued']} 首，跳过 {result['skipped']} 首（已下载 / 进行中 / 保留已有）"
+    if result.get("upgrade_pending"):
+        msg += f"，待确认升级 {result['upgrade_pending']} 首"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/import/batches/<int:batch_id>", methods=["DELETE"])
+def delete_import_batch(batch_id: int):
+    """删除导入批次（仅管理员）；?delete_files=1 时同时删除该批次已下载的歌曲文件与记录。"""
+    err = _require_admin()
+    if err:
+        return err
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    delete_files = request.args.get("delete_files") in ("1", "true", "True")
+    try:
+        result = im.delete_batch(batch_id, delete_files=delete_files)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    msg = "批次已删除"
+    if delete_files:
+        msg += f"，同时删除 {result['files_deleted']} 个已下载文件"
+        if result.get("files_kept"):
+            msg += (f"（{result['files_kept']} 个未删除：不在下载目录、文件已移动，"
+                    "或仍被其他批次/下载记录引用）")
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/summary")
+def import_batch_summary(batch_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        return jsonify({"code": 0, "data": im.batch_summary(batch_id)})
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+
+
+@api_bp.route("/import/batches/<int:batch_id>/export")
+def export_import_batch(batch_id: int):
+    """导出 CSV：kind=unmatched（未找到/待确认）或 kind=summary（批次下载结果汇总）。"""
+    import csv as _csv
+    import io
+    import import_store
+    batch = import_store.get_batch(batch_id)
+    if not batch:
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    kind = (request.args.get("kind") or "unmatched").strip().lower()
+    buf = io.StringIO()
+    writer = _csv.writer(buf)
+    if kind == "downloaded":
+        im = _get_import_manager()
+        if im is None:
+            return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+        summary = im.batch_summary(batch_id)
+        writer.writerow(["歌名", "歌手", "平台", "音质", "保存路径"])
+        items_all = {int(it["id"]): it for it in import_store.list_items(batch_id)}
+        for it in summary["items"]:
+            if it["status"] not in ("lossless", "lossy"):
+                continue
+            src = items_all.get(int(it["item_id"])) or {}
+            sel = src.get("selected") or {}
+            writer.writerow([it["title"], it["artist"],
+                             PLATFORM_NAMES.get(sel.get("platform") or "", sel.get("platform") or ""),
+                             it["quality"] or "",
+                             it.get("file_path") or ""])
+        fname = f"导入批次{batch_id}-已下载清单.csv"
+    elif kind == "summary":
+        im = _get_import_manager()
+        if im is None:
+            return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+        summary = im.batch_summary(batch_id)
+        writer.writerow(["歌名", "歌手", "匹配状态", "下载结果", "实际音质", "说明"])
+        label = {"lossless": "无损", "lossy": "未拿到无损", "failed": "下载失败",
+                 "pending": "下载中/排队", "skipped": "已跳过", "not_enqueued": "未加入下载",
+                 "record_missing": "已下载但记录缺失"}
+        for it in summary["items"]:
+            writer.writerow([it["title"], it["artist"], it["match_status"],
+                             label.get(it["status"], it["status"]), it["quality"], it["error"]])
+        fname = f"导入批次{batch_id}-结果汇总.csv"
+    else:
+        writer.writerow(["歌名", "歌手", "专辑", "状态", "匹配度", "匹配到的歌曲", "说明"])
+        status_label = {"not_found": "未找到", "needs_confirm": "待确认", "skipped": "已跳过"}
+        for it in import_store.list_items(batch_id):
+            if it["status"] not in ("not_found", "needs_confirm", "skipped"):
+                continue
+            sel = it.get("selected") or {}
+            writer.writerow([it["title"], it["artist"], it["album"], status_label.get(it["status"], it["status"]),
+                             it["score"], sel.get("name", ""), it["reason"]])
+        fname = f"导入批次{batch_id}-未匹配清单.csv"
+    resp = Response("\ufeff" + buf.getvalue(), content_type="text/csv; charset=utf-8")
+    from urllib.parse import quote
+    resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(fname)}"
+    return resp
+
+
+# ======================================================================
+# 历史文件整理（改名 / 转移目录，先预览后执行）
+# ======================================================================
+@api_bp.route("/history/organize/preview", methods=["POST"])
+def history_organize_preview():
+    """生成整理预览（只读，不写磁盘、不改库）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    rename = bool(data.get("rename", True))
+    move = bool(data.get("move", True))
+    if not rename and not move:
+        return jsonify({"code": 1, "msg": "请至少勾选「按文件名模板重命名」或「按目录结构移动」之一"})
+    try:
+        import history_organize as ho
+        plan = ho.preview(rename=rename, move=move)
+    except Exception as e:
+        logger.exception("生成历史整理预览失败: %s", e)
+        return jsonify({"code": 1, "msg": f"生成预览失败: {e}"})
+    return jsonify({"code": 0, "data": plan})
+
+
+@api_bp.route("/history/organize/apply", methods=["POST"])
+def history_organize_apply():
+    """执行整理：按预览的 key 列表逐条再校验后改名/移动；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    rename = bool(data.get("rename", True))
+    move = bool(data.get("move", True))
+    keys = data.get("keys")
+    if not isinstance(keys, list) or not keys:
+        return jsonify({"code": 1, "msg": "未选择要整理的条目"}), 400
+    if not rename and not move:
+        return jsonify({"code": 1, "msg": "请至少勾选「按文件名模板重命名」或「按目录结构移动」之一"})
+    try:
+        import history_organize as ho
+        result = ho.apply(rename=rename, move=move,
+                          keys=[str(k) for k in keys],
+                          include_unverified=bool(data.get("include_unverified")))
+    except Exception as e:
+        logger.exception("执行历史整理失败: %s", e)
+        return jsonify({"code": 1, "msg": f"执行失败: {e}"})
+    msg = f"已整理 {result['done']} 个文件"
+    if result.get("failed"):
+        msg += "，中途失败已停止（详见结果列表）"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+# ======================================================================
+# 音频库管理（扫描重复、隔离、合并、删除与回收站）
+# ======================================================================
+@api_bp.route("/library/scan", methods=["POST"])
+def library_scan():
+    """扫描下载目录，按内容重复与同曲不同版本分组（只读）。"""
+    try:
+        import library as lib
+        data = lib.scan()
+    except Exception as e:
+        logger.exception("音频库扫描失败: %s", e)
+        return jsonify({"code": 1, "msg": f"扫描失败: {e}"})
+    return jsonify({"code": 0, "data": data})
+
+
+@api_bp.route("/library/quarantine", methods=["POST"])
+def library_quarantine():
+    """把所选文件移入回收站（可恢复）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"code": 1, "msg": "未选择要隔离的文件"}), 400
+    keeper = data.get("keeper") or None
+    try:
+        import library as lib
+        result = lib.quarantine(paths, keeper=keeper)
+    except Exception as e:
+        logger.exception("隔离文件失败: %s", e)
+        return jsonify({"code": 1, "msg": f"隔离失败: {e}"})
+    msg = f"已移入回收站 {len(result['moved'])} 个文件"
+    if result.get("failed"):
+        msg += f"，{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/merge", methods=["POST"])
+def library_merge():
+    """合并同曲多份：保留 keep 指向的文件，remove 中的文件移入回收站，
+    原指向被移走文件的下载记录改指向保留文件；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    keep = str(data.get("keep") or "").strip()
+    remove = data.get("remove")
+    if not keep or not isinstance(remove, list) or not remove:
+        return jsonify({"code": 1, "msg": "缺少保留文件或待合并文件"}), 400
+    try:
+        import library as lib
+        result = lib.quarantine(remove, keeper=keep)
+    except Exception as e:
+        logger.exception("合并文件失败: %s", e)
+        return jsonify({"code": 1, "msg": f"合并失败: {e}"})
+    msg = f"已保留 1 个文件，其余 {len(result['moved'])} 个移入回收站"
+    if result.get("records_updated"):
+        msg += f"，{result['records_updated']} 条下载记录已改指向保留文件"
+    if result.get("failed"):
+        msg += f"；{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/delete", methods=["POST"])
+def library_delete():
+    """永久删除所选音频文件（不进回收站）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"code": 1, "msg": "未选择要删除的文件"}), 400
+    try:
+        import library as lib
+        result = lib.delete_permanent(paths)
+    except Exception as e:
+        logger.exception("永久删除失败: %s", e)
+        return jsonify({"code": 1, "msg": f"删除失败: {e}"})
+    msg = f"已永久删除 {len(result['deleted'])} 个文件"
+    if result.get("records_deleted"):
+        msg += f"，同时清理 {result['records_deleted']} 条失效记录"
+    if result.get("failed"):
+        msg += f"，{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/quality")
+def library_quality():
+    """全库音质体检（只读）：列出 songs 表中非无损/音质未知的成功记录。"""
+    try:
+        import library as lib
+        return jsonify({"code": 0, "data": lib.quality_report()})
+    except Exception as e:
+        logger.exception("音质体检失败: %s", e)
+        return jsonify({"code": 1, "msg": f"音质体检失败: {e}"})
+
+
+@api_bp.route("/library/quality/upgrade", methods=["POST"])
+def library_quality_upgrade():
+    """把所选非无损记录按当前目标音质重新入队（升级替换）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return jsonify({"code": 1, "msg": "未选择要升级的歌曲"}), 400
+    tm = _get_task_manager()
+    try:
+        import library as lib
+        result = lib.upgrade_songs(items, tm, delete_old=data.get("delete_old"))
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 400
+    except Exception as e:
+        logger.exception("音质体检升级入队失败: %s", e)
+        return jsonify({"code": 1, "msg": f"升级入队失败: {e}"})
+    msg = f"已加入下载队列 {result['enqueued']} 首"
+    if result.get("skipped"):
+        msg += f"，跳过 {len(result['skipped'])} 首"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/trash")
+def library_trash():
+    """列出回收站中的文件。"""
+    try:
+        import library as lib
+        return jsonify({"code": 0, "data": lib.list_trash()})
+    except Exception as e:
+        logger.exception("读取回收站失败: %s", e)
+        return jsonify({"code": 1, "msg": f"读取回收站失败: {e}"})
+
+
+@api_bp.route("/library/trash/restore", methods=["POST"])
+def library_trash_restore():
+    """把回收站中的文件移回原路径（原位置已有文件则不覆盖）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"code": 1, "msg": "未选择要还原的文件"}), 400
+    try:
+        import library as lib
+        result = lib.restore(paths)
+    except Exception as e:
+        logger.exception("还原文件失败: %s", e)
+        return jsonify({"code": 1, "msg": f"还原失败: {e}"})
+    msg = f"已还原 {len(result['restored'])} 个文件"
+    if result.get("failed"):
+        msg += f"，{len(result['failed'])} 个未还原"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/trash/empty", methods=["POST"])
+def library_trash_empty():
+    """清空回收站（永久删除其中的文件）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    try:
+        import library as lib
+        result = lib.empty_trash()
+    except Exception as e:
+        logger.exception("清空回收站失败: %s", e)
+        return jsonify({"code": 1, "msg": f"清空失败: {e}"})
+    return jsonify({"code": 0, "data": result,
+                    "msg": f"回收站已清空，删除 {result['deleted']} 个文件"})

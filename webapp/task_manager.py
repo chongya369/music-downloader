@@ -43,13 +43,19 @@ from models import (
 from core.downloader import (
     DownloadAborted,
     Downloader,
+    FileConflictError,
     build_filename,
     sanitize_filename,
 )
+from core.audio_identity import quality_label, same_track
 from core.metadata import write_tags
 from core.path_template import (
     render as render_path_template,
     variables as path_template_vars,
+)
+from core.filename_template import (
+    render as render_filename_template,
+    variables as filename_template_vars,
 )
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
@@ -1958,6 +1964,20 @@ class TaskManager:
             return []
         primary = re.split(r"[/、]", artists)[0].strip() if artists.strip() else ""
         primary = sanitize_filename(primary) if primary else "群星"
+        # 文件名模板（非空时）：仅能重建 payload 里有的变量（artist/artists/title/platform），
+        # 含 album/year 等不可重建变量时跳过清理并告警，避免误删/漏删
+        try:
+            fn_template = Setting.get("filename_template", "") or ""
+        except Exception:
+            fn_template = ""
+        if fn_template.strip():
+            fn_non_rebuilt = filename_template_vars(fn_template) & {"album", "year"}
+            if fn_non_rebuilt:
+                logger.warning(
+                    "兜底清理跳过：文件名模板 %r 含无法重建的变量 %s（payload 仅含 artists/song_name/platform）",
+                    fn_template, ",".join(sorted(fn_non_rebuilt)),
+                )
+                return []
         segments = render_path_template(template, {
             "artist": primary,
             "artists": artists,
@@ -1967,7 +1987,12 @@ class TaskManager:
         folder = base.joinpath(*segments)
         if not folder.is_dir():
             return []
-        stem = f"{sanitize_filename(artists or '未知歌手')} - {sanitize_filename(song_name or '未知歌曲')}"
+        stem = render_filename_template(fn_template, {
+            "artist": primary,
+            "artists": artists,
+            "title": song_name,
+            "platform": platform,
+        }) or f"{sanitize_filename(artists or '未知歌手')} - {sanitize_filename(song_name or '未知歌曲')}"
         out: list[Path] = []
         try:
             for child in folder.iterdir():
@@ -2041,6 +2066,10 @@ class TaskManager:
         write_lyric = Setting.get("write_lyric", "true") == "true"
         mode = Setting.get("download_mode", "fallback")
         prefer_non_vip = Setting.get("prefer_non_vip", "false") == "true"
+        # 升级替换任务（replace_old_path 非空）：强制不降档，拿不到无损就失败，
+        # 旧文件与旧记录保持原样，避免用 320K 顶替 320K 却删掉旧文件
+        if (getattr(task, "replace_old_path", "") or "").strip():
+            quality_fallback = False
 
         # 原子认领：BEGIN IMMEDIATE + 条件 UPDATE + rowcount，替代原先的
         # 「读→改→提交」。后者在并发下会把用户刚写入的 paused 覆盖回
@@ -2329,7 +2358,15 @@ class TaskManager:
         # include_album 由 _get_downloader 读取；worker 线程无 app context 时
         # Setting.get 走进程级兜底路径（models.get_db_path），可直接调用）
         downloader, include_album = self._get_downloader()
-        filename = build_filename(artists, sname, ext, album_name if include_album else "")
+        fn_template = Setting.get("filename_template", "") or ""
+        filename = render_filename_template(fn_template, {
+            "artist": primary_artist,
+            "artists": artists or "",
+            "title": sname or "",
+            "album": album_name or "",
+            "year": year or "",
+            "platform": account.platform or "",
+        }, ext) or build_filename(artists, sname, ext, album_name if include_album else "")
 
         last = {"pct": -1, "ts": 0.0}
 
@@ -2352,9 +2389,32 @@ class TaskManager:
                          models._dt_to_str(datetime.now()), task_pk),
                     )
 
+        # 写入前同名归属终检：目标路径已被另一首歌的成功记录占用时直接停下，
+        # 不覆盖也不把原文件登记成本曲目的成功产物。
+        # 同一首歌（可能是另一平台记录，或换平台重下）不在这里拦：交给下载器
+        # 按 existing_file_policy 判定（同曲音质偏低→覆盖，否则→沿用），
+        # 只有确认是不同歌曲或无法确认归属时才拦。
+        try:
+            target_path = downloader.target_path(sub_dir, filename)
+            occupied = models.get_song_by_path(str(target_path))
+            if occupied is not None:
+                same_record = (str(occupied.id) == str(sid)
+                               and str(occupied.platform or "") == str(account.platform or ""))
+                if not same_record and not same_track(
+                        occupied.name, occupied.artists, sname, artists):
+                    self._mark_failed(
+                        task_pk, sid, sname, artists, pl_id, pl_name,
+                        f"同名文件冲突：目标已存在《{occupied.name or ''}》"
+                        f"（{occupied.artists or '未知歌手'}）的文件，本次未下载，原文件未改动",
+                        account_id=account.id, platform=account.platform)
+                    return
+        except OSError:
+            pass
+
         try:
             # 阶段 4/4：传输
             self._cur_stage = "transfer"
+            file_policy = Setting.get("existing_file_policy", "smart") or "smart"
             outcome = downloader.download(
                 url=url,
                 sub_dir=sub_dir,
@@ -2362,6 +2422,9 @@ class TaskManager:
                 expected_size=size,
                 progress_callback=progress_cb,
                 abort_check=abort_check,
+                identity={"title": sname, "artists": artists, "album": album_name or ""},
+                file_policy=file_policy,
+                target_quality=str(actual_level or level or ""),
             )
         except DownloadAborted as e:
             # 用户暂停/删除：正常控制流。不改任务状态、不计失败，
@@ -2385,6 +2448,13 @@ class TaskManager:
         produced = outcome.produced if outcome else False
 
         if not path:
+            if isinstance(getattr(downloader, "last_error", None), FileConflictError):
+                # 同名文件冲突：原文件未改动、未写成功记录；属于本地文件问题，不换号重试
+                self._mark_failed(
+                    task_pk, sid, sname, artists, pl_id, pl_name,
+                    f"同名文件冲突：{downloader.last_error}。本次未下载，原文件未改动",
+                    account_id=account.id, platform=account.platform)
+                return
             fail_code, reason = _describe_download_failure(downloader, len(tried))
             if fail_code == ReasonCode.TRANSFER_LOCAL_IO:
                 # D4：本地写入/路径/权限/磁盘问题与账号无关，换号无意义
@@ -2422,7 +2492,18 @@ class TaskManager:
         # （meta.tag_write 不是失败原因，不参与分类与换号）。防御性 try/except
         # 防未来写入器改动或 mutagen 极端路径抛错，行为与返回 False 一致。
         tag_hint = ""
-        if write_meta or write_lyric:
+        adopt_hint = ""
+        adopted_quality = ""
+        adopted = bool(outcome and getattr(outcome, "status", "downloaded") == "adopted")
+        if adopted:
+            # 目标文件早于本次任务存在（同一首歌）：不改写它的标签，按文件实际
+            # 音质登记，并在任务行写明「跳过下载、已登记为已下载」
+            adopted_quality = str(getattr(outcome, "quality", "") or "")
+            q_desc = quality_label(adopted_quality) if adopted_quality else "音质未知"
+            adopt_hint = f"目标文件已存在同一首歌（{q_desc}），跳过下载并登记为已下载"
+        # 只要命中了沿用（adopted），无论音质是否识别得出都不能改写它—
+        # 该文件早于本次任务存在，属于用户既有文件
+        if (write_meta or write_lyric) and not adopted:
             try:
                 ok = write_tags(
                     path,
@@ -2481,7 +2562,7 @@ class TaskManager:
                 artists=artists or "",
                 album=album_name or "",
                 duration_ms=duration_ms or 0,
-                quality=actual_level,
+                quality=adopted_quality if adopted else actual_level,
                 file_path=str(path),
                 file_size=path.stat().st_size if path.exists() else 0,
                 playlist_id=pl_id,
@@ -2499,7 +2580,9 @@ class TaskManager:
                                  "account_id": account.id}
             # B18：标签未写入的提示只落在任务行（成功态附提示），
             # songs.error_msg 保持空串，避免被当作失败记录
-            if tag_hint:
+            if adopt_hint:
+                task_fields["error_msg"] = adopt_hint
+            elif tag_hint:
                 task_fields["error_msg"] = tag_hint
             cur_name = conn.execute("SELECT song_name FROM download_tasks WHERE pk = ?",
                                     (task_pk,)).fetchone()["song_name"]
@@ -2508,7 +2591,59 @@ class TaskManager:
             models.update_task(conn, task_pk, **task_fields)
         # 任务进入终态：移除序号映射条目（R2-11，避免映射随历史任务数增长）
         self._drop_seq_mapping(task_pk)
+        # 升级替换任务：新文件已成功入库，按校验结果清理旧文件（校验不过只提示不删）
+        self._cleanup_replaced_old_file(task_pk, path)
         logger.info("任务完成: %s - %s (账号: %s)", artists, sname, account.name)
+
+    def _cleanup_replaced_old_file(self, task_pk: int, new_path) -> None:
+        """升级重下成功后删除旧文件。
+
+        只在以下条件全部满足时删除：旧路径在下载目录内、旧文件存在、记录大小
+        大于 0 且与实际大小一致、新旧路径不同。任一不满足不删，只在任务行给出
+        人工核对提示。
+        """
+        task = models.get_task(task_pk)
+        old_raw = str(getattr(task, "replace_old_path", "") or "").strip() if task else ""
+        if not old_raw:
+            return
+        if not int(getattr(task, "replace_delete_old", 1) or 0):
+            # 用户选择「保留旧文件」：新文件已入库，旧文件不动
+            return
+        old_size = int(getattr(task, "replace_old_size", 0) or 0)
+        hint = ""
+        try:
+            raw_out = str(Setting.get("output_dir", "downloads") or "downloads")
+            out_dir = Path(raw_out)
+            if not out_dir.is_absolute():
+                out_dir = _ROOT / raw_out
+            out_dir = out_dir.resolve()
+            old_p = Path(old_raw)
+            old_res = old_p.resolve()
+            new_res = Path(new_path).resolve()
+            if old_res == new_res:
+                return
+            if not old_res.is_relative_to(out_dir):
+                hint = f"旧文件位于下载目录之外，未删除，请人工核对：{old_raw}"
+            elif not old_p.exists():
+                hint = ""
+            elif old_size <= 0:
+                hint = f"旧文件大小记录缺失，未删除，请人工核对：{old_raw}"
+            elif old_p.stat().st_size != old_size:
+                hint = f"旧文件大小与记录不一致，未删除，请人工核对：{old_raw}"
+            else:
+                other = models.get_song_by_path(str(old_p))
+                if other is not None:
+                    hint = f"旧文件仍被其他下载记录引用，未删除，请人工核对：{old_raw}"
+                else:
+                    old_p.unlink()
+                    logger.info("升级替换完成，已删除旧文件: %s", old_p)
+        except OSError as e:
+            hint = f"旧文件删除失败（{e}），请人工核对：{old_raw}"
+        except ValueError as e:
+            hint = f"旧文件处理异常（{e}），请人工核对：{old_raw}"
+        if hint:
+            with db_conn(write=True) as conn:
+                models.update_task(conn, task_pk, error_msg=hint)
 
     def _mark_failed(
         self,

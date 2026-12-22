@@ -1,0 +1,224 @@
+{% extends "base.html" %}
+{% block title %}导入批次 - Deen音乐下载器{% endblock %}
+{% block content %}
+<div class="d-flex align-items-start justify-content-between flex-wrap gap-3 mb-3">
+    <div>
+        <div class="page-eyebrow">导入批次 #{{ batch.id }}</div>
+        <h4 class="page-title mb-1">
+            <i class="bi bi-music-note-list"></i> {{ batch.name }}
+            <span class="badge badge-soft badge-soft-primary align-middle">{{ platform_name }}</span>
+        </h4>
+        <div class="small text-muted">
+            共 {{ batch.total }} 首 · 匹配按歌名、歌手、专辑与版本标记打分，不会自动取第一条
+            · 本次目标音质 <span class="badge badge-soft badge-soft-success" id="target-quality-badge">—</span>
+        </div>
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('views.imports') }}">
+            <i class="bi bi-clock-history"></i> 历史导入批次
+        </a>
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('views.playlists') }}">
+            <i class="bi bi-list-music"></i> 返回歌单管理
+        </a>
+    </div>
+</div>
+
+<div class="card mb-3 batch-progress-card">
+    <div class="card-body">
+        <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
+            <span class="small text-muted">批次状态</span>
+            <span class="badge bg-secondary" id="batch-status">加载中</span>
+            <span class="small text-muted ms-2" id="batch-counts"></span>
+            <span class="small text-danger ms-2" id="batch-error"></span>
+        </div>
+        <div class="progress mb-2" style="height: 8px;">
+            <div class="progress-bar" id="batch-progress" role="progressbar" style="width: 0%"></div>
+        </div>
+        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+            <div class="small text-muted" id="batch-eta"></div>
+            <div class="d-flex align-items-center flex-wrap gap-2">
+                <button class="btn btn-sm btn-outline-warning" id="btn-pause-batch">
+                    <i class="bi bi-pause-fill"></i> 暂停匹配
+                </button>
+                <button class="btn btn-sm btn-outline-success" id="btn-resume-batch">
+                    <i class="bi bi-play-fill"></i> 继续匹配
+                </button>
+                <button class="btn btn-sm btn-outline-info" id="btn-load-summary">
+                    <i class="bi bi-clipboard-data"></i> 刷新下载结果
+                </button>
+                <button class="btn btn-sm btn-outline-danger" id="btn-delete-batch">
+                    <i class="bi bi-trash"></i> 删除批次
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body pb-2">
+        <div class="import-views" id="view-tabs"></div>
+        <div class="row g-2 align-items-center mt-3">
+            <div class="col-lg-4 col-md-6">
+                <div class="input-group input-group-sm">
+                    <span class="input-group-text bg-transparent"><i class="bi bi-search"></i></span>
+                    <input type="search" class="form-control" id="import-search" placeholder="搜索歌名 / 歌手 / 专辑">
+                </div>
+            </div>
+            <div class="col-auto">
+                <label class="visually-hidden" for="import-sort">排序</label>
+                <select class="form-select form-select-sm" id="import-sort">
+                    <option value="seq">原清单顺序</option>
+                    <option value="score">匹配度</option>
+                    <option value="title">歌名</option>
+                    <option value="artist">歌手</option>
+                    <option value="status">状态</option>
+                    <option value="updated">更新时间</option>
+                </select>
+            </div>
+            <div class="col-auto">
+                <button class="btn btn-sm btn-outline-secondary" id="btn-sort-order" type="button">
+                    <i class="bi bi-sort-down"></i> <span id="sort-order-label">升序</span>
+                </button>
+            </div>
+            <div class="col-lg ms-lg-auto d-flex gap-2 flex-wrap justify-content-lg-end">
+                <div class="dropdown">
+                    <button class="btn btn-sm btn-outline-secondary dropdown-toggle" data-bs-toggle="dropdown">
+                        <i class="bi bi-file-earmark-arrow-down"></i> 导出
+                    </button>
+                    <ul class="dropdown-menu dropdown-menu-end">
+                        <li>
+                            <a class="dropdown-item" id="btn-export-unmatched"
+                               href="{{ url_for('api.export_import_batch', batch_id=batch.id, kind='unmatched') }}">
+                                <i class="bi bi-list-check"></i> 导出未匹配清单
+                            </a>
+                        </li>
+                        <li>
+                            <a class="dropdown-item" id="btn-export-downloaded"
+                               href="{{ url_for('api.export_import_batch', batch_id=batch.id, kind='downloaded') }}">
+                                <i class="bi bi-check2-circle"></i> 导出已下载清单
+                            </a>
+                        </li>
+                        <li>
+                            <a class="dropdown-item" id="btn-export-summary"
+                               href="{{ url_for('api.export_import_batch', batch_id=batch.id, kind='summary') }}">
+                                <i class="bi bi-clipboard-data"></i> 导出结果汇总
+                            </a>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        <div class="small text-muted mt-2">
+            匹配为慢速串行（每首间隔 1.5~3 秒），可离开页面或关闭浏览器，后台会继续；若某首没有无损源，建议先在「设置 → 下载设置」关闭「目标音质不可用时自动降档」。
+        </div>
+    </div>
+    <div class="batch-action-bar" id="selection-bar">
+        <div class="d-flex align-items-center flex-wrap gap-2">
+            <span class="small">已选 <strong id="selected-count">0</strong> 首</span>
+            <button class="btn btn-sm btn-link text-decoration-none p-0" id="btn-clear-selection">清空</button>
+            <button class="btn btn-sm btn-outline-secondary" id="btn-select-view">选择当前筛选全部</button>
+        </div>
+        <div class="d-flex align-items-center flex-wrap gap-2">
+            <button class="btn btn-sm btn-outline-success" id="btn-batch-confirm" disabled>
+                <i class="bi bi-check2-all"></i> 确认所选
+            </button>
+            <button class="btn btn-sm btn-outline-secondary" id="btn-batch-skip" disabled>
+                <i class="bi bi-skip-forward"></i> 跳过所选
+            </button>
+            <button class="btn btn-sm btn-outline-info d-none" id="btn-batch-restore" disabled>
+                <i class="bi bi-arrow-counterclockwise"></i> 恢复所选
+            </button>
+            <button class="btn btn-sm btn-primary" id="btn-enqueue">
+                <i class="bi bi-download"></i> <span id="btn-enqueue-label">将已确认的全部入队</span>
+            </button>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3" id="summary-card" style="display:none;">
+    <div class="card-header d-flex align-items-center justify-content-between">
+        <span><i class="bi bi-clipboard-check"></i> 下载结果汇总</span>
+        <button class="btn btn-sm btn-link p-0 text-decoration-none" id="btn-close-summary">收起</button>
+    </div>
+    <div class="card-body">
+        <div id="summary-counts" class="mb-2 small"></div>
+        <div id="summary-list" class="small"></div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle import-table mb-0">
+                <thead>
+                    <tr>
+                        <th width="40" class="text-center">
+                            <input class="form-check-input" type="checkbox" id="check-page" title="全选本页">
+                        </th>
+                        <th width="54">#</th>
+                        <th style="min-width: 190px;">原清单</th>
+                        <th width="120">匹配度</th>
+                        <th style="min-width: 280px;">匹配到的歌曲与结果</th>
+                        <th width="86">平台</th>
+                        <th width="150">状态</th>
+                        <th width="170">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="import-tbody">
+                    <tr><td colspan="8" class="text-center text-muted py-5">加载中...</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 px-3 py-2 border-top" id="pagination-bar"></div>
+    </div>
+</div>
+
+<!-- 入队预检弹窗 -->
+<div class="modal fade" id="enqueue-preview-modal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-download"></i> 加入下载队列前确认</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" id="enqueue-preview-body">
+                <div class="text-muted">正在检查…</div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="btn-enqueue-confirm">确认加入队列</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 批量确认弹窗 -->
+<div class="modal fade" id="confirm-modal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-check2-all"></i> 批量确认待确认条目</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" id="confirm-summary">
+                <div class="text-muted">正在统计…</div>
+            </div>
+            <div class="modal-footer flex-wrap gap-2">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-outline-primary" id="btn-confirm-ge80">只确认匹配度 ≥ 80% 的</button>
+                <button type="button" class="btn btn-primary" id="btn-confirm-all">确认全部所选</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window._IMPORT_BATCH_ID = {{ batch.id }};
+window._IMPORT_BATCH_NAME = {{ batch.name | tojson }};
+window._IMPORT_PLATFORMS = {{ search_platforms | tojson | safe }};
+window._IMPORT_BATCH_STATUS = {{ batch.status | tojson }};
+</script>
+<script src="{{ static_v('js/import.js') }}"></script>
+{% endblock %}

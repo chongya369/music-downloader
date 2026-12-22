@@ -86,6 +86,8 @@ docs/*
 !docs/常见问题.md
 !docs/pics/
 !docs/pics/*
+!docs/templates/
+!docs/templates/*
 
 # SQLite 附属文件（journal/WAL 日志）
 *.db-journal

@@ -1,8 +1,11 @@
 {% extends "base.html" %}
 {% block title %}歌单管理 - Deen音乐下载器{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <h4 class="mb-0"><i class="bi bi-list-music"></i> 歌单管理</h4>
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4">
+    <div>
+        <div class="page-eyebrow">音乐来源</div>
+        <h4 class="page-title mb-0"><i class="bi bi-list-music"></i> 歌单管理</h4>
+    </div>
 </div>
 
 <!-- 标签页切换（两个平级标签：我的歌单 / 歌曲搜索） -->
@@ -352,43 +355,101 @@
     </div>
 </div>
 
-<!-- 添加歌单弹窗 -->
+<!-- 添加歌单弹窗（两个页签：添加歌单 / 导入歌单） -->
 <div class="modal fade" id="add-modal" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog" id="add-modal-dialog">
         <div class="modal-content">
             <div class="modal-header">
                 <h5 class="modal-title"><i class="bi bi-plus-circle"></i> 添加歌单</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
-                <div class="mb-3">
-                    <label class="form-label">歌单 ID 或分享链接</label>
-                    <input type="text" class="form-control" id="add-source" placeholder="粘贴歌单链接或输入 ID">
-                    <div class="form-text">支持格式：纯数字 ID、分享链接、短链接</div>
+                <ul class="nav nav-tabs mb-3" id="add-modal-tabs">
+                    <li class="nav-item"><button class="nav-link active" data-add-tab="add" type="button">添加歌单</button></li>
+                    <li class="nav-item"><button class="nav-link" data-add-tab="import" type="button">导入歌单</button></li>
+                </ul>
+                <div id="add-tab-add">
+                    <div class="mb-3">
+                        <label class="form-label">歌单 ID 或分享链接</label>
+                        <input type="text" class="form-control" id="add-source" placeholder="粘贴歌单链接或输入 ID">
+                        <div class="form-text">支持格式：纯数字 ID、分享链接、短链接</div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">平台</label>
+                        <select class="form-select" id="add-platform">
+                            {% for p in add_platforms %}
+                            <option value="{{ p.key }}">{{ platform_names[p.key] }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">类型</label>
+                        <select class="form-select" id="add-type">
+                            <option value="user">自定义歌单</option>
+                            <option value="official">官方榜单</option>
+                        </select>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">下载前 N 首</label>
+                        <input type="number" class="form-control" id="add-limit" value="100" min="1" max="9999">
+                    </div>
                 </div>
-                <div class="mb-3">
-                    <label class="form-label">平台</label>
-                    <select class="form-select" id="add-platform">
-                        {% for p in add_platforms %}
-                        <option value="{{ p.key }}">{{ platform_names[p.key] }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">类型</label>
-                    <select class="form-select" id="add-type">
-                        <option value="user">自定义歌单</option>
-                        <option value="official">官方榜单</option>
-                    </select>
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">下载前 N 首</label>
-                    <input type="number" class="form-control" id="add-limit" value="100" min="1" max="9999">
+                <div id="add-tab-import" class="d-none">
+                    <div class="mb-3">
+                        <label class="form-label">来源</label>
+                        <div class="btn-group w-100" role="group">
+                            <input type="radio" class="btn-check" name="import-source-type" id="import-src-file" value="file" checked>
+                            <label class="btn btn-outline-primary btn-sm" for="import-src-file">本地清单文件</label>
+                            <input type="radio" class="btn-check" name="import-source-type" id="import-src-link" value="link">
+                            <label class="btn btn-outline-primary btn-sm" for="import-src-link">歌单分享链接</label>
+                        </div>
+                    </div>
+                    <div id="import-source-file">
+                        <div class="mb-2">
+                            <label class="form-label">清单文件（CSV / M3U8 / TXT）</label>
+                            <input type="file" class="form-control" id="import-file" accept=".csv,.m3u,.m3u8,.txt">
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label">或直接粘贴清单文本</label>
+                            <textarea class="form-control" id="import-text" rows="4" placeholder="歌名,歌手,专辑,时长(秒)&#10;晴天,周杰伦,叶惠美,269"></textarea>
+                        </div>
+                        <div class="mb-2 small">
+                            下载模板：<a href="{{ url_for('api.download_import_template', fmt='csv') }}">CSV（推荐）</a> ·
+                            <a href="{{ url_for('api.download_import_template', fmt='m3u8') }}">M3U8</a> ·
+                            <a href="{{ url_for('api.download_import_template', fmt='txt') }}">TXT</a>
+                            <button type="button" class="btn btn-sm btn-link p-0 ms-1" id="btn-copy-ai-guide">复制 AI 填写说明</button>
+                        </div>
+                        <div class="form-text mb-2">把模板和「AI 填写说明」一起交给 AI，让它按 U 盘里的歌曲自动填好再上传；文件编码 UTF-8（GBK 也可识别）。</div>
+                    </div>
+                    <div id="import-source-link" class="d-none">
+                        <div class="mb-2">
+                            <label class="form-label">歌单分享链接</label>
+                            <input type="text" class="form-control" id="import-link" placeholder="粘贴网易云 / QQ音乐 / 酷狗歌单分享链接">
+                        </div>
+                        <div class="form-text mb-2">来源平台与下载平台不同时（如网易云歌单用 QQ 音乐下载），会按歌名 + 歌手 + 专辑匹配后由你逐条确认；相同则建议直接用「添加歌单」页签同步。</div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label">下载平台</label>
+                        <select class="form-select" id="import-platform">
+                            {% for p in search_platforms %}
+                            <option value="{{ p.key }}" {% if p.key == 'qq' %}selected{% endif %}>{{ p.name }}</option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">决定用哪个平台的曲库搜索与下载；匹配后每一行仍可单独换平台重搜。</div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label">批次名称（可选）</label>
+                        <input type="text" class="form-control" id="import-name" placeholder="留空则用文件名 / 歌单名">
+                    </div>
+                    <div class="form-text">
+                        <a href="{{ url_for('views.imports') }}">查看历史导入批次</a>
+                    </div>
                 </div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
                 <button class="btn btn-primary" id="btn-add-confirm">添加</button>
+                <button class="btn btn-primary d-none" id="btn-import-confirm">开始匹配</button>
             </div>
         </div>
     </div>
@@ -399,6 +460,7 @@
 <script>
 window._AVAILABLE_PLATFORMS = {{ platforms | tojson | safe }};
 window._SEARCH_PLATFORMS = {{ search_platforms | tojson | safe }};
+window._IMPORT_AI_GUIDE = {{ import_ai_guide | tojson | safe }};
 </script>
 <script src="{{ static_v('js/playlists.js') }}"></script>
 {% endblock %}

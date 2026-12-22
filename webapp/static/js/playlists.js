@@ -68,6 +68,12 @@ async function loadPlaylists() {
         const data = await api("/api/playlists");
         const tbody = document.getElementById("playlist-tbody");
         const list = data.data;
+        // 导入批次对应的虚拟歌单：映射 playlist_id → 批次号，供「查看」入口使用
+        let batchByPlaylist = {};
+        try {
+            const ib = await api("/api/import/batches");
+            (ib.data || []).forEach(b => { if (b.playlist_id != null) batchByPlaylist[b.playlist_id] = b.id; });
+        } catch (_) { /* 导入批次接口异常不影响歌单列表 */ }
 
         // 重建「已添加」索引：必须放在空列表早退之前，否则清空歌单后
         // 发现页仍把旧条目显示成「已添加」（标记永远不会被清）
@@ -96,6 +102,27 @@ async function loadPlaylists() {
             const platformBadge = p.platform_name
                 ? `<span class="badge-platform badge ${p.platform === 'qq' ? 'bg-info' : (p.platform === 'apple' ? 'bg-danger' : 'bg-primary')}">${escapeHtml(p.platform_name)}</span> `
                 : "";
+            if (p.type === "import") {
+                // 导入批次是虚拟歌单：不能同步也没有下载数量，只提供「查看」与「删除批次」
+                const bid = batchByPlaylist[p.id];
+                const viewBtn = bid != null
+                    ? `<a class="btn btn-sm btn-outline-primary" href="${(window.APP_BASE || "")}/import/${bid}"><i class="bi bi-eye"></i> 查看</a>`
+                    : '<span class="small text-muted">批次记录不存在</span>';
+                const delBtn = bid != null
+                    ? `<button class="btn btn-sm btn-outline-danger btn-delete-batch" data-batch="${bid}" data-name="${escapeHtml(p.name)}"><i class="bi bi-trash"></i></button>`
+                    : "";
+                return `
+                <tr>
+                    <td><span class="small text-muted">—</span></td>
+                    <td>${platformBadge}${escapeHtml(p.name)}</td>
+                    <td><span class="badge bg-secondary">${typeText}</span></td>
+                    <td><span class="small text-muted">—</span></td>
+                    <td>${p.track_count || 0}</td>
+                    <td><small class="text-muted">${syncTime}</small></td>
+                    <td>${viewBtn} ${delBtn}</td>
+                </tr>
+            `;
+            }
             return `
                 <tr>
                     <td>
@@ -129,6 +156,20 @@ async function loadPlaylists() {
 }
 
 function bindPlaylistEvents() {
+    document.querySelectorAll(".btn-delete-batch").forEach(el => {
+        el.addEventListener("click", async function() {
+            const bid = this.dataset.batch;
+            const name = this.dataset.name || ("批次 " + bid);
+            if (!confirm(`删除导入批次「${name}」？\n批次条目与虚拟歌单会删除；已下载的歌曲和文件默认保留。`)) return;
+            const delFiles = confirm("是否同时删除该批次已下载的歌曲文件与下载记录？\n确定 = 同时删除文件；取消 = 仅删除批次记录，保留文件。");
+            try {
+                const r = await api(`/api/import/batches/${bid}?delete_files=${delFiles ? 1 : 0}`, { method: "DELETE" });
+                showToast(r.msg || "批次已删除", "已删除");
+                loadPlaylists();
+            } catch (e) { showToast(e.message, "删除失败"); }
+        });
+    });
+
     document.querySelectorAll(".toggle-enabled").forEach(el => {
         el.addEventListener("change", async function() {
             const id = this.dataset.id;
@@ -258,6 +299,7 @@ const _PLAYLIST_TYPE_TEXT = {
     editorial: "编辑精选",
     replay: "年度回顾",
     shared: "他人分享",
+    import: "导入批次",
 };
 
 function _playlistTypeText(type) {
@@ -1341,3 +1383,118 @@ _syncSearchPlatformUI(document.getElementById("search-platform").value || "netea
 loadPlaylists();
 loadDefaultPlaylistLimit();
 loadFavAccounts();
+
+// ==================================================================
+// 「添加歌单」弹窗页签：添加歌单 / 导入歌单
+// ==================================================================
+(function initAddModalTabs() {
+    const modalEl = document.getElementById("add-modal");
+    if (!modalEl) return;
+    const dialog = document.getElementById("add-modal-dialog");
+    const tabAdd = document.getElementById("add-tab-add");
+    const tabImport = document.getElementById("add-tab-import");
+    const btnAdd = document.getElementById("btn-add-confirm");
+    const btnImport = document.getElementById("btn-import-confirm");
+    const srcFile = document.getElementById("import-source-file");
+    const srcLink = document.getElementById("import-source-link");
+
+    function switchAddTab(tab) {
+        const isImport = tab === "import";
+        modalEl.querySelectorAll("[data-add-tab]").forEach(el => {
+            el.classList.toggle("active", el.dataset.addTab === tab);
+        });
+        tabAdd.classList.toggle("d-none", isImport);
+        tabImport.classList.toggle("d-none", !isImport);
+        btnAdd.classList.toggle("d-none", isImport);
+        btnImport.classList.toggle("d-none", !isImport);
+        if (dialog) dialog.classList.toggle("modal-lg", isImport);
+    }
+    modalEl.querySelectorAll("[data-add-tab]").forEach(el => {
+        el.addEventListener("click", () => switchAddTab(el.dataset.addTab));
+    });
+    // 打开弹窗时回到「添加歌单」页签（保持既有行为）
+    modalEl.addEventListener("show.bs.modal", () => switchAddTab("add"));
+
+    function syncImportSource() {
+        const isLink = document.getElementById("import-src-link").checked;
+        srcFile.classList.toggle("d-none", isLink);
+        srcLink.classList.toggle("d-none", !isLink);
+    }
+    document.getElementById("import-src-file").addEventListener("change", syncImportSource);
+    document.getElementById("import-src-link").addEventListener("change", syncImportSource);
+
+    const copyBtn = document.getElementById("btn-copy-ai-guide");
+    if (copyBtn) {
+        copyBtn.addEventListener("click", async function() {
+            const text = window._IMPORT_AI_GUIDE || "";
+            try {
+                await navigator.clipboard.writeText(text);
+                showToast("已复制 AI 填写说明，可连同模板一起发给 AI", "成功");
+            } catch (_) {
+                // 非安全上下文兜底：弹出可手动复制的文本框
+                window.prompt("复制以下说明发给 AI：", text);
+            }
+        });
+    }
+
+    if (btnImport) {
+        btnImport.addEventListener("click", async function() {
+            const platform = document.getElementById("import-platform").value;
+            const name = document.getElementById("import-name").value.trim();
+            const isLink = document.getElementById("import-src-link").checked;
+            const btn = this;
+            btn.disabled = true;
+            btn.innerHTML = '<span class="loading-spinner"></span> 处理中...';
+            try {
+                let data;
+                if (isLink) {
+                    const link = document.getElementById("import-link").value.trim();
+                    if (!link) { showToast("请粘贴歌单分享链接"); return; }
+                    data = await api("/api/import/batches", {
+                        method: "POST",
+                        body: JSON.stringify({ source_type: "link", link, platform, name }),
+                        timeout: 60000,
+                    });
+                } else {
+                    const fileInput = document.getElementById("import-file");
+                    const text = document.getElementById("import-text").value.trim();
+                    if (fileInput.files && fileInput.files.length > 0) {
+                        const fd = new FormData();
+                        fd.append("file", fileInput.files[0]);
+                        fd.append("platform", platform);
+                        fd.append("name", name);
+                        data = await api("/api/import/batches", {
+                            method: "POST", body: fd, timeout: 60000,
+                        });
+                    } else if (text) {
+                        data = await api("/api/import/batches", {
+                            method: "POST",
+                            body: JSON.stringify({ source_type: "text", content: text, platform, name }),
+                            timeout: 60000,
+                        });
+                    } else {
+                        showToast("请选择清单文件或粘贴清单文本");
+                        return;
+                    }
+                }
+                if (data.data && data.data.same_platform) {
+                    // 来源与下载平台相同：切回「添加歌单」页签并回填链接
+                    switchAddTab("add");
+                    document.getElementById("add-source").value = data.data.link || "";
+                    const addPlatform = document.getElementById("add-platform");
+                    if (addPlatform) addPlatform.value = data.data.source_platform;
+                    showToast(data.msg, "提示");
+                    return;
+                }
+                showToast(data.msg, "导入成功");
+                const base = window.APP_BASE || "";
+                window.location.href = base + "/import/" + data.data.batch_id;
+            } catch (e) {
+                showToast(e.message, "导入失败");
+            } finally {
+                btn.disabled = false;
+                btn.textContent = "开始匹配";
+            }
+        });
+    }
+})();

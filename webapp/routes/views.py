@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime
 
-from flask import Blueprint, render_template, redirect, url_for, request, session
+from flask import Blueprint, render_template, redirect, url_for, request, session, abort
 
 from auth import login_required, admin_required, current_user
 import models
@@ -15,6 +15,7 @@ from models import (
     db_conn, get_user_by_username, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD,
     ACCOUNT_PLATFORMS, SEARCH_PLATFORMS, PLAYLIST_PLATFORMS, FAV_PLATFORMS,
 )
+from core.import_list import AI_GUIDE
 
 views_bp = Blueprint("views", __name__)
 
@@ -242,6 +243,43 @@ def playlists():
         search_platforms=_opts(SEARCH_PLATFORMS),
         add_platforms=_opts(PLAYLIST_PLATFORMS),
         fav_platforms=_opts(FAV_PLATFORMS),
+        import_ai_guide=AI_GUIDE,
+    )
+
+
+@views_bp.route("/imports")
+@login_required()
+def imports():
+    """导入批次列表页"""
+    import import_store
+    batches = import_store.list_batches(100)
+    stats = import_store.batch_stats([int(b["id"]) for b in batches])
+    return render_template(
+        "imports.html",
+        active_page="playlists",
+        current_user=current_user(),
+        batches=batches,
+        batch_stats=stats,
+        platform_names=PLATFORM_NAMES,
+    )
+
+
+@views_bp.route("/import/<int:batch_id>")
+@login_required()
+def import_detail(batch_id: int):
+    """导入批次匹配确认页"""
+    import import_store
+    batch = import_store.get_batch(batch_id)
+    if not batch:
+        abort(404)
+    return render_template(
+        "import_detail.html",
+        active_page="playlists",
+        current_user=current_user(),
+        batch=batch,
+        platform_name=PLATFORM_NAMES.get(batch.get("platform"), batch.get("platform")),
+        search_platforms=[{"key": k, "name": PLATFORM_NAMES.get(k, k)}
+                          for k in ("netease", "qq", "kugou")],
     )
 
 
@@ -260,6 +298,14 @@ def accounts():
 def history():
     """下载历史页"""
     return render_template("history.html", active_page="history", current_user=current_user())
+
+
+@views_bp.route("/library")
+@login_required()
+def library():
+    """音频库管理页（目录内重复筛选、合并、隔离与删除）"""
+    return render_template("library.html", active_page="library",
+                           current_user=current_user())
 
 
 @views_bp.route("/settings")

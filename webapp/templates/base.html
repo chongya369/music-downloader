@@ -6,103 +6,113 @@
     <title>{% block title %}Deen音乐下载器{% endblock %}</title>
     <link href="{{ url_for('static', filename='vendor/bootstrap/5.3.2/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/bootstrap-icons/1.11.3/font/bootstrap-icons.min.css') }}" rel="stylesheet">
-    <link href="{{ url_for('static', filename='css/app.css') }}" rel="stylesheet">
+    <link href="{{ static_v('css/app.css') }}" rel="stylesheet">
     <script>
         // 网关根前缀（统一网关模式下为 /app/deen-music-downloader，普通模式为空串）。
         // app.js 的 api() 用它拼接所有相对请求；模板内链接统一用 url_for，无需该变量。
         window.APP_BASE = {{ request.script_root | tojson }};
     </script>
 </head>
-<body>
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark sticky-top">
-        <div class="container-fluid">
-            <a class="navbar-brand" href="{{ url_for('views.dashboard') }}">
-                <i class="bi bi-music-note-beamed"></i>
-                Deen音乐下载器
-                <small class="text-white-50 ms-1">v{{ version }}</small>
+<body class="app-body">
+    <nav class="navbar navbar-expand-lg navbar-dark app-navbar sticky-top">
+        <div class="container-fluid app-container">
+            <a class="navbar-brand app-brand" href="{{ url_for('views.dashboard') }}">
+                <span class="brand-mark"><i class="bi bi-soundwave"></i></span>
+                <span class="brand-copy">
+                    <span class="brand-name">Deen音乐下载器</span>
+                    <span class="brand-version">v{{ version }}</span>
+                </span>
             </a>
-            <button class="navbar-toggler" data-bs-toggle="collapse" data-bs-target="#nav">
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#nav">
                 <span class="navbar-toggler-icon"></span>
             </button>
             <div class="collapse navbar-collapse" id="nav">
-                <ul class="navbar-nav me-auto">
+                <ul class="navbar-nav app-nav mx-auto gap-1">
                     <li class="nav-item">
                         <a class="nav-link {% if active_page == 'dashboard' %}active{% endif %}" href="{{ url_for('views.dashboard') }}">
-                            <i class="bi bi-speedometer2"></i> 总览
+                            <i class="bi bi-grid-1x2"></i> 总览
                         </a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link {% if active_page == 'playlists' %}active{% endif %}" href="{{ url_for('views.playlists') }}">
-                            <i class="bi bi-list-music"></i> 歌单管理
+                            <i class="bi bi-collection"></i> 歌单管理
                         </a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link {% if active_page == 'accounts' %}active{% endif %}" href="{{ url_for('views.accounts') }}">
-                            <i class="bi bi-people"></i> 账号管理
+                            <i class="bi bi-person-badge"></i> 账号管理
                         </a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link {% if active_page == 'history' %}active{% endif %}" href="{{ url_for('views.history') }}">
-                            <i class="bi bi-download"></i> 下载
+                            <i class="bi bi-cloud-arrow-down"></i> 下载
+                        </a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link {% if active_page == 'library' %}active{% endif %}" href="{{ url_for('views.library') }}">
+                            <i class="bi bi-music-note-list"></i> 音频库
                         </a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link {% if active_page == 'settings' %}active{% endif %}" href="{{ url_for('views.settings') }}">
-                            <i class="bi bi-gear"></i> 设置
+                            <i class="bi bi-sliders"></i> 设置
                         </a>
                     </li>
                 </ul>
-                <span class="navbar-text me-3" id="sync-indicator">
-                    <span class="badge bg-secondary">加载中...</span>
-                </span>
-                {% if current_user %}
-                <ul class="navbar-nav">
-                    <li class="nav-item dropdown">
-                        <a class="nav-link dropdown-toggle" href="#" data-bs-toggle="dropdown">
-                            <i class="bi bi-person-circle"></i>
-                            {{ current_user.username }}
-                            {% if current_user.is_admin %}<span class="badge bg-warning ms-1">管理员</span>{% endif %}
-                        </a>
-                        <ul class="dropdown-menu dropdown-menu-end">
-                            {% if current_user.is_admin %}
-                            <li><a class="dropdown-item" href="{{ url_for('views.users') }}">
-                                <i class="bi bi-people"></i> 用户管理
-                            </a></li>
-                            {% endif %}
-                            {# 按「会话认证来源」而非部署模式渲染：网关部署下也可能
-                               是用户手动输入密码登录（用户名与飞牛账号不一致时），
-                               此时应显示退出入口，不能误标为免密登录 #}
-                            {% if auth_source == 'gateway' %}
-                            <li><span class="dropdown-item-text text-muted small">
-                                <i class="bi bi-shield-check"></i> 飞牛账号免密登录
-                            </span></li>
-                            {% else %}
-                            {% if current_user.is_admin %}
-                            <li><hr class="dropdown-divider"></li>
-                            {% endif %}
-                            <li><span class="dropdown-item-text text-muted small">
-                                <i class="bi bi-key"></i> 账号密码登录
-                            </span></li>
-                            <li><a class="dropdown-item" href="{{ url_for('views.logout') }}">
-                                <i class="bi bi-box-arrow-right"></i> 退出登录
-                            </a></li>
-                            {% endif %}
-                        </ul>
-                    </li>
-                </ul>
-                {% endif %}
+                <div class="d-flex align-items-center gap-3 mt-2 mt-lg-0">
+                    <span class="navbar-text" id="sync-indicator">
+                        <span class="badge bg-secondary">加载中...</span>
+                    </span>
+                    {% if current_user %}
+                    <ul class="navbar-nav">
+                        <li class="nav-item dropdown">
+                            <a class="nav-link dropdown-toggle user-chip" href="#" data-bs-toggle="dropdown">
+                                <span class="user-avatar">{{ (current_user.username or 'U')[0] | upper }}</span>
+                                <span class="user-name">{{ current_user.username }}</span>
+                                {% if current_user.is_admin %}<span class="badge badge-admin">管理员</span>{% endif %}
+                            </a>
+                            <ul class="dropdown-menu dropdown-menu-end app-dropdown">
+                                {% if current_user.is_admin %}
+                                <li><a class="dropdown-item" href="{{ url_for('views.users') }}">
+                                    <i class="bi bi-people"></i> 用户管理
+                                </a></li>
+                                {% endif %}
+                                {# 按「会话认证来源」而非部署模式渲染：网关部署下也可能
+                                   是用户手动输入密码登录（用户名与飞牛账号不一致时），
+                                   此时应显示退出入口，不能误标为免密登录 #}
+                                {% if auth_source == 'gateway' %}
+                                <li><span class="dropdown-item-text text-muted small">
+                                    <i class="bi bi-shield-check"></i> 飞牛账号免密登录
+                                </span></li>
+                                {% else %}
+                                {% if current_user.is_admin %}
+                                <li><hr class="dropdown-divider"></li>
+                                {% endif %}
+                                <li><span class="dropdown-item-text text-muted small">
+                                    <i class="bi bi-key"></i> 账号密码登录
+                                </span></li>
+                                <li><a class="dropdown-item" href="{{ url_for('views.logout') }}">
+                                    <i class="bi bi-box-arrow-right"></i> 退出登录
+                                </a></li>
+                                {% endif %}
+                            </ul>
+                        </li>
+                    </ul>
+                    {% endif %}
+                </div>
             </div>
         </div>
     </nav>
 
-    <div class="container-fluid py-4">
+    <main class="container-fluid app-container app-main py-4">
         {% block content %}{% endblock %}
-    </div>
+    </main>
 
     <!-- 全局提示 -->
     <div class="toast-container position-fixed bottom-0 end-0 p-3">
-        <div id="global-toast" class="toast" role="alert">
+        <div id="global-toast" class="toast app-toast" role="alert">
             <div class="toast-header">
+                <span class="toast-dot"></span>
                 <strong class="me-auto" id="toast-title">提示</strong>
                 <button type="button" class="btn-close" data-bs-dismiss="toast"></button>
             </div>
@@ -115,7 +125,7 @@
     <div class="modal fade" id="announcement-modal" tabindex="-1" aria-hidden="true"
          data-bs-backdrop="static" data-bs-keyboard="false">
         <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
-            <div class="modal-content border-info" id="announcement-content">
+            <div class="modal-content" id="announcement-content">
                 <div class="modal-header">
                     <h5 class="modal-title">
                         <i class="bi bi-megaphone"></i>

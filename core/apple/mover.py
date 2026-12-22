@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from core.downloader import Downloader, build_filename, sanitize_filename
 from core.path_template import render as render_path_template
+from core.filename_template import render as render_filename_template
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,8 @@ def move_to_deen(cache_path: str | Path, output_dir: str | Path, *,
                  ext: str | None = None, file_size: int | None = None,
                  include_album: bool = True, overwrite: bool = False,
                  path_template: str = "{artist}",
-                 playlist_name: str = "") -> MoveOutcome:
+                 playlist_name: str = "",
+                 filename_template: str = "") -> MoveOutcome:
     """将缓存文件按 Deen 规则搬到 output_dir/<分类路径模板>/<歌手> - 歌名 [专辑].ext。
 
     path_template / playlist_name 为新增带默认值形参：默认 {artist} 与旧行为等价，
@@ -78,8 +80,16 @@ def move_to_deen(cache_path: str | Path, output_dir: str | Path, *,
     if not title_text:
         raise MoveError("曲名为空，无法生成目标文件名")
     primary = split_primary_artist(artist_text)
-    filename = build_filename(artist_text, title_text, use_ext,
-                              album if include_album else "")
+    # 文件名模板非空时按模板生成（空/非法时回退旧规则）；Apple 无 {year} 数据，留空
+    filename = render_filename_template(filename_template, {
+        "artist": primary,
+        "artists": artist_text,
+        "title": title_text,
+        "album": album or "",
+        "year": "",
+        "platform": "apple",
+    }, use_ext) or build_filename(artist_text, title_text, use_ext,
+                                  album if include_album else "")
     # Apple 侧变量：{artist}/{artists}/{album}/{title}/{playlist} 有值；
     # {year} 无来源、{quality} 语义与三平台音质档不可比，对应段按空值丢弃
     sub_dir = "/".join(render_path_template(path_template, {

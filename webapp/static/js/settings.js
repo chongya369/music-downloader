@@ -41,10 +41,21 @@ async function loadSettings() {
         const tplPreset = document.getElementById("path-template-preset");
         const tplCustom = document.getElementById("path-template-custom");
         if (tplPreset && tplCustom) {
-            const presets = ["{artist}", "{artist}/{album}", "{platform}/{artist}", "{artist}/{year}"];
+            const presets = ["{artist}", "__flat__", "{artist}/{album}", "{platform}/{artist}", "{artist}/{year}"];
             tplPreset.value = presets.includes(tplVal) ? tplVal : "__custom__";
             tplCustom.value = tplVal;
             togglePathTemplateInput();
+            updatePathPreview();
+        }
+        // 文件名模板：空串表示沿用旧规则
+        const fnVal = s.filename_template || "";
+        const fnPreset = document.getElementById("filename-template-preset");
+        const fnCustom = document.getElementById("filename-template-custom");
+        if (fnPreset && fnCustom) {
+            const fnPresets = ["", "{title}-{artists}-{album}", "{title}-{artists}", "{artists}-{title}-{album}"];
+            fnPreset.value = fnPresets.includes(fnVal) ? fnVal : "__custom__";
+            fnCustom.value = fnVal;
+            toggleFilenameTemplateInput();
         }
         form.apple_api_auto_start.checked = s.apple_api_auto_start !== "false";
         form.apple_api_port.value = s.apple_api_port || "45604";
@@ -80,6 +91,8 @@ async function loadSettings() {
         form.write_lyric.checked = s.write_lyric === "true";
         form.filename_include_album.checked = s.filename_include_album !== "false";
         form.overwrite_existing.checked = s.overwrite_existing === "true";
+        form.existing_file_policy.value = s.existing_file_policy || "smart";
+        form.delete_old_on_upgrade.checked = s.delete_old_on_upgrade !== "false";
         form.auto_sync_enabled.checked = s.auto_sync_enabled === "true";
     } catch (e) {
         showToast(e.message, "错误");
@@ -108,6 +121,9 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         path_template: form.path_template_preset.value === "__custom__"
             ? form.path_template.value.trim()
             : form.path_template_preset.value,
+        filename_template: form.filename_template_preset.value === "__custom__"
+            ? form.filename_template.value.trim()
+            : form.filename_template_preset.value,
         apple_api_auto_start: form.apple_api_auto_start.checked ? "true" : "false",
         apple_api_port: form.apple_api_port.value.trim(),
         apple_storefront: form.apple_storefront.value.trim(),
@@ -135,6 +151,8 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         write_lyric: form.write_lyric.checked ? "true" : "false",
         filename_include_album: form.filename_include_album.checked ? "true" : "false",
         overwrite_existing: form.overwrite_existing.checked ? "true" : "false",
+        existing_file_policy: form.existing_file_policy.value,
+        delete_old_on_upgrade: form.delete_old_on_upgrade.checked ? "true" : "false",
         auto_sync_enabled: form.auto_sync_enabled.checked ? "true" : "false",
     };
 
@@ -166,6 +184,126 @@ function togglePathTemplateInput() {
 }
 
 document.getElementById("path-template-preset").addEventListener("change", togglePathTemplateInput);
+
+// 落盘路径预览统一调用后端 /api/settings/preview-output，前端不再保留简化渲染规则
+function currentPathTemplateValue() {
+    const preset = document.getElementById("path-template-preset");
+    const custom = document.getElementById("path-template-custom");
+    if (!preset) return "{artist}";
+    if (preset.value === "__custom__") return (custom ? custom.value : "").trim() || "{artist}";
+    return preset.value;
+}
+
+function currentFilenameTemplateValue() {
+    const preset = document.getElementById("filename-template-preset");
+    const custom = document.getElementById("filename-template-custom");
+    if (!preset) return "";
+    if (preset.value === "__custom__") return (custom ? custom.value : "").trim();
+    return preset.value;
+}
+
+function updateFilenameTemplateHints() {
+    const tpl = currentFilenameTemplateValue();
+    const form = document.getElementById("settings-form");
+    const warn = document.getElementById("filename-template-warning");
+    const includeAlbum = form ? form.elements["filename_include_album"] : null;
+    if (warn) warn.classList.toggle("d-none", !tpl || tpl.includes("{album}"));
+    if (includeAlbum) {
+        includeAlbum.disabled = !!tpl;
+        const check = includeAlbum.closest(".form-check");
+        const label = check ? check.querySelector("label") : null;
+        if (label) {
+            label.textContent = tpl
+                ? "文件名包含专辑（已使用文件名模板，此开关不生效）"
+                : "文件名包含专辑（歌手 - 歌名 [专辑].ext，区分同名不同版本）";
+        }
+    }
+}
+
+function toggleFilenameTemplateInput() {
+    const preset = document.getElementById("filename-template-preset");
+    const custom = document.getElementById("filename-template-custom");
+    if (!preset || !custom) return;
+    const isCustom = preset.value === "__custom__";
+    custom.classList.toggle("d-none", !isCustom);
+    custom.disabled = !isCustom;
+    if (!isCustom) custom.value = preset.value;
+    updateFilenameTemplateHints();
+    updatePathPreview();
+}
+
+let _previewTimer = null;
+let _previewSeq = 0;
+
+function updatePathPreview() {
+    // 防抖后调用后端预览接口：直接复用 path_template / filename_template 的
+    // 真实渲染与 sanitize_filename 规则，避免前端简化实现与落盘结果不一致
+    clearTimeout(_previewTimer);
+    _previewTimer = setTimeout(runPathPreview, 150);
+}
+
+async function runPathPreview() {
+    const box = document.getElementById("path-template-preview");
+    if (!box) return;
+    const form = document.getElementById("settings-form");
+    const base = (form && form.output_dir ? form.output_dir.value.trim() : "") || "downloads";
+    const payload = {
+        path_template: currentPathTemplateValue(),
+        filename_template: currentFilenameTemplateValue(),
+        output_dir: base,
+        filename_include_album: !(form && form.filename_include_album && !form.filename_include_album.checked),
+    };
+    const seq = ++_previewSeq;
+    try {
+        const r = await api("/api/settings/preview-output", {
+            method: "POST", body: JSON.stringify(payload),
+        });
+        if (seq !== _previewSeq) return;
+        const d = r.data || {};
+        const lines = d.lines || [];
+        box.innerHTML = "";
+        const caption = document.createElement("div");
+        caption.className = "text-muted preview-caption";
+        caption.textContent = "落盘路径预览（示例，按真实保存规则生成）：";
+        box.appendChild(caption);
+        lines.forEach(line => {
+            const lineEl = document.createElement("div");
+            lineEl.className = "font-monospace preview-path-line";
+            lineEl.textContent = line;
+            box.appendChild(lineEl);
+        });
+        if (d.path_error || d.filename_error) {
+            const warn = document.createElement("div");
+            warn.className = "text-danger small mt-1";
+            warn.textContent = "模板当前不合法，保存会被拒绝：" + (d.path_error || d.filename_error);
+            box.appendChild(warn);
+        }
+    } catch (e) {
+        if (seq !== _previewSeq) return;
+        box.innerHTML = '<div class="text-danger small">预览生成失败：' + escapeHtml(e.message) + '</div>';
+    }
+}
+
+(function bindPathPreviewInputs() {
+    const form = document.getElementById("settings-form");
+    const targets = [
+        document.getElementById("path-template-custom"),
+        document.getElementById("filename-template-custom"),
+        form ? form.elements["output_dir"] : null,
+        form ? form.elements["filename_include_album"] : null,
+    ];
+    targets.forEach(function(el) {
+        if (!el) return;
+        el.addEventListener("input", updatePathPreview);
+        el.addEventListener("change", updatePathPreview);
+    });
+})();
+document.getElementById("path-template-preset").addEventListener("change", updatePathPreview);
+document.getElementById("filename-template-preset").addEventListener("change", toggleFilenameTemplateInput);
+document.getElementById("filename-template-custom").addEventListener("input", function() {
+    updateFilenameTemplateHints();
+    updatePathPreview();
+});
 
 // 自定义URL切换
 function toggleCustomUrl() {

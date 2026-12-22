@@ -62,6 +62,8 @@ FAV_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 ACCOUNT_PLATFORMS = PLATFORMS + [APPLE_PLATFORM]
 # Apple 歌单合成主键起点（正整数、小于 2^53，避开三平台现有数字 id 区间）
 APPLE_PLAYLIST_ID_BASE = 8_000_000_000_000
+# 导入批次虚拟歌单的合成主键起点（与真实平台歌单、Apple 合成主键均不重叠）
+IMPORT_PLAYLIST_ID_BASE = 9_000_000_000_000
 
 
 def vip_text_for(platform: str, vip_type: int) -> str:
@@ -420,12 +422,20 @@ class DownloadTask(_Model):
         # 随任务行落库，跨进程重启保留；刻意不做多级数值，避免前端与排序
         # 语义复杂化。必须在 _INT_FIELDS 内声明，否则以字符串读回，排序失效。
         ("priority", 0),
+        # 升级重下（已有 320K、本次要无损）成功后要删除的旧文件信息：
+        # replace_old_path 非空表示本次任务为替换旧文件的升级任务；旧文件
+        # 校验通过后才删，校验不过只提示不删（见 task_manager 收尾逻辑）
+        ("replace_old_path", ""),
+        ("replace_old_size", 0),
+        # 升级替换成功后是否删除旧文件（0=保留旧文件，仅强制不降档重下）
+        ("replace_delete_old", 1),
         ("created_at", datetime.now),
         ("updated_at", datetime.now),
     )
     _DT_FIELDS = ("created_at", "updated_at")
     _BOOL_FIELDS = ()
-    _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee", "priority")
+    _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee", "priority",
+                   "replace_old_size", "replace_delete_old")
 
     def to_dict(self) -> dict:
         return {
@@ -581,10 +591,22 @@ DEFAULT_SETTINGS = {
     # 下载分类路径模板：用 / 分隔多级目录，支持 {artist}/{artists}/{album}/
     # {title}/{year}/{platform}/{quality}/{playlist}；默认 {artist} 与现状等价
     "path_template": "{artist}",
+    # 下载文件名模板：空串=沿用旧规则（歌手 - 歌名 [专辑].ext）；非空时按模板
+    # 生成，可用 {artist}/{artists}/{title}/{album}/{year}/{platform}，
+    # filename_include_album 不再生效
+    "filename_template": "",
     # 文件名包含专辑名（歌手 - 歌名 [专辑].ext）：同歌手同名不同版本可共存
     "filename_include_album": "true",
-    # 同名文件已存在时覆盖重新下载（关闭时跳过下载并按成功处理）
+    # 同名文件已存在时覆盖重新下载（旧开关：true 等价于 existing_file_policy=overwrite）
     "overwrite_existing": "false",
+    # 目标路径已有同名文件时的处理策略：
+    #   smart     = 同一首歌跳过下载并登记为已下载（音质更低则覆盖重下），
+    #               不同歌曲或无法确认归属则停下提示
+    #   overwrite = 一律覆盖重下
+    #   stop      = 一律停下提示，等待人工处理
+    "existing_file_policy": "smart",
+    # 升级重下（已有 320K、本次要无损）成功后删除旧文件（校验路径与大小通过才删）
+    "delete_old_on_upgrade": "true",
     # 音质档位按平台独立设置（空串=未单独设置，读取时回退旧全局 level 兼容迁移）
     # 档位值沿用网易云语义：standard/exhigh/lossless/hires 为三平台公共档；
     # QQ 独有 jymaster(臻品母带)/ogg640；网易云独有 jymaster/jyeffect/dolby/
@@ -690,7 +712,8 @@ _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
 _TASK_COLS = ("pk", "platform", "song_id", "song_name", "artists", "playlist_id",
               "playlist_name", "status", "progress", "error_msg", "account_id",
-              "fee", "priority", "created_at", "updated_at")
+    "fee", "priority", "replace_old_path", "replace_old_size", "replace_delete_old",
+    "created_at", "updated_at")
 _USER_COLS = ("id", "username", "password_hash", "is_admin", "enabled",
               "created_at", "last_login_at", "must_change_password", "fnos_uid")
 
@@ -832,10 +855,14 @@ def get_playlist_by_platform(pid: int, platform: str) -> Playlist | None:
 
 
 def list_playlists(only_enabled: bool = False) -> list[Playlist]:
-    """歌单列表：默认按 created_at 升序（enabled 过滤时同样按 created_at）"""
+    """歌单列表：默认按 created_at 升序（enabled 过滤时同样按 created_at）
+
+    only_enabled=True 用于自动同步：始终排除 type='import' 的导入批次虚拟歌单
+    （它没有上游歌单 ID，误启用后每次同步都会对合成 ID 发起请求并报错）。
+    """
     sql = f'SELECT {_select_list(_PLAYLIST_COLS)} FROM playlists'
     if only_enabled:
-        sql += " WHERE enabled = 1"
+        sql += " WHERE enabled = 1 AND COALESCE(type, '') != 'import'"
     sql += " ORDER BY created_at"
     with db_conn() as conn:
         rows = conn.execute(sql).fetchall()
@@ -884,6 +911,22 @@ def allocate_apple_playlist_id(conn: sqlite3.Connection) -> int:
     return nid
 
 
+def allocate_import_playlist_id(conn: sqlite3.Connection) -> int:
+    """分配导入批次虚拟歌单的主键（>= IMPORT_PLAYLIST_ID_BASE，基线 + 冲突循环）
+
+    与 allocate_apple_playlist_id 同款：在事务内取基线以上最大值 +1，再逐号
+    探测冲突；不依赖「MAX(id)+1」抢占真实平台歌单号段，并发建批次也不会撞主键。
+    """
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), ?) FROM playlists WHERE id >= ?",
+        (IMPORT_PLAYLIST_ID_BASE - 1, IMPORT_PLAYLIST_ID_BASE),
+    ).fetchone()
+    nid = _to_int(row[0], IMPORT_PLAYLIST_ID_BASE - 1) + 1
+    while conn.execute("SELECT 1 FROM playlists WHERE id = ?", (nid,)).fetchone():
+        nid += 1
+    return nid
+
+
 def delete_playlist(conn: sqlite3.Connection, pid: int) -> int:
     return conn.execute("DELETE FROM playlists WHERE id = ?", (pid,)).rowcount
 
@@ -891,7 +934,7 @@ def delete_playlist(conn: sqlite3.Connection, pid: int) -> int:
 def count_playlists(only_enabled: bool = False) -> int:
     sql = "SELECT COUNT(*) FROM playlists"
     if only_enabled:
-        sql += " WHERE enabled = 1"
+        sql += " WHERE enabled = 1 AND COALESCE(type, '') != 'import'"
     with db_conn() as conn:
         return _to_int(conn.execute(sql).fetchone()[0], 0)
 
@@ -1004,6 +1047,17 @@ def get_success_song(sid: str, platform: str) -> Song | None:
             f'SELECT {_select_list(_SONG_COLS)} FROM songs '
             "WHERE id = ? AND platform = ? AND status = 'success'",
             (str(sid), platform),
+        ).fetchone()
+    return _row_to(Song, row) if row else None
+
+
+def get_song_by_path(file_path: str) -> Song | None:
+    """按保存路径取成功记录（同名文件归属判定用；路径比较由调用方归一）。"""
+    with db_conn() as conn:
+        row = conn.execute(
+            f'SELECT {_select_list(_SONG_COLS)} FROM songs '
+            "WHERE file_path = ? AND status = 'success' LIMIT 1",
+            (str(file_path),),
         ).fetchone()
     return _row_to(Song, row) if row else None
 
@@ -1907,6 +1961,9 @@ CREATE TABLE IF NOT EXISTS download_tasks (
     account_id INTEGER,
     fee INTEGER,
     priority INTEGER DEFAULT 0,
+    replace_old_path VARCHAR(500) DEFAULT '',
+    replace_old_size INTEGER DEFAULT 0,
+    replace_delete_old INTEGER DEFAULT 1,
     created_at DATETIME,
     updated_at DATETIME,
     PRIMARY KEY (pk)
@@ -1929,6 +1986,48 @@ CREATE TABLE IF NOT EXISTS apple_jobs (
     created_at DATETIME,
     updated_at DATETIME,
     PRIMARY KEY (task_pk)
+)
+"""
+
+_DDL_IMPORT_BATCHES = """
+CREATE TABLE IF NOT EXISTS import_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name VARCHAR(200) NOT NULL,
+    source_type VARCHAR(20) NOT NULL DEFAULT 'file',
+    source_ref VARCHAR(500) DEFAULT '',
+    platform VARCHAR(20) NOT NULL DEFAULT 'qq',
+    playlist_id INTEGER,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    total INTEGER DEFAULT 0,
+    matched_count INTEGER DEFAULT 0,
+    confirm_count INTEGER DEFAULT 0,
+    notfound_count INTEGER DEFAULT 0,
+    enqueued_count INTEGER DEFAULT 0,
+    error_msg TEXT DEFAULT '',
+    created_at DATETIME,
+    updated_at DATETIME
+)
+"""
+
+_DDL_IMPORT_ITEMS = """
+CREATE TABLE IF NOT EXISTS import_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL,
+    seq INTEGER DEFAULT 0,
+    title VARCHAR(300) NOT NULL DEFAULT '',
+    artist VARCHAR(300) DEFAULT '',
+    album VARCHAR(300) DEFAULT '',
+    duration INTEGER DEFAULT 0,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    score INTEGER DEFAULT 0,
+    reason VARCHAR(500) DEFAULT '',
+    selected_json TEXT DEFAULT '',
+    candidates_json TEXT DEFAULT '[]',
+    task_pk INTEGER,
+    error_msg VARCHAR(300) DEFAULT '',
+    prev_status VARCHAR(20) DEFAULT '',
+    created_at DATETIME,
+    updated_at DATETIME
 )
 """
 
@@ -1959,6 +2058,8 @@ CREATE TABLE IF NOT EXISTS users (
 
 _DDL_TABLE_ORDER = (
     ("playlists", _DDL_PLAYLISTS),
+    ("import_batches", _DDL_IMPORT_BATCHES),
+    ("import_items", _DDL_IMPORT_ITEMS),
     ("accounts", _DDL_ACCOUNTS),
     ("songs", _DDL_SONGS),
     ("download_tasks", _DDL_DOWNLOAD_TASKS),
@@ -2064,6 +2165,9 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
                 account_id INTEGER,
                 fee INTEGER,
                 priority INTEGER DEFAULT 0,
+                replace_old_path VARCHAR(500) DEFAULT '',
+                replace_old_size INTEGER DEFAULT 0,
+                replace_delete_old INTEGER DEFAULT 1,
                 created_at DATETIME,
                 updated_at DATETIME,
                 PRIMARY KEY (pk)
@@ -2073,10 +2177,14 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
             INSERT INTO download_tasks_new
                 (pk, platform, song_id, song_name, artists, playlist_id,
                  playlist_name, status, progress, error_msg, account_id, fee,
-                 priority, created_at, updated_at)
+                 priority, replace_old_path, replace_old_size, replace_delete_old,
+                 created_at, updated_at)
             SELECT pk, platform, CAST(song_id AS TEXT), song_name, artists,
                    playlist_id, playlist_name, status, progress, error_msg,
-                   account_id, fee, COALESCE(priority, 0), created_at, updated_at
+                   account_id, fee, COALESCE(priority, 0),
+                   COALESCE(replace_old_path, ''), COALESCE(replace_old_size, 0),
+                   COALESCE(replace_delete_old, 1),
+                   created_at, updated_at
             FROM download_tasks
         """)
         conn.execute("DROP TABLE download_tasks")
@@ -2173,11 +2281,20 @@ def init_db(app, db_path: str = "downloads.db") -> None:
         # 否则存量库（song_id 为 INTEGER）升级时该列会被表重建丢弃
         if _table_exists(conn, "download_tasks") and "priority" not in _column_names(conn, "download_tasks"):
             conn.execute("ALTER TABLE download_tasks ADD COLUMN priority INTEGER DEFAULT 0")
+        if _table_exists(conn, "download_tasks") and "replace_old_path" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_old_path VARCHAR(500) DEFAULT ''")
+        if _table_exists(conn, "download_tasks") and "replace_old_size" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_old_size INTEGER DEFAULT 0")
+        if _table_exists(conn, "download_tasks") and "replace_delete_old" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_delete_old INTEGER DEFAULT 1")
         # Apple 账号同步键与区域（0.10.0）：三平台账号为空
         if _table_exists(conn, "accounts") and "external_id" not in _column_names(conn, "accounts"):
             conn.execute("ALTER TABLE accounts ADD COLUMN external_id TEXT")
         if _table_exists(conn, "accounts") and "region" not in _column_names(conn, "accounts"):
             conn.execute("ALTER TABLE accounts ADD COLUMN region TEXT")
+        # 导入条目跳过前状态（0.11.4）：用于「跳过 → 恢复」回到跳过前的匹配状态
+        if _table_exists(conn, "import_items") and "prev_status" not in _column_names(conn, "import_items"):
+            conn.execute("ALTER TABLE import_items ADD COLUMN prev_status VARCHAR(20) DEFAULT ''")
 
     # 3) songs.id / download_tasks.song_id Integer → VARCHAR(64)
     #    （QQ songmid 字符串化，须在补列迁移之后执行）
