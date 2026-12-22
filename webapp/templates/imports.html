@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}导入批次 - Deen音乐下载器{% endblock %}
+{% block content %}
+<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+    <h4 class="mb-0"><i class="bi bi-clock-history"></i> 历史导入批次</h4>
+    <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('views.playlists') }}">
+        <i class="bi bi-list-music"></i> 返回歌单管理
+    </a>
+</div>
+<div class="card">
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead>
+                    <tr>
+                        <th width="60">批次</th>
+                        <th>名称</th>
+                        <th width="90">平台</th>
+                        <th width="90">状态</th>
+                        <th width="70">总数</th>
+                        <th width="80">已匹配</th>
+                        <th width="80">待确认</th>
+                        <th width="80">未找到</th>
+                        <th width="80">已入队</th>
+                        <th width="150">创建时间</th>
+                        <th width="100">操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for b in batches %}
+                    <tr>
+                        <td>{{ b.id }}</td>
+                        <td>{{ b.name }}</td>
+                        <td>{{ platform_names.get(b.platform, b.platform) }}</td>
+                        <td>{{ b.status }}</td>
+                        <td>{{ b.total }}</td>
+                        <td>{{ b.matched_count }}</td>
+                        <td>{{ b.confirm_count }}</td>
+                        <td>{{ b.notfound_count }}</td>
+                        <td>{{ b.enqueued_count }}</td>
+                        <td>{{ b.created_at[:19] if b.created_at else '' }}</td>
+                        <td>
+                            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('views.import_detail', batch_id=b.id) }}">查看</a>
+                        </td>
+                    </tr>
+                    {% else %}
+                    <tr><td colspan="11" class="text-center text-muted">暂无导入批次</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}

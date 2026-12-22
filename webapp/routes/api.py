@@ -16,6 +16,13 @@
 - DELETE /api/songs/<pk>          删除记录（?delete_file=1 删文件并级联删除所有关联记录）
 - POST   /api/songs/batch-delete  批量删除选中的下载历史记录
 - POST   /api/songs/redownload    批量重新下载选中的下载历史记录
+- POST   /api/import/batches    创建导入批次（文件上传 / 粘贴文本 / 跨平台歌单链接）
+- GET    /api/import/batches    导入批次列表
+- GET    /api/import/batches/<id> 批次详情（含条目、候选与选中结果）
+- POST   /api/import/batches/<id>/pause|resume|enqueue  暂停/继续匹配、将已确认条目入队
+- POST   /api/import/items/<id>/select|research  人工选候选/跳过、换平台重搜
+- GET    /api/import/batches/<id>/summary|export  下载结果汇总与 CSV 导出
+- GET    /api/import/templates/<fmt>  下载清单模板（csv / m3u8 / txt）
 - GET    /api/accounts/<aid>/playlists 获取指定账号的全部歌单（四平台，本地分页）
 - GET    /api/discover/album-songs 获取专辑内歌曲列表（展示用；Apple 支持 kind=album|playlist）
 - GET    /api/apple/status         Apple Music（AMDL）服务状态（所有登录用户只读）
@@ -4123,3 +4130,248 @@ def unbind_user_fnos(uid: int):
     logger.info("解除飞牛绑定: 用户 %s 原 UID %s (操作人: %s)",
                 user.username, old_uid, me.username if me else "unknown")
     return jsonify({"code": 0, "msg": "已解除飞牛账号绑定", "data": user.to_dict()})
+
+
+# ======================================================================
+# 导入歌单（清单文件 / 跨平台歌单链接 → 匹配确认 → 入队）
+# ======================================================================
+_IMPORT_PLATFORMS = ("netease", "qq", "kugou")
+
+
+def _get_import_manager():
+    return current_app.config.get("IMPORT_MANAGER")
+
+
+@api_bp.route("/import/templates/<fmt>")
+def download_import_template(fmt: str):
+    """下载清单模板（csv / m3u8 / txt）；CSV 带 BOM 方便 Excel 直接打开。"""
+    from urllib.parse import quote
+    from core.import_list import TEMPLATES
+    key = str(fmt or "").lower()
+    item = TEMPLATES.get(key)
+    if not item:
+        return jsonify({"code": 1, "msg": "不支持的模板格式（可选 csv / m3u8 / txt）"}), 404
+    filename, content, mime = item
+    data = ("\ufeff" + content) if key == "csv" else content
+    resp = Response(data.encode("utf-8"), content_type=mime)
+    resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
+    return resp
+
+
+@api_bp.route("/import/batches", methods=["POST"])
+def create_import_batch():
+    """创建导入批次：支持文件上传（multipart）、粘贴文本（JSON）与歌单链接（JSON）。
+
+    multipart 字段：file、platform、name
+    JSON：{source_type: text|link, platform, content|link, format?, name?}
+    """
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    from core import import_list
+
+    upload = request.files.get("file")
+    if upload is not None:
+        raw = upload.read()
+        filename = upload.filename or ""
+        rows = import_list.parse_file(filename, raw)
+        platform = (request.form.get("platform") or "qq").strip().lower()
+        base_name = filename.rsplit(".", 1)[0] if "." in filename else filename
+        name = (request.form.get("name") or "").strip() or base_name or "清单导入"
+        source_type, source_ref = "file", filename
+    else:
+        data = _json_body()
+        platform = (data.get("platform") or "qq").strip().lower()
+        source_type = (data.get("source_type") or "text").strip().lower()
+        if source_type == "link":
+            link = (data.get("link") or "").strip()
+            if not link:
+                return jsonify({"code": 1, "msg": "请输入歌单链接"})
+            try:
+                info = im.fetch_link_playlist(link)
+            except ValueError as e:
+                return jsonify({"code": 1, "msg": str(e)})
+            except Exception as e:
+                logger.exception("导入歌单链接解析失败: %s", e)
+                return jsonify({"code": 1, "msg": f"获取歌单曲目失败: {e}"})
+            if info["source_platform"] == platform:
+                pname = PLATFORM_NAMES.get(platform, platform)
+                return jsonify({
+                    "code": 0,
+                    "data": {"same_platform": True, "source_platform": info["source_platform"],
+                             "name": info["name"], "link": link},
+                    "msg": f"来源与下载平台同为「{pname}」，建议直接用「添加歌单」页签同步，无需逐首匹配",
+                })
+            rows = info["rows"]
+            name = (data.get("name") or "").strip() or info["name"]
+            source_ref = link
+        else:
+            text = data.get("content") or ""
+            fmt = (data.get("format") or "auto").strip().lower()
+            rows = import_list.parse_text(text, fmt)
+            name = (data.get("name") or "").strip() or "粘贴清单导入"
+            source_type, source_ref = "text", ""
+
+    if platform not in _IMPORT_PLATFORMS:
+        return jsonify({"code": 1, "msg": "请选择下载平台（网易云 / QQ音乐 / 酷狗音乐）"}), 400
+    if not rows:
+        return jsonify({"code": 1, "msg": "未解析到有效歌曲：请检查格式（CSV 需有「歌名」列，M3U8 需有 #EXTINF 行）"})
+    try:
+        batch_id = im.create_batch(str(name)[:100], source_type, source_ref, platform, rows)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({
+        "code": 0,
+        "data": {"batch_id": batch_id, "total": len(rows)},
+        "msg": f"已导入 {len(rows)} 首，开始匹配（慢速串行，可离开页面）",
+    })
+
+
+@api_bp.route("/import/batches")
+def list_import_batches():
+    import import_store
+    batches = import_store.list_batches()
+    return jsonify({"code": 0, "data": batches})
+
+
+@api_bp.route("/import/batches/<int:batch_id>")
+def get_import_batch(batch_id: int):
+    import import_store
+    batch = import_store.get_batch(batch_id)
+    if not batch:
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    items = import_store.list_items(batch_id)
+    return jsonify({"code": 0, "data": {
+        "batch": batch,
+        "items": items,
+        "platform_name": PLATFORM_NAMES.get(batch.get("platform"), batch.get("platform")),
+    }})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/pause", methods=["POST"])
+def pause_import_batch(batch_id: int):
+    import import_store
+    im = _get_import_manager()
+    if not import_store.get_batch(batch_id):
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    im.pause_batch(batch_id)
+    return jsonify({"code": 0, "msg": "已暂停匹配，已匹配结果已保留"})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/resume", methods=["POST"])
+def resume_import_batch(batch_id: int):
+    import import_store
+    im = _get_import_manager()
+    if not import_store.get_batch(batch_id):
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    im.resume_batch(batch_id)
+    return jsonify({"code": 0, "msg": "已继续匹配（从断点续跑）"})
+
+
+@api_bp.route("/import/items/<int:item_id>/select", methods=["POST"])
+def select_import_item(item_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    try:
+        if data.get("skip"):
+            item = im.select_item(item_id, skip=True)
+        else:
+            if "index" not in data:
+                return jsonify({"code": 1, "msg": "缺少候选序号"})
+            item = im.select_item(item_id, index=_safe_int(data.get("index"), -1))
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({"code": 0, "msg": "已更新", "data": item})
+
+
+@api_bp.route("/import/items/<int:item_id>/research", methods=["POST"])
+def research_import_item(item_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    platform = (data.get("platform") or "").strip().lower()
+    try:
+        item = im.research_item(item_id, platform)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    except Exception as e:
+        logger.exception("换平台重搜失败: %s", e)
+        return jsonify({"code": 1, "msg": f"搜索失败: {e}"})
+    return jsonify({"code": 0, "msg": "已重新搜索", "data": item})
+
+
+@api_bp.route("/import/batches/<int:batch_id>/enqueue", methods=["POST"])
+def enqueue_import_batch(batch_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    item_ids = data.get("item_ids")
+    if item_ids is not None and not isinstance(item_ids, list):
+        return jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400
+    try:
+        result = im.enqueue_batch(batch_id, item_ids=item_ids)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    return jsonify({
+        "code": 0, "data": result,
+        "msg": f"已加入下载队列 {result['enqueued']} 首，跳过 {result['skipped']} 首（已下载 / 进行中）",
+    })
+
+
+@api_bp.route("/import/batches/<int:batch_id>/summary")
+def import_batch_summary(batch_id: int):
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    try:
+        return jsonify({"code": 0, "data": im.batch_summary(batch_id)})
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+
+
+@api_bp.route("/import/batches/<int:batch_id>/export")
+def export_import_batch(batch_id: int):
+    """导出 CSV：kind=unmatched（未找到/待确认）或 kind=summary（批次下载结果汇总）。"""
+    import csv as _csv
+    import io
+    import import_store
+    batch = import_store.get_batch(batch_id)
+    if not batch:
+        return jsonify({"code": 1, "msg": "批次不存在"}), 404
+    kind = (request.args.get("kind") or "unmatched").strip().lower()
+    buf = io.StringIO()
+    writer = _csv.writer(buf)
+    if kind == "summary":
+        im = _get_import_manager()
+        if im is None:
+            return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+        summary = im.batch_summary(batch_id)
+        writer.writerow(["歌名", "歌手", "匹配状态", "下载结果", "实际音质", "说明"])
+        label = {"lossless": "无损", "lossy": "未拿到无损", "failed": "下载失败",
+                 "pending": "下载中/排队", "skipped": "已跳过", "not_enqueued": "未加入下载"}
+        for it in summary["items"]:
+            writer.writerow([it["title"], it["artist"], it["match_status"],
+                             label.get(it["status"], it["status"]), it["quality"], it["error"]])
+        fname = f"导入批次{batch_id}-结果汇总.csv"
+    else:
+        writer.writerow(["歌名", "歌手", "专辑", "状态", "匹配度", "匹配到的歌曲", "说明"])
+        status_label = {"not_found": "未找到", "needs_confirm": "待确认", "skipped": "已跳过"}
+        for it in import_store.list_items(batch_id):
+            if it["status"] not in ("not_found", "needs_confirm", "skipped"):
+                continue
+            sel = it.get("selected") or {}
+            writer.writerow([it["title"], it["artist"], it["album"], status_label.get(it["status"], it["status"]),
+                             it["score"], sel.get("name", ""), it["reason"]])
+        fname = f"导入批次{batch_id}-未匹配清单.csv"
+    resp = Response("\ufeff" + buf.getvalue(), content_type="text/csv; charset=utf-8")
+    from urllib.parse import quote
+    resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(fname)}"
+    return resp

@@ -1936,6 +1936,47 @@ CREATE TABLE IF NOT EXISTS apple_jobs (
 )
 """
 
+_DDL_IMPORT_BATCHES = """
+CREATE TABLE IF NOT EXISTS import_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name VARCHAR(200) NOT NULL,
+    source_type VARCHAR(20) NOT NULL DEFAULT 'file',
+    source_ref VARCHAR(500) DEFAULT '',
+    platform VARCHAR(20) NOT NULL DEFAULT 'qq',
+    playlist_id INTEGER,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    total INTEGER DEFAULT 0,
+    matched_count INTEGER DEFAULT 0,
+    confirm_count INTEGER DEFAULT 0,
+    notfound_count INTEGER DEFAULT 0,
+    enqueued_count INTEGER DEFAULT 0,
+    error_msg TEXT DEFAULT '',
+    created_at DATETIME,
+    updated_at DATETIME
+)
+"""
+
+_DDL_IMPORT_ITEMS = """
+CREATE TABLE IF NOT EXISTS import_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL,
+    seq INTEGER DEFAULT 0,
+    title VARCHAR(300) NOT NULL DEFAULT '',
+    artist VARCHAR(300) DEFAULT '',
+    album VARCHAR(300) DEFAULT '',
+    duration INTEGER DEFAULT 0,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    score INTEGER DEFAULT 0,
+    reason VARCHAR(500) DEFAULT '',
+    selected_json TEXT DEFAULT '',
+    candidates_json TEXT DEFAULT '[]',
+    task_pk INTEGER,
+    error_msg VARCHAR(300) DEFAULT '',
+    created_at DATETIME,
+    updated_at DATETIME
+)
+"""
+
 _DDL_SETTING = """
 CREATE TABLE IF NOT EXISTS setting (
     "key" VARCHAR(100) NOT NULL,
@@ -1963,6 +2004,8 @@ CREATE TABLE IF NOT EXISTS users (
 
 _DDL_TABLE_ORDER = (
     ("playlists", _DDL_PLAYLISTS),
+    ("import_batches", _DDL_IMPORT_BATCHES),
+    ("import_items", _DDL_IMPORT_ITEMS),
     ("accounts", _DDL_ACCOUNTS),
     ("songs", _DDL_SONGS),
     ("download_tasks", _DDL_DOWNLOAD_TASKS),

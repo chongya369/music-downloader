@@ -25,12 +25,18 @@ async function api(url, options = {}) {
     const controller = new AbortController();
     const timeoutMs = options.timeout || 15000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const isForm = typeof FormData !== "undefined" && options.body instanceof FormData;
     try {
-        const resp = await fetch(fullUrl, {
-            headers: { "Content-Type": "application/json" },
-            ...options,
-            signal: controller.signal,
-        });
+        const fetchOpts = { ...options, signal: controller.signal };
+        if (isForm) {
+            // FormData 由浏览器自动带 boundary，不能手写 Content-Type
+            const h = new Headers(options.headers || {});
+            h.delete("Content-Type");
+            fetchOpts.headers = h;
+        } else {
+            fetchOpts.headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+        }
+        const resp = await fetch(fullUrl, fetchOpts);
         // 401 未登录：跳转登录页
         if (resp.status === 401) {
             window.location.href = base + "/login";

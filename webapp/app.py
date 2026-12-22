@@ -65,6 +65,7 @@ from core.providers.netease import bridge
 from core.providers.qq import bridge as qq_bridge
 from core.apple import bridge as apple_bridge
 from apple_manager import AppleManager
+from import_manager import ImportManager
 from routes.api import api_bp
 from announcement import CACHE_FILENAME, get_service as get_announcement_service
 from routes.views import views_bp
@@ -259,6 +260,10 @@ app.config["TASK_MANAGER"] = task_manager
 apple_manager = AppleManager()
 app.config["APPLE_MANAGER"] = apple_manager
 task_manager.set_apple_manager(apple_manager)
+
+# 导入歌单匹配管理：线程在首次创建批次时惰性启动（import 阶段不启线程）
+import_manager = ImportManager(task_manager=task_manager)
+app.config["IMPORT_MANAGER"] = import_manager
 
 # 弹窗公告服务（0.9.1）：缓存落数据目录；线程只在 main() 内 start()，
 # import 阶段不起线程、不读网络（测试友好）

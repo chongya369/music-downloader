@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}导入歌单 - Deen音乐下载器{% endblock %}
+{% block content %}
+<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+    <div>
+        <h4 class="mb-1">
+            <i class="bi bi-music-note-list"></i> 导入批次：{{ batch.name }}
+            <span class="badge bg-secondary align-middle">{{ platform_name }}</span>
+        </h4>
+        <div class="small text-muted">
+            共 {{ batch.total }} 首 · 匹配按歌名、歌手、专辑与版本标记打分，不会自动取第一条；待确认项请人工点选。
+        </div>
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('views.imports') }}">
+            <i class="bi bi-clock-history"></i> 历史导入批次
+        </a>
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('views.playlists') }}">
+            <i class="bi bi-list-music"></i> 返回歌单管理
+        </a>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
+            <span class="small text-muted">批次状态：</span>
+            <span class="badge bg-secondary" id="batch-status">加载中</span>
+            <span class="small text-muted ms-2" id="batch-counts"></span>
+            <span class="small text-danger ms-2" id="batch-error"></span>
+        </div>
+        <div class="progress mb-2" style="height: 8px;">
+            <div class="progress-bar" id="batch-progress" role="progressbar" style="width: 0%"></div>
+        </div>
+        <div class="d-flex align-items-center flex-wrap gap-2">
+            <button class="btn btn-sm btn-outline-warning" id="btn-pause-batch">
+                <i class="bi bi-pause-fill"></i> 暂停匹配
+            </button>
+            <button class="btn btn-sm btn-outline-success" id="btn-resume-batch">
+                <i class="bi bi-play-fill"></i> 继续匹配
+            </button>
+            <button class="btn btn-sm btn-primary" id="btn-enqueue">
+                <i class="bi bi-download"></i> 将已确认的歌曲加入下载队列
+            </button>
+            <a class="btn btn-sm btn-outline-secondary" id="btn-export-unmatched"
+               href="{{ url_for('api.export_import_batch', batch_id=batch.id, kind='unmatched') }}">
+                <i class="bi bi-file-earmark-arrow-down"></i> 导出未匹配清单
+            </a>
+            <a class="btn btn-sm btn-outline-secondary" id="btn-export-summary"
+               href="{{ url_for('api.export_import_batch', batch_id=batch.id, kind='summary') }}">
+                <i class="bi bi-clipboard-data"></i> 导出结果汇总
+            </a>
+            <button class="btn btn-sm btn-outline-info" id="btn-load-summary">
+                <i class="bi bi-arrow-repeat"></i> 刷新下载结果
+            </button>
+        </div>
+        <div class="small text-muted mt-2">
+            提示：匹配为慢速串行（每首间隔 1.5~3 秒），可离开页面或关闭浏览器，后台会继续；若某首没有无损源，请先在「设置 → 下载设置」关闭「目标音质不可用时自动降档」，避免悄悄落成 320K。
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3" id="summary-card" style="display:none;">
+    <div class="card-header"><i class="bi bi-clipboard-check"></i> 下载结果汇总</div>
+    <div class="card-body">
+        <div id="summary-counts" class="mb-2 small"></div>
+        <div id="summary-list" class="small"></div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead>
+                    <tr>
+                        <th width="50">#</th>
+                        <th style="min-width: 200px;">原清单</th>
+                        <th width="110">匹配度</th>
+                        <th style="min-width: 260px;">匹配到的歌曲</th>
+                        <th width="90">来源平台</th>
+                        <th width="90">状态</th>
+                        <th width="170">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="import-tbody">
+                    <tr><td colspan="7" class="text-center text-muted">加载中...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window._IMPORT_BATCH_ID = {{ batch.id }};
+window._IMPORT_PLATFORMS = {{ search_platforms | tojson | safe }};
+</script>
+<script src="{{ static_v('js/import.js') }}"></script>
+{% endblock %}
