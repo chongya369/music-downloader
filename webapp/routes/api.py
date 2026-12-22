@@ -1621,6 +1621,14 @@ def save_settings():
         if tpl_err:
             return jsonify({"code": 1, "msg": tpl_err}), 400
 
+    # 文件名模板校验：与路径模板同理，非法直接 400 拒绝且不落库任何字段
+    if "filename_template" in data:
+        from core.filename_template import validate as _validate_filename_template
+        fn_val = str(data.get("filename_template") or "").strip()
+        fn_err = _validate_filename_template(fn_val)
+        if fn_err:
+            return jsonify({"code": 1, "msg": fn_err}), 400
+
     port_changed = False
     warns = []
     for key, value in data.items():
@@ -1660,6 +1668,8 @@ def save_settings():
                 warns.append("apple_storefront 应为两位区域码，已重置为空")
             value = sf
         elif key == "path_template":
+            value = str(value or "").strip()
+        elif key == "filename_template":
             value = str(value or "").strip()
         if key == "web_port" and str(value) != Setting.get("web_port", ""):
             port_changed = True

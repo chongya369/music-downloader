@@ -47,6 +47,16 @@ async function loadSettings() {
             togglePathTemplateInput();
             updatePathPreview();
         }
+        // 文件名模板：空串表示沿用旧规则
+        const fnVal = s.filename_template || "";
+        const fnPreset = document.getElementById("filename-template-preset");
+        const fnCustom = document.getElementById("filename-template-custom");
+        if (fnPreset && fnCustom) {
+            const fnPresets = ["", "{title}-{artists}-{album}", "{title}-{artists}", "{artists}-{title}-{album}"];
+            fnPreset.value = fnPresets.includes(fnVal) ? fnVal : "__custom__";
+            fnCustom.value = fnVal;
+            toggleFilenameTemplateInput();
+        }
         form.apple_api_auto_start.checked = s.apple_api_auto_start !== "false";
         form.apple_api_port.value = s.apple_api_port || "45604";
         form.apple_storefront.value = s.apple_storefront || "";
@@ -109,6 +119,9 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         path_template: form.path_template_preset.value === "__custom__"
             ? form.path_template.value.trim()
             : form.path_template_preset.value,
+        filename_template: form.filename_template_preset.value === "__custom__"
+            ? form.filename_template.value.trim()
+            : form.filename_template_preset.value,
         apple_api_auto_start: form.apple_api_auto_start.checked ? "true" : "false",
         apple_api_port: form.apple_api_port.value.trim(),
         apple_storefront: form.apple_storefront.value.trim(),
@@ -197,12 +210,78 @@ function currentPathTemplateValue() {
     return preset.value;
 }
 
+function currentFilenameTemplateValue() {
+    const preset = document.getElementById("filename-template-preset");
+    const custom = document.getElementById("filename-template-custom");
+    if (!preset) return "";
+    if (preset.value === "__custom__") return (custom ? custom.value : "").trim();
+    return preset.value;
+}
+
+function escapeRegExp(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// 文件名模板预览：与后端 core/filename_template.py 同规则的简化实现，仅用于示例展示
+function previewFilename(template, ctx, ext) {
+    const tpl = String(template || "").trim();
+    if (!tpl) return "";
+    let work = tpl;
+    for (const pair of [["[", "]"], ["(", ")"], ["（", "）"], ["【", "】"]]) {
+        const left = pair[0], right = pair[1];
+        const re = new RegExp(escapeRegExp(left) + "([^" + escapeRegExp(left) + escapeRegExp(right) + "]*)" + escapeRegExp(right), "g");
+        work = work.replace(re, function(m, inner) {
+            const names = [...inner.matchAll(/\{([^{}]*)\}/g)].map(x => x[1]);
+            return names.length && names.some(n => !String(ctx[n] ?? "").trim()) ? "" : m;
+        });
+    }
+    let s = work.replace(/\{([^{}]*)\}/g, (_, n) => String(ctx[n] ?? ""));
+    s = s.replace(/\s+/g, " ").trim();
+    s = s.replace(/[\[\(（【]\s*[\]\)）】]/g, "");
+    s = s.replace(/(\s*)([-–—_|·,，、])(?:\s*[-–—_|·,，、])+(\s*)/g, (m, a, sep, b) => (a || "") + sep + (b || ""));
+    s = s.replace(/\s+/g, " ").trim();
+    s = s.replace(/^[\s\-–—_|·,，、]+|[\s\-–—_|·,，、]+$/g, "").trim();
+    if (!s) return "";
+    return s + "." + String(ext || "flac").replace(/^\./, "").toLowerCase();
+}
+
+function updateFilenameTemplateHints() {
+    const tpl = currentFilenameTemplateValue();
+    const form = document.getElementById("settings-form");
+    const warn = document.getElementById("filename-template-warning");
+    const includeAlbum = form ? form.elements["filename_include_album"] : null;
+    if (warn) warn.classList.toggle("d-none", !tpl || tpl.includes("{album}"));
+    if (includeAlbum) {
+        includeAlbum.disabled = !!tpl;
+        const check = includeAlbum.closest(".form-check");
+        const label = check ? check.querySelector("label") : null;
+        if (label) {
+            label.textContent = tpl
+                ? "文件名包含专辑（已使用文件名模板，此开关不生效）"
+                : "文件名包含专辑（歌手 - 歌名 [专辑].ext，区分同名不同版本）";
+        }
+    }
+}
+
+function toggleFilenameTemplateInput() {
+    const preset = document.getElementById("filename-template-preset");
+    const custom = document.getElementById("filename-template-custom");
+    if (!preset || !custom) return;
+    const isCustom = preset.value === "__custom__";
+    custom.classList.toggle("d-none", !isCustom);
+    custom.disabled = !isCustom;
+    if (!isCustom) custom.value = preset.value;
+    updateFilenameTemplateHints();
+    updatePathPreview();
+}
+
 function updatePathPreview() {
     const box = document.getElementById("path-template-preview");
     if (!box) return;
     const form = document.getElementById("settings-form");
     const base = (form && form.output_dir ? form.output_dir.value.trim() : "") || "downloads";
     const template = currentPathTemplateValue();
+    const fnTemplate = currentFilenameTemplateValue();
     const includeAlbum = !(form && form.filename_include_album && !form.filename_include_album.checked);
     box.textContent = "";
     const caption = document.createElement("div");
@@ -211,9 +290,12 @@ function updatePathPreview() {
     box.appendChild(caption);
     for (const sample of PATH_PREVIEW_SAMPLES) {
         const segs = previewPathSegments(template, sample);
-        let fname = `${sample.artists} - ${sample.title}`;
-        if (includeAlbum && sample.album) fname += ` [${sample.album}]`;
-        fname += ".flac";
+        let fname = previewFilename(fnTemplate, sample, "flac");
+        if (!fname) {
+            fname = `${sample.artists} - ${sample.title}`;
+            if (includeAlbum && sample.album) fname += ` [${sample.album}]`;
+            fname += ".flac";
+        }
         const line = document.createElement("div");
         line.className = "font-monospace";
         line.textContent = [base, ...segs, fname].join("/").replace(/\/+/g, "/");
@@ -225,6 +307,7 @@ function updatePathPreview() {
     const form = document.getElementById("settings-form");
     const targets = [
         document.getElementById("path-template-custom"),
+        document.getElementById("filename-template-custom"),
         form ? form.elements["output_dir"] : null,
         form ? form.elements["filename_include_album"] : null,
     ];
@@ -235,6 +318,11 @@ function updatePathPreview() {
     });
 })();
 document.getElementById("path-template-preset").addEventListener("change", updatePathPreview);
+document.getElementById("filename-template-preset").addEventListener("change", toggleFilenameTemplateInput);
+document.getElementById("filename-template-custom").addEventListener("input", function() {
+    updateFilenameTemplateHints();
+    updatePathPreview();
+});
 
 // 自定义URL切换
 function toggleCustomUrl() {

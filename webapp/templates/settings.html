@@ -243,6 +243,34 @@
                         </div>
                         <div class="mt-2 small" id="path-template-preview"></div>
                     </div>
+                    <div class="col-md-12">
+                        <label class="form-label">文件名模板</label>
+                        <div class="row g-2">
+                            <div class="col-md-4">
+                                <select class="form-select" id="filename-template-preset" name="filename_template_preset">
+                                    <option value="">沿用旧规则（歌手 - 歌名 [专辑]）</option>
+                                    <option value="{title}-{artists}-{album}">歌名-歌手-专辑（推荐）</option>
+                                    <option value="{title}-{artists}">歌名-歌手</option>
+                                    <option value="{artists}-{title}-{album}">歌手-歌名-专辑</option>
+                                    <option value="__custom__">自定义…</option>
+                                </select>
+                            </div>
+                            <div class="col-md-8">
+                                <input type="text" class="form-control d-none" id="filename-template-custom" name="filename_template" placeholder="{title}-{artists}-{album}">
+                            </div>
+                        </div>
+                        <div class="form-text">
+                            可用变量：<code>{artist}</code> 主歌手、<code>{artists}</code> 全部歌手、<code>{title}</code> 曲名、<code>{album}</code> 专辑名、<code>{year}</code> 发行年份、<code>{platform}</code> 平台；扩展名自动追加，模板里不要写。
+                            <br>变量为空时不会留下多余符号：括号组（如 <code>[{album}]</code>）整组去掉，连续连字符与首尾多余分隔符自动收掉。
+                            <br>非法字符自动替换为 <code>_</code>，Windows 保留名自动加前缀，结果超过 80 字符自动截断。
+                            <br>选「沿用旧规则」时按原规则命名，下方「文件名包含专辑」开关生效；选了模板后该开关不再生效。
+                            <br>仅影响后续新下载，不改已有文件名。Apple Music 无 <code>{year}</code> 数据，对应位置自动留空。
+                        </div>
+                        <div class="alert alert-warning py-1 px-2 small mt-2 d-none" id="filename-template-warning">
+                            当前模板未包含 <code>{album}</code>，同歌手同名的不同版本（录音室 / Live / 伴奏）可能重名，已存在的文件会被跳过。建议保留 <code>{album}</code>。
+                        </div>
+                        <div class="mt-2 small" id="filename-template-preview"></div>
+                    </div>
                     <div class="col-md-4">
                         <label class="form-label">网易云音质</label>
                         <!-- 选项按音质从高到低排列（纯展示秩序，不参与降级逻辑） -->

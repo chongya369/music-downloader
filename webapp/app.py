@@ -411,7 +411,8 @@ def main() -> None:
         apple_settings = {k: Setting.get(k, v) for k, v in
                           DEFAULT_SETTINGS.items()
                           if k.startswith("apple_") or k in
-                          ("output_dir", "overwrite_existing", "filename_include_album")}
+                          ("output_dir", "overwrite_existing", "filename_include_album",
+                           "path_template", "filename_template")}
     ncm_bridge = bridge.get_bridge(auto_start=auto_start, port=ncm_api_port)
     # atexit 注册必须写在 main() 内（此时单例已用真实 auto_start 创建）；
     # 若放模块顶层会在 import 时以默认 auto_start=True 先建单例，忽略用户配置

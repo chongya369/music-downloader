@@ -51,6 +51,10 @@ from core.path_template import (
     render as render_path_template,
     variables as path_template_vars,
 )
+from core.filename_template import (
+    render as render_filename_template,
+    variables as filename_template_vars,
+)
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
 from core.apple.playlist_adapter import ApplePlaylistAdapter
@@ -1958,6 +1962,20 @@ class TaskManager:
             return []
         primary = re.split(r"[/、]", artists)[0].strip() if artists.strip() else ""
         primary = sanitize_filename(primary) if primary else "群星"
+        # 文件名模板（非空时）：仅能重建 payload 里有的变量（artist/artists/title/platform），
+        # 含 album/year 等不可重建变量时跳过清理并告警，避免误删/漏删
+        try:
+            fn_template = Setting.get("filename_template", "") or ""
+        except Exception:
+            fn_template = ""
+        if fn_template.strip():
+            fn_non_rebuilt = filename_template_vars(fn_template) & {"album", "year"}
+            if fn_non_rebuilt:
+                logger.warning(
+                    "兜底清理跳过：文件名模板 %r 含无法重建的变量 %s（payload 仅含 artists/song_name/platform）",
+                    fn_template, ",".join(sorted(fn_non_rebuilt)),
+                )
+                return []
         segments = render_path_template(template, {
             "artist": primary,
             "artists": artists,
@@ -1967,7 +1985,12 @@ class TaskManager:
         folder = base.joinpath(*segments)
         if not folder.is_dir():
             return []
-        stem = f"{sanitize_filename(artists or '未知歌手')} - {sanitize_filename(song_name or '未知歌曲')}"
+        stem = render_filename_template(fn_template, {
+            "artist": primary,
+            "artists": artists,
+            "title": song_name,
+            "platform": platform,
+        }) or f"{sanitize_filename(artists or '未知歌手')} - {sanitize_filename(song_name or '未知歌曲')}"
         out: list[Path] = []
         try:
             for child in folder.iterdir():
@@ -2329,7 +2352,15 @@ class TaskManager:
         # include_album 由 _get_downloader 读取；worker 线程无 app context 时
         # Setting.get 走进程级兜底路径（models.get_db_path），可直接调用）
         downloader, include_album = self._get_downloader()
-        filename = build_filename(artists, sname, ext, album_name if include_album else "")
+        fn_template = Setting.get("filename_template", "") or ""
+        filename = render_filename_template(fn_template, {
+            "artist": primary_artist,
+            "artists": artists or "",
+            "title": sname or "",
+            "album": album_name or "",
+            "year": year or "",
+            "platform": account.platform or "",
+        }, ext) or build_filename(artists, sname, ext, album_name if include_album else "")
 
         last = {"pct": -1, "ts": 0.0}
 

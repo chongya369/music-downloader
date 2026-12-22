@@ -581,6 +581,10 @@ DEFAULT_SETTINGS = {
     # 下载分类路径模板：用 / 分隔多级目录，支持 {artist}/{artists}/{album}/
     # {title}/{year}/{platform}/{quality}/{playlist}；默认 {artist} 与现状等价
     "path_template": "{artist}",
+    # 下载文件名模板：空串=沿用旧规则（歌手 - 歌名 [专辑].ext）；非空时按模板
+    # 生成，可用 {artist}/{artists}/{title}/{album}/{year}/{platform}，
+    # filename_include_album 不再生效
+    "filename_template": "",
     # 文件名包含专辑名（歌手 - 歌名 [专辑].ext）：同歌手同名不同版本可共存
     "filename_include_album": "true",
     # 同名文件已存在时覆盖重新下载（关闭时跳过下载并按成功处理）
