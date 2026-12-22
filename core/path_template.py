@@ -5,6 +5,9 @@
 ``{title}`` 曲名、``{year}`` 发行年份、``{platform}`` 平台、
 ``{quality}`` 实际生效音质档、``{playlist}`` 来源歌单名。
 
+保留值 ``__flat__`` 表示平铺：所有歌曲直接落在下载根目录（渲染为空目录段
+列表），不建任何子目录。它不含花括号，与变量写法不冲突。
+
 渲染处理顺序为硬约束（不可调换）：
 1. 按 ``/`` 拆段；
 2. 逐段替换变量得到原始渲染值（此步不做任何清洗）；
@@ -26,6 +29,9 @@ logger = logging.getLogger(__name__)
 MAX_SEGMENTS = 6
 MAX_TEMPLATE_LEN = 120
 MAX_REL_PATH_LEN = 100
+
+# 平铺保留值：不建子目录，所有歌曲落在 output_dir 根下
+FLAT = "__flat__"
 
 TEMPLATE_VARS = (
     "artist", "artists", "album", "title",
@@ -53,6 +59,8 @@ def validate(template: str) -> str:
     tpl = template.strip()
     if not tpl:
         return "路径模板不能为空"
+    if tpl == FLAT:
+        return ""
     if len(tpl) > MAX_TEMPLATE_LEN:
         return f"路径模板过长（上限 {MAX_TEMPLATE_LEN} 字符）"
     if tpl.startswith("/") or tpl.startswith("\\"):
@@ -112,11 +120,13 @@ def render(template: str, ctx: dict | None = None) -> list[str]:
         ctx: 变量字典；``artist`` 必须由调用方保证非空（回退目标）
 
     Returns:
-        相对目录段列表；全部段被丢弃或渲染后总长超限时回退为
-        ``[sanitize_filename(ctx["artist"])]``。
+        相对目录段列表；平铺保留值返回空列表；全部段被丢弃或渲染后
+        总长超限时回退为 ``[sanitize_filename(ctx["artist"])]``。
     """
     ctx = ctx or {}
     tpl = str(template or "").strip()
+    if tpl == FLAT:
+        return []
     err = validate(tpl)
     if err:
         logger.warning("路径模板非法（%s），回退为 {artist}: %r", err, template)

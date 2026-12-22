@@ -224,6 +224,7 @@
                             <div class="col-md-4">
                                 <select class="form-select" id="path-template-preset" name="path_template_preset">
                                     <option value="{artist}">按歌手（默认）</option>
+                                    <option value="__flat__">平铺（全部放下载根目录）</option>
                                     <option value="{artist}/{album}">歌手 / 专辑</option>
                                     <option value="{platform}/{artist}">平台 / 歌手</option>
                                     <option value="{artist}/{year}">歌手 / 年份</option>
@@ -238,7 +239,9 @@
                             可用变量：<code>{artist}</code> 主歌手、<code>{artists}</code> 全部歌手、<code>{album}</code> 专辑名、<code>{title}</code> 曲名、<code>{year}</code> 发行年份、<code>{platform}</code> 平台、<code>{quality}</code> 实际音质档、<code>{playlist}</code> 来源歌单名；用 <code>/</code> 分隔多级目录（最多 6 级，模板最长 120 字符）。
                             <br>仅影响后续新下载文件，不迁移已有文件；修改模板后「历史重下」会落到新路径，旧文件保留。Apple Music 无 <code>{year}</code>/<code>{quality}</code> 数据（对应段自动跳过）。
                             <br>下载目录路径过长 + 多级模板在 Windows 下可能触发下载失败；渲染后相对路径超过 100 字符时自动回退为仅歌手目录。
+                            <br>选「平铺（全部放下载根目录）」时不建任何子目录，所有歌曲直接落在下载目录下；同名冲突由文件名模板（见下方）区分。
                         </div>
+                        <div class="mt-2 small" id="path-template-preview"></div>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">网易云音质</label>

@@ -41,10 +41,11 @@ async function loadSettings() {
         const tplPreset = document.getElementById("path-template-preset");
         const tplCustom = document.getElementById("path-template-custom");
         if (tplPreset && tplCustom) {
-            const presets = ["{artist}", "{artist}/{album}", "{platform}/{artist}", "{artist}/{year}"];
+            const presets = ["{artist}", "__flat__", "{artist}/{album}", "{platform}/{artist}", "{artist}/{year}"];
             tplPreset.value = presets.includes(tplVal) ? tplVal : "__custom__";
             tplCustom.value = tplVal;
             togglePathTemplateInput();
+            updatePathPreview();
         }
         form.apple_api_auto_start.checked = s.apple_api_auto_start !== "false";
         form.apple_api_port.value = s.apple_api_port || "45604";
@@ -166,6 +167,74 @@ function togglePathTemplateInput() {
 }
 
 document.getElementById("path-template-preset").addEventListener("change", togglePathTemplateInput);
+
+// 落盘路径实时预览：按当前分类路径模板与文件名规则，用两首示例歌曲
+// 展示最终保存位置（仅界面提示，不参与后端校验；与后端渲染规则保持一致）
+const PATH_PREVIEW_SAMPLES = [
+    { artist: "周杰伦", artists: "周杰伦", album: "叶惠美", title: "晴天", year: "2003", platform: "qq", quality: "lossless", playlist: "我喜欢的音乐" },
+    { artist: "陈奕迅", artists: "陈奕迅", album: "", title: "十年", year: "2003", platform: "netease", quality: "lossless", playlist: "我喜欢的音乐" },
+];
+
+function previewPathSegments(template, ctx) {
+    const tpl = String(template || "").trim();
+    if (tpl === "__flat__") return [];
+    const out = [];
+    for (const rawSeg of tpl.split("/")) {
+        const names = [...rawSeg.matchAll(/\{([^{}]*)\}/g)].map(m => m[1]);
+        if (names.some(n => !String(ctx[n] ?? "").trim())) continue;
+        const raw = rawSeg.replace(/\{([^{}]*)\}/g, (_, n) => String(ctx[n] ?? "")).trim();
+        if (!raw || raw === "." || raw === "..") continue;
+        out.push(raw);
+    }
+    return out.length ? out : [ctx.artist || "群星"];
+}
+
+function currentPathTemplateValue() {
+    const preset = document.getElementById("path-template-preset");
+    const custom = document.getElementById("path-template-custom");
+    if (!preset) return "{artist}";
+    if (preset.value === "__custom__") return (custom ? custom.value : "").trim() || "{artist}";
+    return preset.value;
+}
+
+function updatePathPreview() {
+    const box = document.getElementById("path-template-preview");
+    if (!box) return;
+    const form = document.getElementById("settings-form");
+    const base = (form && form.output_dir ? form.output_dir.value.trim() : "") || "downloads";
+    const template = currentPathTemplateValue();
+    const includeAlbum = !(form && form.filename_include_album && !form.filename_include_album.checked);
+    box.textContent = "";
+    const caption = document.createElement("div");
+    caption.className = "text-muted";
+    caption.textContent = "落盘路径预览（示例）：";
+    box.appendChild(caption);
+    for (const sample of PATH_PREVIEW_SAMPLES) {
+        const segs = previewPathSegments(template, sample);
+        let fname = `${sample.artists} - ${sample.title}`;
+        if (includeAlbum && sample.album) fname += ` [${sample.album}]`;
+        fname += ".flac";
+        const line = document.createElement("div");
+        line.className = "font-monospace";
+        line.textContent = [base, ...segs, fname].join("/").replace(/\/+/g, "/");
+        box.appendChild(line);
+    }
+}
+
+(function bindPathPreviewInputs() {
+    const form = document.getElementById("settings-form");
+    const targets = [
+        document.getElementById("path-template-custom"),
+        form ? form.elements["output_dir"] : null,
+        form ? form.elements["filename_include_album"] : null,
+    ];
+    targets.forEach(function(el) {
+        if (!el) return;
+        el.addEventListener("input", updatePathPreview);
+        el.addEventListener("change", updatePathPreview);
+    });
+})();
+document.getElementById("path-template-preset").addEventListener("change", updatePathPreview);
 
 // 自定义URL切换
 function toggleCustomUrl() {
