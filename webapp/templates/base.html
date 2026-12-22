@@ -47,6 +47,11 @@
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link {% if active_page == 'library' %}active{% endif %}" href="{{ url_for('views.library') }}">
+                            <i class="bi bi-collection-play"></i> 音频库
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link {% if active_page == 'settings' %}active{% endif %}" href="{{ url_for('views.settings') }}">
                             <i class="bi bi-gear"></i> 设置
                         </a>

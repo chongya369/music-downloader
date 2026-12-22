@@ -47,15 +47,28 @@ class DownloadOutcome(NamedTuple):
     """下载结果
 
     produced: True  = 本次调用真正写盘（传输完成后临时文件覆盖目标）
-              False = 命中"目标已存在且大小相符"提前返回，未做任何写入
+              False = 目标已存在同一首歌（或大小相符）提前返回，未做任何写入
 
     区分二者的原因：提前返回时 path 指向的是调用前就已存在于磁盘上的
     文件，并非本次任务的产物。调用方若要"删除任务时一并清理产物"，
     必须只在 produced=True 时删除，否则会误删用户既有文件。
+
+    status: downloaded = 本次正常下载；adopted = 目标已存在同一首歌，跳过
+            下载并沿用该文件（quality 为从文件探测到的音质档）
     """
 
     path: Path
     produced: bool
+    status: str = "downloaded"
+    quality: str = ""
+
+
+class FileConflictError(OSError):
+    """目标路径已有同名文件且判定为冲突（不同歌曲 / 无法确认归属 / 策略为停下）
+
+    继承 OSError 便于调用方统一按本地文件问题处理；任务层会单独识别它并给出
+    冲突说明，不切换账号重试。
+    """
 
 
 class SizeMismatchError(OSError):
@@ -283,6 +296,9 @@ class Downloader:
         expected_size: int | None = None,
         progress_callback=None,
         abort_check: AbortCheck | None = None,
+        identity: dict | None = None,
+        file_policy: str = "smart",
+        target_quality: str = "",
     ) -> DownloadOutcome | None:
         """下载文件到指定子目录，支持断点续传
 
@@ -308,12 +324,43 @@ class Downloader:
             target = self.target_path(sub_dir, filename)
 
             if target.exists() and not self.overwrite:
-                if expected_size and abs(target.stat().st_size - expected_size) > 1024:
-                    logger.warning("文件已存在但大小不符，重新下载: %s", target.name)
-                else:
-                    logger.info("跳过已存在: %s", target.relative_to(self.output_dir))
-                    # produced=False：该文件并非本次调用产出（可能早于本次任务存在）
-                    return DownloadOutcome(target, False)
+                action = "legacy"
+                check = None
+                if identity is not None:
+                    from core.audio_identity import classify_existing
+                    check = classify_existing(
+                        target,
+                        title=str(identity.get("title") or ""),
+                        artists=str(identity.get("artists") or ""),
+                        target_quality=target_quality,
+                        policy=file_policy or "smart",
+                        expected_size=expected_size,
+                    )
+                    action = check["action"]
+                if action == "adopt":
+                    logger.info("目标已存在同一首歌，跳过下载并沿用: %s（%s）",
+                                target.relative_to(self.output_dir), check["reason"])
+                    # produced=False：文件早于本次任务存在；quality 供上层登记实际音质
+                    return DownloadOutcome(target, False, "adopted",
+                                           str(check.get("quality") or ""))
+                if action == "conflict":
+                    msg = str(check.get("reason") or "同名文件冲突")
+                    logger.warning("同名文件冲突，未下载: %s（%s）",
+                                   target.relative_to(self.output_dir), msg)
+                    self.last_error = FileConflictError(msg)
+                    return None
+                if action == "overwrite":
+                    logger.info("覆盖已有同名文件重新下载: %s（%s）",
+                                target.relative_to(self.output_dir), check["reason"])
+                    # 不返回，继续走下载流程，完成后由 tmp.replace(target) 覆盖
+                elif action == "legacy":
+                    # 无曲目身份信息（非任务调用方）：保持旧行为——大小相符
+                    # 视为已存在跳过，大小不符才重新下载
+                    if expected_size and abs(target.stat().st_size - expected_size) > 1024:
+                        logger.warning("文件已存在但大小不符，重新下载: %s", target.name)
+                    else:
+                        logger.info("跳过已存在: %s", target.relative_to(self.output_dir))
+                        return DownloadOutcome(target, False)
 
             # 检查路径长度，防止临时文件路径溢出
             tmp = target.with_suffix(target.suffix + ".part")

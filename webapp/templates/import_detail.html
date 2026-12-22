@@ -53,6 +53,9 @@
             <button class="btn btn-sm btn-outline-info" id="btn-load-summary">
                 <i class="bi bi-arrow-repeat"></i> 刷新下载结果
             </button>
+            <button class="btn btn-sm btn-outline-danger" id="btn-delete-batch">
+                <i class="bi bi-trash"></i> 删除批次
+            </button>
         </div>
         <div class="small text-muted mt-2">
             提示：匹配为慢速串行（每首间隔 1.5~3 秒），可离开页面或关闭浏览器，后台会继续；若某首没有无损源，请先在「设置 → 下载设置」关闭「目标音质不可用时自动降档」，避免悄悄落成 320K。
@@ -90,11 +93,30 @@
         </div>
     </div>
 </div>
+<!-- 入队预检弹窗 -->
+<div class="modal fade" id="enqueue-preview-modal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-download"></i> 加入下载队列前确认</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" id="enqueue-preview-body">
+                <div class="text-muted">正在检查…</div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="btn-enqueue-confirm">确认加入队列</button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script>
 window._IMPORT_BATCH_ID = {{ batch.id }};
+window._IMPORT_BATCH_NAME = {{ batch.name | tojson }};
 window._IMPORT_PLATFORMS = {{ search_platforms | tojson | safe }};
 </script>
 <script src="{{ static_v('js/import.js') }}"></script>

@@ -336,7 +336,23 @@
                     <div class="col-md-6">
                         <div class="form-check">
                             <input type="checkbox" class="form-check-input" name="overwrite_existing" value="true">
-                            <label class="form-check-label">同名文件已存在时覆盖重新下载（默认跳过）</label>
+                            <label class="form-check-label">同名文件已存在时覆盖重新下载（旧开关；勾选后等同下方「一律覆盖重下」）</label>
+                        </div>
+                        <div class="form-check mt-2">
+                            <input type="checkbox" class="form-check-input" name="delete_old_on_upgrade" value="true">
+                            <label class="form-check-label">升级重下成功后删除旧文件（320K 换无损后清理旧 MP3；校验路径与大小一致才删）</label>
+                        </div>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">目标位置已有同名文件时</label>
+                        <select class="form-select" name="existing_file_policy">
+                            <option value="smart">智能判断（推荐）：同一首歌跳过并登记为已下载；音质更低则覆盖重下；不同歌曲停下提示</option>
+                            <option value="overwrite">一律覆盖重下</option>
+                            <option value="stop">一律停下提示，等待人工处理</option>
+                        </select>
+                        <div class="form-text">
+                            同一首歌按歌名、版本标记（现场版、伴奏等）与歌手判断；不同歌曲的同名文件绝不自动覆盖。
+                            跳过并登记为已下载时，会按文件实际音质写入下载历史，后续去重、历史整理都能识别它。
                         </div>
                     </div>
                     <div class="col-md-6">

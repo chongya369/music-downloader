@@ -68,6 +68,12 @@ async function loadPlaylists() {
         const data = await api("/api/playlists");
         const tbody = document.getElementById("playlist-tbody");
         const list = data.data;
+        // 导入批次对应的虚拟歌单：映射 playlist_id → 批次号，供「查看」入口使用
+        let batchByPlaylist = {};
+        try {
+            const ib = await api("/api/import/batches");
+            (ib.data || []).forEach(b => { if (b.playlist_id != null) batchByPlaylist[b.playlist_id] = b.id; });
+        } catch (_) { /* 导入批次接口异常不影响歌单列表 */ }
 
         // 重建「已添加」索引：必须放在空列表早退之前，否则清空歌单后
         // 发现页仍把旧条目显示成「已添加」（标记永远不会被清）
@@ -96,6 +102,27 @@ async function loadPlaylists() {
             const platformBadge = p.platform_name
                 ? `<span class="badge-platform badge ${p.platform === 'qq' ? 'bg-info' : (p.platform === 'apple' ? 'bg-danger' : 'bg-primary')}">${escapeHtml(p.platform_name)}</span> `
                 : "";
+            if (p.type === "import") {
+                // 导入批次是虚拟歌单：不能同步也没有下载数量，只提供「查看」与「删除批次」
+                const bid = batchByPlaylist[p.id];
+                const viewBtn = bid != null
+                    ? `<a class="btn btn-sm btn-outline-primary" href="${(window.APP_BASE || "")}/import/${bid}"><i class="bi bi-eye"></i> 查看</a>`
+                    : '<span class="small text-muted">批次记录不存在</span>';
+                const delBtn = bid != null
+                    ? `<button class="btn btn-sm btn-outline-danger btn-delete-batch" data-batch="${bid}" data-name="${escapeHtml(p.name)}"><i class="bi bi-trash"></i></button>`
+                    : "";
+                return `
+                <tr>
+                    <td><span class="small text-muted">—</span></td>
+                    <td>${platformBadge}${escapeHtml(p.name)}</td>
+                    <td><span class="badge bg-secondary">${typeText}</span></td>
+                    <td><span class="small text-muted">—</span></td>
+                    <td>${p.track_count || 0}</td>
+                    <td><small class="text-muted">${syncTime}</small></td>
+                    <td>${viewBtn} ${delBtn}</td>
+                </tr>
+            `;
+            }
             return `
                 <tr>
                     <td>
@@ -129,6 +156,20 @@ async function loadPlaylists() {
 }
 
 function bindPlaylistEvents() {
+    document.querySelectorAll(".btn-delete-batch").forEach(el => {
+        el.addEventListener("click", async function() {
+            const bid = this.dataset.batch;
+            const name = this.dataset.name || ("批次 " + bid);
+            if (!confirm(`删除导入批次「${name}」？\n批次条目与虚拟歌单会删除；已下载的歌曲和文件默认保留。`)) return;
+            const delFiles = confirm("是否同时删除该批次已下载的歌曲文件与下载记录？\n确定 = 同时删除文件；取消 = 仅删除批次记录，保留文件。");
+            try {
+                const r = await api(`/api/import/batches/${bid}?delete_files=${delFiles ? 1 : 0}`, { method: "DELETE" });
+                showToast(r.msg || "批次已删除", "已删除");
+                loadPlaylists();
+            } catch (e) { showToast(e.message, "删除失败"); }
+        });
+    });
+
     document.querySelectorAll(".toggle-enabled").forEach(el => {
         el.addEventListener("change", async function() {
             const id = this.dataset.id;

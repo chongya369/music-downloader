@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}音频库 - Deen音乐下载器{% endblock %}
+{% block content %}
+<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+    <div>
+        <h4 class="mb-1"><i class="bi bi-collection-play"></i> 音频库管理</h4>
+        <div class="small text-muted">
+            扫描下载目录里的音频文件，找出内容完全重复的拷贝与同一首歌的不同音质版本，可保留一份、合并或移入回收站。只读取下载记录里登记过的文件，不扫描其他目录；手动拷入的文件也会列出，但不会被自动处理。
+        </div>
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+        <button class="btn btn-sm btn-primary" id="btn-scan">
+            <i class="bi bi-search"></i> 扫描下载目录
+        </button>
+    </div>
+</div>
+
+<div class="card mb-3" id="scan-summary" style="display:none;">
+    <div class="card-body py-2 small" id="scan-summary-text"></div>
+</div>
+
+<ul class="nav nav-tabs mb-3" id="library-tabs" role="tablist">
+    <li class="nav-item" role="presentation">
+        <button class="nav-link active" id="tab-exact-btn" data-bs-toggle="tab" data-bs-target="#tab-exact" type="button" role="tab">
+            <i class="bi bi-files"></i> 内容完全重复 <span class="badge bg-secondary" id="cnt-exact">0</span>
+        </button>
+    </li>
+    <li class="nav-item" role="presentation">
+        <button class="nav-link" id="tab-version-btn" data-bs-toggle="tab" data-bs-target="#tab-version" type="button" role="tab">
+            <i class="bi bi-soundwave"></i> 同曲不同版本 <span class="badge bg-secondary" id="cnt-version">0</span>
+        </button>
+    </li>
+    <li class="nav-item" role="presentation">
+        <button class="nav-link" id="tab-trash-btn" data-bs-toggle="tab" data-bs-target="#tab-trash" type="button" role="tab">
+            <i class="bi bi-trash3"></i> 回收站 <span class="badge bg-secondary" id="cnt-trash">0</span>
+        </button>
+    </li>
+</ul>
+
+<div class="tab-content">
+    <div class="tab-pane fade show active" id="tab-exact" role="tabpanel">
+        <div class="small text-muted mb-2">同一份文件的多份拷贝（大小与内容完全相同）。建议每组只保留一份，其余移入回收站。</div>
+        <div id="exact-list"><div class="text-muted text-center py-4">点击右上角「扫描下载目录」开始</div></div>
+    </div>
+    <div class="tab-pane fade" id="tab-version" role="tabpanel">
+        <div class="small text-muted mb-2">同一首歌的不同文件（如 320K MP3 与无损 FLAC）。默认推荐保留音质最高的一份；现场版与录音室版不会归为一组。</div>
+        <div id="version-list"><div class="text-muted text-center py-4">尚未扫描</div></div>
+    </div>
+    <div class="tab-pane fade" id="tab-trash" role="tabpanel">
+        <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+            <div class="small text-muted">移入回收站的文件可以从这里还原；清空回收站将永久删除这些文件。</div>
+            <div class="d-flex gap-2">
+                <button class="btn btn-sm btn-outline-secondary" id="btn-trash-refresh">
+                    <i class="bi bi-arrow-repeat"></i> 刷新
+                </button>
+                <button class="btn btn-sm btn-outline-danger" id="btn-trash-empty">
+                    <i class="bi bi-x-octagon"></i> 清空回收站
+                </button>
+            </div>
+        </div>
+        <div id="trash-list"></div>
+    </div>
+</div>
+
+<div class="card mt-3" id="selection-bar" style="display:none;">
+    <div class="card-body py-2 d-flex align-items-center justify-content-between flex-wrap gap-2">
+        <div class="small">
+            已选 <strong id="selected-count">0</strong> 个文件，合计 <strong id="selected-size">0</strong>
+        </div>
+        <div class="d-flex gap-2 flex-wrap">
+            <button class="btn btn-sm btn-outline-secondary" id="btn-clear-selection">清空选择</button>
+            <button class="btn btn-sm btn-outline-warning" id="btn-quarantine">
+                <i class="bi bi-archive"></i> 移入回收站
+            </button>
+            <button class="btn btn-sm btn-outline-danger" id="btn-delete">
+                <i class="bi bi-trash"></i> 永久删除
+            </button>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ static_v('js/library.js') }}"></script>
+{% endblock %}

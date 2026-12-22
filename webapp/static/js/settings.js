@@ -91,6 +91,8 @@ async function loadSettings() {
         form.write_lyric.checked = s.write_lyric === "true";
         form.filename_include_album.checked = s.filename_include_album !== "false";
         form.overwrite_existing.checked = s.overwrite_existing === "true";
+        form.existing_file_policy.value = s.existing_file_policy || "smart";
+        form.delete_old_on_upgrade.checked = s.delete_old_on_upgrade !== "false";
         form.auto_sync_enabled.checked = s.auto_sync_enabled === "true";
     } catch (e) {
         showToast(e.message, "错误");
@@ -149,6 +151,8 @@ document.getElementById("settings-form").addEventListener("submit", async functi
         write_lyric: form.write_lyric.checked ? "true" : "false",
         filename_include_album: form.filename_include_album.checked ? "true" : "false",
         overwrite_existing: form.overwrite_existing.checked ? "true" : "false",
+        existing_file_policy: form.existing_file_policy.value,
+        delete_old_on_upgrade: form.delete_old_on_upgrade.checked ? "true" : "false",
         auto_sync_enabled: form.auto_sync_enabled.checked ? "true" : "false",
     };
 

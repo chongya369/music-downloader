@@ -1628,6 +1628,12 @@ def save_settings():
         if tpl_err:
             return jsonify({"code": 1, "msg": tpl_err}), 400
 
+    # 同名文件处理策略：只接受 smart / overwrite / stop
+    if "existing_file_policy" in data:
+        _pol = str(data.get("existing_file_policy") or "").strip().lower()
+        if _pol not in ("smart", "overwrite", "stop"):
+            return jsonify({"code": 1, "msg": "同名文件处理策略不合法（仅支持 smart / overwrite / stop）"}), 400
+
     # 文件名模板校验：与路径模板同理，非法直接 400 拒绝且不落库任何字段
     if "filename_template" in data:
         from core.filename_template import validate as _validate_filename_template
@@ -4307,6 +4313,23 @@ def research_import_item(item_id: int):
     return jsonify({"code": 0, "msg": "已重新搜索", "data": item})
 
 
+@api_bp.route("/import/batches/<int:batch_id>/enqueue/preview", methods=["POST"])
+def preview_import_enqueue(batch_id: int):
+    """入队预检（只读）：分可直接入队 / 库中已有 / 待确认升级 / 进行中 / 未确认。"""
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    data = _json_body()
+    item_ids = data.get("item_ids")
+    if item_ids is not None and not isinstance(item_ids, list):
+        return jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400
+    try:
+        result = im.enqueue_preview(batch_id, item_ids=item_ids)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    return jsonify({"code": 0, "data": result})
+
+
 @api_bp.route("/import/batches/<int:batch_id>/enqueue", methods=["POST"])
 def enqueue_import_batch(batch_id: int):
     im = _get_import_manager()
@@ -4316,14 +4339,39 @@ def enqueue_import_batch(batch_id: int):
     item_ids = data.get("item_ids")
     if item_ids is not None and not isinstance(item_ids, list):
         return jsonify({"code": 1, "msg": "item_ids 必须为数组"}), 400
+    upgrade = str(data.get("upgrade") or "later").lower()
+    delete_old = data.get("delete_old")
     try:
-        result = im.enqueue_batch(batch_id, item_ids=item_ids)
+        result = im.enqueue_batch(batch_id, item_ids=item_ids,
+                                  upgrade=upgrade, delete_old=delete_old)
     except ValueError as e:
         return jsonify({"code": 1, "msg": str(e)})
-    return jsonify({
-        "code": 0, "data": result,
-        "msg": f"已加入下载队列 {result['enqueued']} 首，跳过 {result['skipped']} 首（已下载 / 进行中）",
-    })
+    msg = f"已加入下载队列 {result['enqueued']} 首，跳过 {result['skipped']} 首（已下载 / 进行中 / 保留已有）"
+    if result.get("upgrade_pending"):
+        msg += f"，待确认升级 {result['upgrade_pending']} 首"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/import/batches/<int:batch_id>", methods=["DELETE"])
+def delete_import_batch(batch_id: int):
+    """删除导入批次（仅管理员）；?delete_files=1 时同时删除该批次已下载的歌曲文件与记录。"""
+    err = _require_admin()
+    if err:
+        return err
+    im = _get_import_manager()
+    if im is None:
+        return jsonify({"code": 1, "msg": "导入服务未初始化"}), 500
+    delete_files = request.args.get("delete_files") in ("1", "true", "True")
+    try:
+        result = im.delete_batch(batch_id, delete_files=delete_files)
+    except ValueError as e:
+        return jsonify({"code": 1, "msg": str(e)}), 404
+    msg = "批次已删除"
+    if delete_files:
+        msg += f"，同时删除 {result['files_deleted']} 个已下载文件"
+        if result.get("files_kept"):
+            msg += f"（{result['files_kept']} 个未删除：不在下载目录或文件已移动）"
+    return jsonify({"code": 0, "data": result, "msg": msg})
 
 
 @api_bp.route("/import/batches/<int:batch_id>/summary")
@@ -4426,3 +4474,140 @@ def history_organize_apply():
     if result.get("failed"):
         msg += "，中途失败已停止（详见结果列表）"
     return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+# ======================================================================
+# 音频库管理（扫描重复、隔离、合并、删除与回收站）
+# ======================================================================
+@api_bp.route("/library/scan", methods=["POST"])
+def library_scan():
+    """扫描下载目录，按内容重复与同曲不同版本分组（只读）。"""
+    try:
+        import library as lib
+        data = lib.scan()
+    except Exception as e:
+        logger.exception("音频库扫描失败: %s", e)
+        return jsonify({"code": 1, "msg": f"扫描失败: {e}"})
+    return jsonify({"code": 0, "data": data})
+
+
+@api_bp.route("/library/quarantine", methods=["POST"])
+def library_quarantine():
+    """把所选文件移入回收站（可恢复）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"code": 1, "msg": "未选择要隔离的文件"}), 400
+    keeper = data.get("keeper") or None
+    try:
+        import library as lib
+        result = lib.quarantine(paths, keeper=keeper)
+    except Exception as e:
+        logger.exception("隔离文件失败: %s", e)
+        return jsonify({"code": 1, "msg": f"隔离失败: {e}"})
+    msg = f"已移入回收站 {len(result['moved'])} 个文件"
+    if result.get("failed"):
+        msg += f"，{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/merge", methods=["POST"])
+def library_merge():
+    """合并同曲多份：保留 keep 指向的文件，remove 中的文件移入回收站，
+    原指向被移走文件的下载记录改指向保留文件；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    keep = str(data.get("keep") or "").strip()
+    remove = data.get("remove")
+    if not keep or not isinstance(remove, list) or not remove:
+        return jsonify({"code": 1, "msg": "缺少保留文件或待合并文件"}), 400
+    try:
+        import library as lib
+        result = lib.quarantine(remove, keeper=keep)
+    except Exception as e:
+        logger.exception("合并文件失败: %s", e)
+        return jsonify({"code": 1, "msg": f"合并失败: {e}"})
+    msg = f"已保留 1 个文件，其余 {len(result['moved'])} 个移入回收站"
+    if result.get("records_updated"):
+        msg += f"，{result['records_updated']} 条下载记录已改指向保留文件"
+    if result.get("failed"):
+        msg += f"；{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/delete", methods=["POST"])
+def library_delete():
+    """永久删除所选音频文件（不进回收站）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"code": 1, "msg": "未选择要删除的文件"}), 400
+    try:
+        import library as lib
+        result = lib.delete_permanent(paths)
+    except Exception as e:
+        logger.exception("永久删除失败: %s", e)
+        return jsonify({"code": 1, "msg": f"删除失败: {e}"})
+    msg = f"已永久删除 {len(result['deleted'])} 个文件"
+    if result.get("records_deleted"):
+        msg += f"，同时清理 {result['records_deleted']} 条失效记录"
+    if result.get("failed"):
+        msg += f"，{len(result['failed'])} 个未处理"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/trash")
+def library_trash():
+    """列出回收站中的文件。"""
+    try:
+        import library as lib
+        return jsonify({"code": 0, "data": lib.list_trash()})
+    except Exception as e:
+        logger.exception("读取回收站失败: %s", e)
+        return jsonify({"code": 1, "msg": f"读取回收站失败: {e}"})
+
+
+@api_bp.route("/library/trash/restore", methods=["POST"])
+def library_trash_restore():
+    """把回收站中的文件移回原路径（原位置已有文件则不覆盖）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = _json_body()
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"code": 1, "msg": "未选择要还原的文件"}), 400
+    try:
+        import library as lib
+        result = lib.restore(paths)
+    except Exception as e:
+        logger.exception("还原文件失败: %s", e)
+        return jsonify({"code": 1, "msg": f"还原失败: {e}"})
+    msg = f"已还原 {len(result['restored'])} 个文件"
+    if result.get("failed"):
+        msg += f"，{len(result['failed'])} 个未还原"
+    return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/library/trash/empty", methods=["POST"])
+def library_trash_empty():
+    """清空回收站（永久删除其中的文件）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    try:
+        import library as lib
+        result = lib.empty_trash()
+    except Exception as e:
+        logger.exception("清空回收站失败: %s", e)
+        return jsonify({"code": 1, "msg": f"清空失败: {e}"})
+    return jsonify({"code": 0, "data": result,
+                    "msg": f"回收站已清空，删除 {result['deleted']} 个文件"})

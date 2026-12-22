@@ -297,6 +297,14 @@ def history():
     return render_template("history.html", active_page="history", current_user=current_user())
 
 
+@views_bp.route("/library")
+@login_required()
+def library():
+    """音频库管理页（目录内重复筛选、合并、隔离与删除）"""
+    return render_template("library.html", active_page="library",
+                           current_user=current_user())
+
+
 @views_bp.route("/settings")
 @login_required()
 def settings():

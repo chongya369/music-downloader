@@ -420,12 +420,18 @@ class DownloadTask(_Model):
         # 随任务行落库，跨进程重启保留；刻意不做多级数值，避免前端与排序
         # 语义复杂化。必须在 _INT_FIELDS 内声明，否则以字符串读回，排序失效。
         ("priority", 0),
+        # 升级重下（已有 320K、本次要无损）成功后要删除的旧文件信息：
+        # replace_old_path 非空表示本次任务为替换旧文件的升级任务；旧文件
+        # 校验通过后才删，校验不过只提示不删（见 task_manager 收尾逻辑）
+        ("replace_old_path", ""),
+        ("replace_old_size", 0),
         ("created_at", datetime.now),
         ("updated_at", datetime.now),
     )
     _DT_FIELDS = ("created_at", "updated_at")
     _BOOL_FIELDS = ()
-    _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee", "priority")
+    _INT_FIELDS = ("pk", "playlist_id", "progress", "account_id", "fee", "priority",
+                   "replace_old_size")
 
     def to_dict(self) -> dict:
         return {
@@ -587,8 +593,16 @@ DEFAULT_SETTINGS = {
     "filename_template": "",
     # 文件名包含专辑名（歌手 - 歌名 [专辑].ext）：同歌手同名不同版本可共存
     "filename_include_album": "true",
-    # 同名文件已存在时覆盖重新下载（关闭时跳过下载并按成功处理）
+    # 同名文件已存在时覆盖重新下载（旧开关：true 等价于 existing_file_policy=overwrite）
     "overwrite_existing": "false",
+    # 目标路径已有同名文件时的处理策略：
+    #   smart     = 同一首歌跳过下载并登记为已下载（音质更低则覆盖重下），
+    #               不同歌曲或无法确认归属则停下提示
+    #   overwrite = 一律覆盖重下
+    #   stop      = 一律停下提示，等待人工处理
+    "existing_file_policy": "smart",
+    # 升级重下（已有 320K、本次要无损）成功后删除旧文件（校验路径与大小通过才删）
+    "delete_old_on_upgrade": "true",
     # 音质档位按平台独立设置（空串=未单独设置，读取时回退旧全局 level 兼容迁移）
     # 档位值沿用网易云语义：standard/exhigh/lossless/hires 为三平台公共档；
     # QQ 独有 jymaster(臻品母带)/ogg640；网易云独有 jymaster/jyeffect/dolby/
@@ -694,7 +708,8 @@ _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
 _TASK_COLS = ("pk", "platform", "song_id", "song_name", "artists", "playlist_id",
               "playlist_name", "status", "progress", "error_msg", "account_id",
-              "fee", "priority", "created_at", "updated_at")
+              "fee", "priority", "replace_old_path", "replace_old_size",
+              "created_at", "updated_at")
 _USER_COLS = ("id", "username", "password_hash", "is_admin", "enabled",
               "created_at", "last_login_at", "must_change_password", "fnos_uid")
 
@@ -1911,6 +1926,8 @@ CREATE TABLE IF NOT EXISTS download_tasks (
     account_id INTEGER,
     fee INTEGER,
     priority INTEGER DEFAULT 0,
+    replace_old_path VARCHAR(500) DEFAULT '',
+    replace_old_size INTEGER DEFAULT 0,
     created_at DATETIME,
     updated_at DATETIME,
     PRIMARY KEY (pk)
@@ -2111,6 +2128,8 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
                 account_id INTEGER,
                 fee INTEGER,
                 priority INTEGER DEFAULT 0,
+                replace_old_path VARCHAR(500) DEFAULT '',
+                replace_old_size INTEGER DEFAULT 0,
                 created_at DATETIME,
                 updated_at DATETIME,
                 PRIMARY KEY (pk)
@@ -2120,10 +2139,13 @@ def _migrate_song_ids_to_text(conn: sqlite3.Connection) -> None:
             INSERT INTO download_tasks_new
                 (pk, platform, song_id, song_name, artists, playlist_id,
                  playlist_name, status, progress, error_msg, account_id, fee,
-                 priority, created_at, updated_at)
+                 priority, replace_old_path, replace_old_size,
+                 created_at, updated_at)
             SELECT pk, platform, CAST(song_id AS TEXT), song_name, artists,
                    playlist_id, playlist_name, status, progress, error_msg,
-                   account_id, fee, COALESCE(priority, 0), created_at, updated_at
+                   account_id, fee, COALESCE(priority, 0),
+                   COALESCE(replace_old_path, ''), COALESCE(replace_old_size, 0),
+                   created_at, updated_at
             FROM download_tasks
         """)
         conn.execute("DROP TABLE download_tasks")
@@ -2220,6 +2242,10 @@ def init_db(app, db_path: str = "downloads.db") -> None:
         # 否则存量库（song_id 为 INTEGER）升级时该列会被表重建丢弃
         if _table_exists(conn, "download_tasks") and "priority" not in _column_names(conn, "download_tasks"):
             conn.execute("ALTER TABLE download_tasks ADD COLUMN priority INTEGER DEFAULT 0")
+        if _table_exists(conn, "download_tasks") and "replace_old_path" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_old_path VARCHAR(500) DEFAULT ''")
+        if _table_exists(conn, "download_tasks") and "replace_old_size" not in _column_names(conn, "download_tasks"):
+            conn.execute("ALTER TABLE download_tasks ADD COLUMN replace_old_size INTEGER DEFAULT 0")
         # Apple 账号同步键与区域（0.10.0）：三平台账号为空
         if _table_exists(conn, "accounts") and "external_id" not in _column_names(conn, "accounts"):
             conn.execute("ALTER TABLE accounts ADD COLUMN external_id TEXT")

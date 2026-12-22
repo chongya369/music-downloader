@@ -172,3 +172,18 @@ def recount_batch(batch_id: int) -> dict:
              counts.get("not_found", 0), counts.get("enqueued", 0), _now(), batch_id),
         )
     return counts
+
+
+def delete_batch(batch_id: int) -> bool:
+    """删除批次、其全部条目与对应的虚拟歌单（不动已下载歌曲记录与文件）。"""
+    with db_conn(write=True) as conn:
+        row = conn.execute("SELECT playlist_id FROM import_batches WHERE id = ?",
+                           (batch_id,)).fetchone()
+        if row is None:
+            return False
+        conn.execute("DELETE FROM import_items WHERE batch_id = ?", (batch_id,))
+        conn.execute("DELETE FROM import_batches WHERE id = ?", (batch_id,))
+        pid = row["playlist_id"]
+        if pid is not None:
+            conn.execute("DELETE FROM playlists WHERE id = ? AND type = 'import'", (pid,))
+    return True

@@ -11,10 +11,11 @@ import logging
 import random
 import threading
 import time
+from pathlib import Path
 
 import import_store as store
 import models
-from core import import_list
+from core import audio_identity, import_list
 from models import DownloadTask, db_conn
 
 logger = logging.getLogger(__name__)
@@ -291,18 +292,108 @@ class ImportManager:
     # ------------------------------------------------------------------
     # 入队与结果汇总
     # ------------------------------------------------------------------
-    def enqueue_batch(self, batch_id: int, item_ids: list[int] | None = None) -> dict:
+    # ------------------------------------------------------------------
+    # 入队预检、升级确认与批次删除
+    # ------------------------------------------------------------------
+    @staticmethod
+    def target_quality(platform: str) -> str:
+        """当前设置下该平台的目标音质档（与下载 worker 读取口径一致）。"""
+        return str(models.Setting.get(f"level_{platform}", "")
+                   or models.Setting.get("level", "exhigh") or "exhigh").strip().lower()
+
+    @staticmethod
+    def _delete_old_pref(delete_old) -> bool:
+        if delete_old is None:
+            return str(models.Setting.get("delete_old_on_upgrade", "true")).lower() == "true"
+        return bool(delete_old)
+
+    def enqueue_preview(self, batch_id: int, item_ids: list[int] | None = None) -> dict:
+        """入队预检（只读）：把所选条目分成可直接入队、库中已有、待确认升级、
+        进行中、未确认五组，不写库。"""
+        batch = store.get_batch(batch_id)
+        if not batch:
+            raise ValueError("批次不存在")
+        wanted = set(int(x) for x in item_ids) if item_ids is not None else None
+        groups: dict[str, list] = {
+            "ready": [], "existing": [], "upgrade": [], "active": [], "unconfirmed": [],
+        }
+        for item in store.list_items(batch_id):
+            if wanted is not None and int(item["id"]) not in wanted:
+                continue
+            sel = item.get("selected") or {}
+            sid = str(sel.get("id") or "")
+            if item.get("status") != "matched" or not sid:
+                if item.get("status") in ("pending", "needs_confirm", "matched", "not_found"):
+                    groups["unconfirmed"].append({
+                        "item_id": item["id"], "title": item["title"],
+                        "artist": item["artist"], "status": item["status"],
+                    })
+                continue
+            platform = str(sel.get("platform") or batch.get("platform") or "qq")
+            tq = self.target_quality(platform)
+            entry = {
+                "item_id": item["id"], "title": item["title"], "artist": item["artist"],
+                "song_id": sid, "platform": platform,
+                "song_name": str(sel.get("name") or item["title"] or ""),
+                "target_quality": tq,
+                "target_label": audio_identity.quality_label(tq),
+            }
+            existing = models.get_success_song(sid, platform)
+            if existing:
+                eq = str(existing.quality or "")
+                satisfied = (audio_identity.is_lossless(eq)
+                             or audio_identity.quality_rank(eq) >= audio_identity.quality_rank(tq))
+                if not satisfied and audio_identity.is_lossless(tq):
+                    groups["upgrade"].append({**entry,
+                        "existing_quality": eq,
+                        "existing_label": audio_identity.quality_label(eq),
+                        "existing_path": str(existing.file_path or ""),
+                        "existing_size": int(existing.file_size or 0),
+                    })
+                else:
+                    groups["existing"].append({**entry,
+                        "existing_quality": eq,
+                        "existing_label": audio_identity.quality_label(eq),
+                        "existing_path": str(existing.file_path or ""),
+                        "note": "库中已有同档或更高音质" if satisfied else "库中已有下载记录",
+                    })
+                continue
+            if models.find_active_task(sid, platform):
+                groups["active"].append({**entry, "note": "已有进行中任务"})
+                continue
+            groups["ready"].append(entry)
+        return {
+            "batch_id": batch_id,
+            "counts": {k: len(v) for k, v in groups.items()},
+            **groups,
+        }
+
+    def enqueue_batch(self, batch_id: int, item_ids: list[int] | None = None,
+                      upgrade: str = "later", delete_old=None) -> dict:
+        """把已确认条目加入下载队列。
+
+        upgrade 决定「库中已有非无损（如 320K）、本次目标无损」的条目怎么处理：
+          later（默认）= 先不入队，保留为待确认升级，由用户逐首/批量再决定；
+          replace     = 作为升级任务入队，成功后按校验规则处理旧文件；
+          keep        = 保留已有版本，条目标记为已跳过。
+        delete_old：升级替换成功后是否删除旧文件，缺省读设置 delete_old_on_upgrade。
+        """
         batch = store.get_batch(batch_id)
         if not batch:
             raise ValueError("批次不存在")
         playlist = models.get_playlist(int(batch["playlist_id"])) if batch.get("playlist_id") else None
         pl_name = playlist.name if playlist else f"导入：{batch['name']}"
         wanted = set(int(x) for x in item_ids) if item_ids is not None else None
+        upgrade = str(upgrade or "later").lower()
+        if upgrade not in ("later", "replace", "keep"):
+            upgrade = "later"
+        del_old = self._delete_old_pref(delete_old)
         tm = self._get_tm()
         from task_manager import _enqueue_lock
 
         enqueued = 0
         skipped = 0
+        upgrade_pending = 0
         for item in store.list_items(batch_id):
             if wanted is not None and int(item["id"]) not in wanted:
                 continue
@@ -313,14 +404,42 @@ class ImportManager:
             platform = str(sel.get("platform") or batch.get("platform") or "qq")
             if not sid:
                 continue
-            if models.get_success_song(sid, platform):
-                skipped += 1
-                store.update_item(item["id"], status="skipped", error_msg="已下载过，已跳过")
-                continue
+            replace_old = None
+            tq = self.target_quality(platform)
+            existing = models.get_success_song(sid, platform)
+            if existing:
+                eq = str(existing.quality or "")
+                satisfied = (audio_identity.is_lossless(eq)
+                             or audio_identity.quality_rank(eq) >= audio_identity.quality_rank(tq))
+                if not satisfied and audio_identity.is_lossless(tq):
+                    if upgrade == "replace":
+                        replace_old = existing
+                    elif upgrade == "keep":
+                        skipped += 1
+                        store.update_item(item["id"], status="skipped",
+                                          error_msg=f"保留已有版本（{audio_identity.quality_label(eq)}）")
+                        continue
+                    else:
+                        upgrade_pending += 1
+                        store.update_item(
+                            item["id"],
+                            error_msg=(f"待确认升级：库中已有{audio_identity.quality_label(eq)}，"
+                                       f"本次目标{audio_identity.quality_label(tq)}"))
+                        continue
+                else:
+                    skipped += 1
+                    store.update_item(item["id"], status="skipped",
+                                      error_msg=f"已下载过（库中已有{audio_identity.quality_label(eq)}），已跳过")
+                    continue
             if models.find_active_task(sid, platform):
                 skipped += 1
                 store.update_item(item["id"], status="skipped", error_msg="已有进行中任务，已跳过")
                 continue
+            replace_path = ""
+            replace_size = 0
+            if replace_old is not None and del_old:
+                replace_path = str(replace_old.file_path or "")
+                replace_size = int(replace_old.file_size or 0)
             task = DownloadTask(
                 platform=platform,
                 song_id=sid,
@@ -330,6 +449,8 @@ class ImportManager:
                 playlist_name=pl_name,
                 status="pending",
                 fee=int(sel.get("fee") or 0),
+                replace_old_path=replace_path,
+                replace_old_size=replace_size,
             )
             with _enqueue_lock:
                 with db_conn(write=True) as conn:
@@ -341,7 +462,57 @@ class ImportManager:
             store.update_item(item["id"], status="enqueued", task_pk=new_pk, error_msg="")
             enqueued += 1
         store.recount_batch(batch_id)
-        return {"enqueued": enqueued, "skipped": skipped}
+        return {"enqueued": enqueued, "skipped": skipped, "upgrade_pending": upgrade_pending}
+
+    def delete_batch(self, batch_id: int, delete_files: bool = False) -> dict:
+        """删除导入批次；delete_files=True 时同时删除该批次已下载的歌曲文件与记录。"""
+        batch = store.get_batch(batch_id)
+        if not batch:
+            raise ValueError("批次不存在")
+        files_deleted = 0
+        records_deleted = 0
+        files_kept = 0
+        if delete_files:
+            raw_out = str(models.Setting.get("output_dir", "downloads") or "downloads")
+            root = Path(__file__).resolve().parent.parent
+            out_dir = Path(raw_out)
+            if not out_dir.is_absolute():
+                out_dir = root / raw_out
+            try:
+                out_dir = out_dir.resolve()
+            except OSError:
+                pass
+            for it in store.list_items(batch_id):
+                pk = it.get("task_pk")
+                if not pk:
+                    continue
+                task = models.get_task(int(pk))
+                if not task or task.status != "done":
+                    continue
+                song = models.get_success_song(task.song_id, task.platform or batch.get("platform") or "qq")
+                if not song or not song.file_path:
+                    continue
+                try:
+                    fp = Path(song.file_path)
+                    fp_res = fp.resolve()
+                except (OSError, ValueError):
+                    files_kept += 1
+                    continue
+                if not fp_res.is_relative_to(out_dir) or not fp.is_file():
+                    files_kept += 1
+                    continue
+                try:
+                    fp.unlink()
+                except OSError:
+                    files_kept += 1
+                    continue
+                files_deleted += 1
+                with db_conn(write=True) as conn:
+                    models.delete_song(conn, song.id, song.platform)
+                records_deleted += 1
+        store.delete_batch(batch_id)
+        return {"files_deleted": files_deleted, "records_deleted": records_deleted,
+                "files_kept": files_kept}
 
     def batch_summary(self, batch_id: int) -> dict:
         batch = store.get_batch(batch_id)

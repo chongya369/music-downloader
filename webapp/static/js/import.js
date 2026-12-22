@@ -188,15 +188,98 @@
             load();
         } catch (e) { showToast(e.message, "操作失败"); }
     });
+    let PREVIEW = null;
+    const modalEl = document.getElementById("enqueue-preview-modal");
+
+    function previewList(items, formatter) {
+        return `<ul class="small mb-2">` + items.map(formatter).join("") + `</ul>`;
+    }
+
+    function renderPreview(data) {
+        PREVIEW = data;
+        const c = data.counts || {};
+        const parts = [];
+        parts.push(`<div class="mb-2 small">
+            <span class="badge bg-success me-1">可直接入队 ${c.ready || 0}</span>
+            <span class="badge bg-secondary me-1">库中已有跳过 ${c.existing || 0}</span>
+            <span class="badge bg-warning text-dark me-1">待确认升级 ${c.upgrade || 0}</span>
+            <span class="badge bg-info text-dark me-1">进行中跳过 ${c.active || 0}</span>
+            <span class="badge bg-light text-dark border">未确认不参与 ${c.unconfirmed || 0}</span>
+        </div>`);
+        if (data.existing && data.existing.length) {
+            parts.push(`<div class="mb-2"><strong>库中已有（自动跳过）</strong>` + previewList(data.existing, it =>
+                `<li>${escapeHtml(it.title)} - ${escapeHtml(it.artist || "")} <span class="text-muted">（已有：${escapeHtml(it.existing_label || "未知")}）</span></li>`) + `</div>`);
+        }
+        if (data.active && data.active.length) {
+            parts.push(`<div class="mb-2"><strong>已有进行中任务（自动跳过）</strong>` + previewList(data.active, it =>
+                `<li>${escapeHtml(it.title)} - ${escapeHtml(it.artist || "")}</li>`) + `</div>`);
+        }
+        if (data.upgrade && data.upgrade.length) {
+            parts.push(`<div class="mb-2"><strong class="text-warning-emphasis">库中已有较低音质、本次目标为无损（${data.upgrade[0].target_label}）</strong>
+                <div class="small text-muted mb-1">这些条目已有 320K 等有损记录，是否重下无损？重下成功后才删除旧文件；拿不到无损会失败并保留旧文件。</div>`
+                + previewList(data.upgrade, it =>
+                    `<li>${escapeHtml(it.title)} - ${escapeHtml(it.artist || "")} <span class="text-muted">（已有：${escapeHtml(it.existing_label || "未知")}，目标：${escapeHtml(it.target_label || "")}）</span></li>`)
+                + `<div class="d-flex flex-column gap-1">
+                    <label class="form-check"><input class="form-check-input" type="radio" name="upgrade-mode" value="replace" checked> 全部重下无损（替换旧文件）</label>
+                    <label class="form-check"><input class="form-check-input" type="radio" name="upgrade-mode" value="keep"> 全部保留已有版本（标记跳过）</label>
+                    <label class="form-check"><input class="form-check-input" type="radio" name="upgrade-mode" value="later"> 稍后逐首处理（暂不入队，保留为待确认升级）</label>
+                    <label class="form-check ms-3"><input class="form-check-input" type="checkbox" id="enqueue-delete-old" checked> 重下成功后删除旧文件</label>
+                </div></div>`);
+        }
+        if (data.unconfirmed && data.unconfirmed.length) {
+            parts.push(`<div class="small text-muted">另有 ${data.unconfirmed.length} 首尚未确认或未匹配，本次不会入队；可先在下表中选好候选或稍后处理。</div>`);
+        }
+        document.getElementById("enqueue-preview-body").innerHTML = parts.join("") || '<div class="text-muted">没有可入队的条目</div>';
+        const btn = document.getElementById("btn-enqueue-confirm");
+        btn.disabled = !((c.ready || 0) + (c.upgrade && c.upgrade.length && document.querySelector('input[name="upgrade-mode"]:checked')?.value === "replace" ? c.upgrade : 0));
+    }
+
     document.getElementById("btn-enqueue").addEventListener("click", async function() {
-        if (!confirm("将已确认的歌曲加入下载队列？待确认项需先在下拉中选好候选（选后状态变为已匹配）。")) return;
         try {
-            const r = await api(`/api/import/batches/${BATCH_ID}/enqueue`, {
+            const r = await api(`/api/import/batches/${BATCH_ID}/enqueue/preview`, {
                 method: "POST", body: JSON.stringify({}),
             });
+            renderPreview(r.data || {});
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+            const radio = modalEl.querySelector('input[name="upgrade-mode"]:checked');
+            if (radio) radio.dispatchEvent(new Event("change"));
+        } catch (e) { showToast(e.message, "预检失败"); }
+    });
+
+    modalEl.addEventListener("change", function() {
+        if (!PREVIEW) return;
+        const c = PREVIEW.counts || {};
+        const mode = modalEl.querySelector('input[name="upgrade-mode"]:checked');
+        const willReplace = mode && mode.value === "replace" ? (c.upgrade || 0) : 0;
+        document.getElementById("btn-enqueue-confirm").disabled = ((c.ready || 0) + willReplace) === 0;
+    });
+
+    document.getElementById("btn-enqueue-confirm").addEventListener("click", async function() {
+        const mode = modalEl.querySelector('input[name="upgrade-mode"]:checked');
+        const upgrade = mode ? mode.value : "later";
+        const delOld = document.getElementById("enqueue-delete-old");
+        const body = { upgrade, delete_old: delOld ? delOld.checked : undefined };
+        this.disabled = true;
+        try {
+            const r = await api(`/api/import/batches/${BATCH_ID}/enqueue`, {
+                method: "POST", body: JSON.stringify(body),
+            });
             showToast(r.msg, "已入队");
+            bootstrap.Modal.getOrCreateInstance(modalEl).hide();
             load();
         } catch (e) { showToast(e.message, "入队失败"); }
+        finally { this.disabled = false; }
+    });
+
+    document.getElementById("btn-delete-batch").addEventListener("click", async function() {
+        const name = window._IMPORT_BATCH_NAME || ("批次 " + BATCH_ID);
+        if (!confirm(`删除导入批次「${name}」？\n批次条目与对应的虚拟歌单会删除；已下载的歌曲与文件默认保留。`)) return;
+        const delFiles = confirm("是否同时删除该批次已下载的歌曲文件与对应下载记录？\n确定 = 同时删除文件；取消 = 仅删除批次，保留已下载的文件。");
+        try {
+            const r = await api(`/api/import/batches/${BATCH_ID}?delete_files=${delFiles ? 1 : 0}`, { method: "DELETE" });
+            showToast(r.msg || "批次已删除", "已删除");
+            setTimeout(() => { window.location.href = (window.APP_BASE || "") + "/imports"; }, 600);
+        } catch (e) { showToast(e.message, "删除失败"); }
     });
     document.getElementById("btn-load-summary").addEventListener("click", async function() {
         try {
