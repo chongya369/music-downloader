@@ -271,7 +271,10 @@ apple_manager = AppleManager()
 app.config["APPLE_MANAGER"] = apple_manager
 task_manager.set_apple_manager(apple_manager)
 
-# 导入歌单匹配管理：线程在首次创建批次时惰性启动（import 阶段不启线程）
+# 导入歌单匹配管理：import 阶段不启线程；main() 内显式 start() 续跑遗留批次。
+# 与 announcement 的差异原因：匹配线程只需按需唤醒（创建/恢复批次时也会拉起），
+# 但进程重启后必须主动扫一次 pending/matching 批次，否则断点续跑承诺不成立；
+# 公告线程则必须启动即拉取。两者策略不同属有意设计。
 import_manager = ImportManager(task_manager=task_manager)
 app.config["IMPORT_MANAGER"] = import_manager
 
@@ -463,6 +466,8 @@ def main() -> None:
     task_manager.start()
     apple_manager.start()
     announcement_service.start()   # 首抓延迟 20s，之后每 12 小时一次
+    # 续跑遗留的 pending/matching 导入批次（进程重启后断点续跑）
+    import_manager.start()
     logger.info("=" * 50)
     logger.info("Deen音乐下载器 Web 服务启动 (v%s)", __version__)
     if GATEWAY_SOCKET:

@@ -44,6 +44,25 @@ def variables(template: str) -> set[str]:
     return set(_VAR_RE.findall(str(template or "")))
 
 
+def distinctiveness_hint(template: str) -> str:
+    """模板区分度提示（**不阻塞保存**，只作告警）。
+
+    只含 ``{title}`` 一个变量时，配合 ``sanitize_filename`` 的 80 字符截断，
+    前 80 字符相同的长标题会生成同名文件 → 触发 conflict，或（同曲判定成立时）
+    静默 adopt。返回空串表示区分度足够。
+    """
+    tpl = str(template or "").strip()
+    if not tpl:
+        return ""
+    names = set(_VAR_RE.findall(tpl))
+    if not names:
+        return ""
+    if len(names) >= 2 or (names & {"artists", "artist"}):
+        return ""
+    return ("文件名模板区分度偏低：建议至少使用 2 个变量或包含 {artists}/{artist}，"
+            "否则长标题被截断后可能生成同名文件")
+
+
 def validate(template: str) -> str:
     """校验模板合法性。
 
@@ -81,6 +100,10 @@ def validate(template: str) -> str:
         return "文件名模板至少需包含一个变量（如 {title}）"
     if not (names & {"title", "artists", "artist"}):
         return "文件名模板需包含 {title}、{artists} 或 {artist} 之一，否则不同歌曲会重名"
+    # 区分度只告警不拒绝：存量 {title} 单变量模板仍可用，避免保存设置时被 400 拦下
+    hint = distinctiveness_hint(tpl)
+    if hint:
+        logger.warning("文件名模板 %r：%s", tpl, hint)
     return ""
 
 
@@ -139,7 +162,11 @@ def render_base(template: str, ctx: dict | None = None) -> str:
     work = _clean(work)
     if not work:
         return ""
-    return sanitize_filename(work)
+    cleaned = sanitize_filename(work)
+    if cleaned != work:
+        # 非法字符替换或 80 字符截断都会改变结果：截断后可能与其他歌曲重名
+        logger.warning("文件名模板渲染结果被清洗/截断: %r -> %r", work, cleaned)
+    return cleaned
 
 
 def render(template: str, ctx: dict | None = None, ext: str = "") -> str:

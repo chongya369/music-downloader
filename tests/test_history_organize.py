@@ -283,7 +283,11 @@ class WebappApplyTest(unittest.TestCase):
         self.assertTrue(manual.is_file())
         self.assertEqual(manual.read_bytes(), b"m" * 50)
 
-    def test_failure_stops_remaining_items(self):
+    def test_failure_does_not_stop_remaining_items(self):
+        """失败后继续处理其余已选项（0.11.3 有意变更）。
+
+        旧行为首条失败即 break，前端只看到 done/failed 计数，会误以为全部处理完。
+        """
         old1 = self._write("one.mp3")
         old2 = self._write("two.mp3")
         self._add_song(old1, sid="1", name="晴天")
@@ -299,10 +303,10 @@ class WebappApplyTest(unittest.TestCase):
 
         with mock.patch.object(self.ho, "_execute", side_effect=boom):
             res = self.ho.apply(True, True, keys)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)          # 两条都尝试过
         self.assertEqual(res["done"], 0)
-        self.assertEqual(res["failed"], 1)
-        self.assertEqual(len(res["results"]), 1)
+        self.assertEqual(res["failed"], 2)
+        self.assertEqual(len(res["results"]), 2)
         self.assertTrue(old1.exists() and old2.exists())
 
     def test_db_failure_rolls_back_file(self):

@@ -20,6 +20,7 @@
 """
 
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,3 +115,30 @@ def resolve_output_dir(raw: str | None, base_dir: Path | str, *,
     _emit_fallback_warning(reason, configured, default)
     _ensure_default_dir(default, create_default)
     return OutputDir(default, configured, True, reason)
+
+
+def is_library_path(path, base) -> bool:
+    """路径是否属于「库内可用文件」：位于 base 之内，且**不在回收站子树内**。
+
+    回收站（``<base>/_recycle``）是用户「隔离待审」的文件。历史整理、音频库
+    音质体检、导入批次删除等批量操作必须跳过它，否则会把隔离文件按当前模板
+    搬回库目录或直接删除，静默撤销用户意图。history_organize / library /
+    import_manager 共用本判定，避免三处口径分叉。
+
+    Args:
+        path: 待判定路径
+        base: 下载根目录
+
+    Returns:
+        True = 在下载目录内且不属于回收站；判定异常（跨盘/非法路径）返回 False。
+    """
+    from core.audio_library import RECYCLE_DIRNAME   # 延迟导入，避免模块级循环依赖
+    try:
+        p = os.path.normcase(os.path.abspath(str(path)))
+        b = os.path.normcase(os.path.abspath(str(base)))
+        if os.path.commonpath([p, b]) != b:
+            return False
+        rec = os.path.join(b, os.path.normcase(RECYCLE_DIRNAME))
+        return os.path.commonpath([p, rec]) != rec
+    except (ValueError, OSError):
+        return False

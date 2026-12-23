@@ -80,6 +80,24 @@ class ScanTest(unittest.TestCase):
         names = sorted(Path(f["path"]).name for f in ver["files"])
         self.assertEqual(names, ["晴天.flac", "晴天.mp3"])
 
+    def test_no_artist_files_not_grouped(self):
+        """同名、均无歌手标签、内容不同的两个文件不得进入 version_groups
+
+        与 same_track 口径对齐：歌手缺失即无法确认归属，UI 上「保留此份并合并
+        其余」会把其中一份移入回收站，属静默数据损失。
+        """
+        (self.base / "a" / "无名.mp3").write_bytes(b"AAA-1")
+        (self.base / "b" / "无名.mp3").write_bytes(b"BBB-2-DIFFERENT")
+        self.table["无名.mp3"] = ("无名", "", "exhigh", 3)
+        res = al.scan_directory(self.base, probe=make_probe(self.table))
+        for g in res["version_groups"]:
+            names = {Path(f["path"]).name for f in g["files"]}
+            self.assertNotIn("无名.mp3", names)
+        # 内容不同，也不应被当成完全重复
+        for g in res["exact_groups"]:
+            names = {Path(f["path"]).name for f in g["files"]}
+            self.assertNotIn("无名.mp3", names)
+
 
 class LibraryOpsTest(unittest.TestCase):
     def setUp(self):

@@ -22,6 +22,15 @@ class FakeTM:
     def _enqueue(self, pk, priority=None):
         self.enqueued.append(pk)
 
+    def create_task_and_enqueue(self, task, *, sid, platform):
+        """与 TaskManager 同名公开方法等价（校验在途 + 落库 + 记录入队）。"""
+        with models.db_conn(write=True) as conn:
+            if models.find_active_task(sid, platform, conn=conn):
+                return None
+            pk = models.insert_task(conn, task)
+        self._enqueue(pk)
+        return pk
+
 
 def cand(sid, name, artists, album="", platform="qq", fee=0):
     return {"id": sid, "name": name, "artists": artists, "album": album,
@@ -156,7 +165,7 @@ class ImportBatchOpsTest(unittest.TestCase):
         self.assertEqual(d["counts"]["needs_confirm"], 5)
         self.assertEqual(d["counts"]["todo"], 6)       # upgrade 3 + lossy 1 + failed 2
         self.assertEqual(d["counts"]["ready"], 5)
-        self.assertEqual(d["counts"]["downloaded"], 2)  # 无损 1 + 非无损 1
+        self.assertEqual(d["counts"]["downloaded"], 1)  # 仅无损 1；非无损归 todo
         self.assertEqual(d["counts"]["skipped"], 1)
         self.assertEqual(d["counts"]["not_found"], 2)
 
@@ -179,9 +188,9 @@ class ImportBatchOpsTest(unittest.TestCase):
         self.assertIn("上传失败", by_title["歌15"]["error_text"])
         self.assertEqual(by_title["歌10"]["view_status"], "upgrade")
 
-        # 已下载筛选包含已完成的无损与非无损
+        # 已下载筛选只含无损；非无损（lossy）只归 todo，不重复计数
         dl = self.mgr.list_items_view(bid, view="downloaded")
-        self.assertEqual({x["title"] for x in dl["items"]}, {"歌13", "歌14"})
+        self.assertEqual({x["title"] for x in dl["items"]}, {"歌13"})
 
         # 搜索歌名 / 歌手 / 专辑
         q = self.mgr.list_items_view(bid, q="歌64")

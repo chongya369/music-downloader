@@ -172,8 +172,19 @@
         const old = btn.innerHTML;
         btn.innerHTML = '<span class="loading-spinner"></span> 扫描中…';
         try {
-            const r = await api("/api/library/scan", { method: "POST", body: JSON.stringify({}), timeout: 300000 });
-            DATA = r.data;
+            // 0.11.3：扫描改为后台任务，立即返回任务状态，结果经 status 接口轮询，
+            // 避免大库下同步请求长时间占用工作线程
+            await api("/api/library/scan", { method: "POST", body: JSON.stringify({}), timeout: 60000 });
+            let state = null;
+            for (let i = 0; i < 1800; i++) {           // 最长约 30 分钟
+                await new Promise(r => setTimeout(r, 1000));
+                const s = await api("/api/library/scan/status");
+                state = s.data || {};
+                if (state.status !== "running") break;
+            }
+            if (!state || state.status === "running") throw new Error("扫描超时，请稍后重试");
+            if (state.status !== "done") throw new Error(state.error || "扫描失败");
+            DATA = state.result;
             selected.clear();
             renderSummary();
             renderAll();

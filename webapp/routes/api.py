@@ -1632,6 +1632,9 @@ def save_settings():
     web_port 修改后需重启服务才生效。
     ncm_api_port 修改需在API服务停止状态下进行。
     """
+    # msg 在函数入口初始化：收尾拼接（端口提示 / warns）在 for 循环之外，
+    # 避免任何提前 return 或循环内引用导致 UnboundLocalError
+    msg = "设置已保存"
     err = _require_admin()
     if err:
         return err
@@ -1693,6 +1696,18 @@ def save_settings():
         if _pol not in ("smart", "overwrite", "stop"):
             return jsonify({"code": 1, "msg": "同名文件处理策略不合法（仅支持 smart / overwrite / stop）"}), 400
 
+    # 旧开关与新策略冲突校验：existing_file_policy 为唯一权威，overwrite_existing
+    # 仅在策略未设置时作迁移期回退。请求触及两者之一且组合矛盾时拒绝保存，
+    # 避免 stop / smart 被旧开关静默旁路成"直接覆盖"。必须在任何 Setting.set 之前。
+    if "overwrite_existing" in data or "existing_file_policy" in data:
+        _ow = str(data.get("overwrite_existing",
+                           Setting.get("overwrite_existing", "false")) or "").strip().lower()
+        _pol_eff = str(data.get("existing_file_policy",
+                                Setting.get("existing_file_policy", "")) or "").strip().lower()
+        if _ow == "true" and _pol_eff and _pol_eff != "overwrite":
+            return jsonify({"code": 1, "msg": "「同名文件已存在时覆盖重新下载（旧开关）」与"
+                            "同名文件处理策略冲突：请取消旧开关，或把策略改为「一律覆盖重下」"}), 400
+
     # 文件名模板校验：与路径模板同理，非法直接 400 拒绝且不落库任何字段
     if "filename_template" in data:
         from core.filename_template import validate as _validate_filename_template
@@ -1749,6 +1764,16 @@ def save_settings():
             value = ""
         elif key == "filename_template":
             value = str(value or "").strip()
+        if key == "web_port" and str(value) != Setting.get("web_port", ""):
+            port_changed = True
+        Setting.set(key, str(value))
+
+    # 刷新调度
+    tm = _get_task_manager()
+    tm.refresh_schedule()
+    if port_changed:
+        msg += "（Web监听地址修改需重启服务生效）"
+    if warns:
         msg += "；" + "；".join(warns)
     return jsonify({"code": 0, "msg": msg})
 
@@ -4706,16 +4731,46 @@ def history_organize_apply():
 # ======================================================================
 # 音频库管理（扫描重复、隔离、合并、删除与回收站）
 # ======================================================================
+
+
+def _norm_key(path) -> str:
+    """路径比较键（合并分组校验用）：绝对路径 + 平台大小写归一。"""
+    try:
+        return os.path.normcase(os.path.abspath(str(path)))
+    except (OSError, ValueError):
+        return str(path)
 @api_bp.route("/library/scan", methods=["POST"])
 def library_scan():
-    """扫描下载目录，按内容重复与同曲不同版本分组（只读）。"""
+    """启动后台扫描下载目录（只读），立即返回任务状态；仅管理员可用。
+
+    大库下全盘 os.walk + mutagen + SHA-1 是分钟级操作，同步执行会阻塞
+    Flask 工作线程；结果经 /api/library/scan/status 轮询获取。
+    """
+    err = _require_admin()
+    if err:
+        return err
     try:
         import library as lib
-        data = lib.scan()
+        state = lib.start_scan()
     except Exception as e:
-        logger.exception("音频库扫描失败: %s", e)
+        logger.exception("音频库扫描启动失败: %s", e)
         return jsonify({"code": 1, "msg": f"扫描失败: {e}"})
-    return jsonify({"code": 0, "data": data})
+    return jsonify({"code": 0, "data": state})
+
+
+@api_bp.route("/library/scan/status", methods=["GET"])
+def library_scan_status():
+    """扫描进度与结果（status=done 时 data.result 为分组结果）；仅管理员可用。"""
+    err = _require_admin()
+    if err:
+        return err
+    try:
+        import library as lib
+        state = lib.scan_status()
+    except Exception as e:
+        logger.exception("读取扫描状态失败: %s", e)
+        return jsonify({"code": 1, "msg": f"读取扫描状态失败: {e}"})
+    return jsonify({"code": 0, "data": state})
 
 
 @api_bp.route("/library/quarantine", methods=["POST"])
@@ -4755,6 +4810,21 @@ def library_merge():
         return jsonify({"code": 1, "msg": "缺少保留文件或待合并文件"}), 400
     try:
         import library as lib
+        # 校验 keep 与 remove 属于同一分组（复用最近一次扫描结果，不重新扫盘）；
+        # 无扫描结果时无法校验，放行由 quarantine 的路径守卫兜底
+        _state = lib.scan_status() or {}
+        _res = _state.get("result") or {}
+        _key_of = {}
+        for _kind in ("exact_groups", "version_groups"):
+            for _g in _res.get(_kind) or []:
+                for _f in _g.get("files") or []:
+                    _key_of[_norm_key(_f.get("path"))] = _g.get("key")
+        if _key_of:
+            _k = _key_of.get(_norm_key(keep))
+            _bad = [str(r) for r in remove if _key_of.get(_norm_key(r)) != _k]
+            if _k is None or _bad:
+                return jsonify({"code": 1, "msg": "保留文件与待合并文件不在同一分组，"
+                                "请重新扫描后再合并"}), 400
         result = lib.quarantine(remove, keeper=keep)
     except Exception as e:
         logger.exception("合并文件失败: %s", e)
@@ -4793,7 +4863,13 @@ def library_delete():
 
 @api_bp.route("/library/quality")
 def library_quality():
-    """全库音质体检（只读）：列出 songs 表中非无损/音质未知的成功记录。"""
+    """全库音质体检（只读）：列出 songs 表中非无损/音质未知的成功记录；仅管理员可用。
+
+    返回内容含下载目录绝对路径与全部文件名，非管理员不应读取。
+    """
+    err = _require_admin()
+    if err:
+        return err
     try:
         import library as lib
         return jsonify({"code": 0, "data": lib.quality_report()})
@@ -4829,7 +4905,10 @@ def library_quality_upgrade():
 
 @api_bp.route("/library/trash")
 def library_trash():
-    """列出回收站中的文件。"""
+    """列出回收站中的文件；仅管理员可用（返回下载目录绝对路径与文件名）。"""
+    err = _require_admin()
+    if err:
+        return err
     try:
         import library as lib
         return jsonify({"code": 0, "data": lib.list_trash()})

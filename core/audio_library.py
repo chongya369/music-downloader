@@ -168,9 +168,12 @@ def scan_directory(root, *, probe=None, hash_fn=None, skip_dirs=(RECYCLE_DIRNAME
             rep = grp["recommended_path"]
             if f["path"] != rep:
                 continue
-        base, tags, artists = ai.track_signature(f.get("title"), f.get("artist"))
-        if not base:
+        # 与 same_track 共用判定：歌手缺失（无标签文件）一律不进版本分组，
+        # 否则同名不同歌会被归为一组，UI 上「保留此份并合并其余」造成静默数据损失
+        sig = ai.group_key_or_none(f.get("title"), f.get("artist"))
+        if sig is None:
             continue
+        base, tags, artists = sig
         # 同一首歌可能因歌手顺序不同分成两组：用主干 + 版本标记 + 排序后的歌手串做键
         key = (base, tuple(sorted(tags)), tuple(sorted(artists)))
         buckets.setdefault(key, []).append(f)

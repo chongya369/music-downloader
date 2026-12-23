@@ -23,6 +23,16 @@
 
 ### 修复
 
+- **设置保存整体不可用**：`save_settings` 合并冲突丢失收尾块，通过校验的 `PUT /api/settings` 一律 500 且设置永不落库；已恢复落库、调度刷新与端口/warns 提示
+- **下载器协议被隐式扩张**：新增 `target_path()` 依赖与 3 个关键字参数使全部注入式替身失效；终检改调无副作用纯函数 `compute_target_path` 并降级放行，调用改走 `_call_download()` 签名探测适配层
+- **在途状态字面量回流**：`import_manager` / `import_store` 各自复制在途状态元组，改为统一引用 `models.ACTIVE_TASK_STATUSES`
+- **旧开关旁路新策略**：`overwrite_existing` 外层短路使 `stop` / `smart` 被静默覆盖；策略改为唯一权威、旧开关仅在策略未设置时回退，两者冲突时保存返回 400
+- **音频库误删风险**：版本分组口径比 `same_track` 宽松，无歌手标签的同名不同歌会被归为一组并给出「合并」按钮；改用共用的 `group_key_or_none`，歌手缺失一律不分组
+- **回收站文件被搬回库目录**：历史整理与音质体检未排除 `_recycle` 子树，会撤销用户的隔离意图；三处统一改用 `core.paths.is_library_path`
+- **旧文件引用检查漏判**：`get_song_by_path` 精确匹配，同一文件不同写法会被漏判并物理删除旧文件；增加 SQL 与 Python 两侧归一化，删除场景强制深度比较
+- **升级任务静默降档**：`classify_existing` 音质未知时返回 adopt，升级任务判成功并删除旧文件；新增 `require_quality`，升级任务音质不可识别时改为冲突失败
+- **同名文件大小不符不再自动覆盖**：行为变更已同步测试基线（T35 拆分），并在《常见问题》补充说明
+- **性能与健壮性**：音频库扫描改后台任务 + 进度轮询；导入批次与历史整理消除全表加载与 N+1；`infer_quality` 优先按编码判定（`.m4a` 的 ALAC 不再被误判为有损）；版本标记改白名单；链接平台识别改 hostname 白名单；音频库三个只读接口补管理员校验
 - **虚拟歌单护栏**：`type='import'` 歌单不进入 `list_playlists(only_enabled=True)` / `count_playlists`，`sync_playlist`、`sync_all` 与 `PUT /api/playlists/<id>` 一律拒绝；前端隐藏启用、同步与数量输入
 - **虚拟歌单主键分配**：`import_store.create_batch` 由 `MAX(id)+1` 改为基线 `9_000_000_000_000` 递增并做冲突重试（`allocate_import_playlist_id`），避免并发撞号
 - **同名文件归属终检**：`{title}` 单变量模板可能把不同歌同名文件判成同一首，`same_track` 任一方歌手为空时不再判同曲；下载写盘前再查一次目标路径归属，已被其他歌曲成功记录占用则按同名冲突失败

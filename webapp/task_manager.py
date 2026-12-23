@@ -14,6 +14,7 @@
   任务回落进程级兜底路径（见 models.get_db_path），因此本模块不再持有 app
 """
 
+import inspect
 import logging
 import queue
 import random
@@ -45,6 +46,7 @@ from core.downloader import (
     Downloader,
     FileConflictError,
     build_filename,
+    compute_target_path,
     sanitize_filename,
 )
 from core.audio_identity import quality_label, same_track
@@ -815,6 +817,56 @@ class TaskManager:
         p = _paths_resolve_output_dir(output_dir, _ROOT,
                                       create_default=True).path
         return Downloader(output_dir=p, max_retries=max_retries, overwrite=overwrite), include_album
+
+    # ------------------------------------------------------------------
+    # 公开入口（import_manager / library 调用，避免跨模块依赖私有符号）
+    # ------------------------------------------------------------------
+    def get_default_client(self, platform: str = "netease"):
+        """公开：取平台默认账号的 provider 客户端。"""
+        return self._get_client_default(platform=platform)
+
+    def enqueue_task(self, pk: int) -> None:
+        """公开：把已落库的任务 pk 放入队列（入队锁随方法内聚）。"""
+        with _enqueue_lock:
+            self._enqueue(pk)
+
+    def create_task_and_enqueue(self, task, *, sid: str, platform: str) -> int | None:
+        """在入队锁内完成「在途校验 + 落库 + 入队」。
+
+        Returns:
+            新任务 pk；该 (歌曲, 平台) 已有在途任务时返回 None，由调用方记跳过原因。
+        """
+        with _enqueue_lock:
+            with db_conn(write=True) as conn:
+                if models.find_active_task(sid, platform, conn=conn):
+                    return None
+                pk = models.insert_task(conn, task)
+            self._enqueue(pk)
+        return int(pk)
+
+    @staticmethod
+    def _call_download(downloader, **kwargs):
+        """调用 downloader.download()，按其实际签名过滤未声明的关键字参数。
+
+        下载器协议见 ``core.downloader`` 模块 docstring。注入式替身可能只实现
+        旧签名（例如固定 6 参、无 ``**kwargs``），直接透传新参数会抛
+        ``TypeError: unexpected keyword argument``。这里用 ``inspect.signature``
+        探测后只传它声明得下的参数，使协议扩张不再破坏替身与回归 gate。
+
+        签名不可探测（内建/C 实现）时按完整协议调用。
+        """
+        fn = downloader.download
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return fn(**kwargs)
+        if any(q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
+            return fn(**kwargs)
+        accepted = {k: v for k, v in kwargs.items() if k in params}
+        dropped = sorted(set(kwargs) - set(accepted))
+        if dropped:
+            logger.debug("下载器未声明参数 %s，已按其签名过滤", dropped)
+        return fn(**accepted)
 
     # ------------------------------------------------------------------
     # 同步歌单
@@ -2399,28 +2451,52 @@ class TaskManager:
         # 同一首歌（可能是另一平台记录，或换平台重下）不在这里拦：交给下载器
         # 按 existing_file_policy 判定（同曲音质偏低→覆盖，否则→沿用），
         # 只有确认是不同歌曲或无法确认归属时才拦。
+        # 路径用无副作用纯函数计算（不建目录）：判定为冲突后不得留下空目录残渣。
+        # 终检自身失败（替身缺 output_dir、DB 异常等）一律降级放行，交由
+        # download() 内的 classify_existing 兜底，绝不因终检异常中断任务。
+        conflict_with = None
         try:
-            target_path = downloader.target_path(sub_dir, filename)
-            occupied = models.get_song_by_path(str(target_path))
-            if occupied is not None:
-                same_record = (str(occupied.id) == str(sid)
-                               and str(occupied.platform or "") == str(account.platform or ""))
-                if not same_record and not same_track(
-                        occupied.name, occupied.artists, sname, artists):
-                    self._mark_failed(
-                        task_pk, sid, sname, artists, pl_id, pl_name,
-                        f"同名文件冲突：目标已存在《{occupied.name or ''}》"
-                        f"（{occupied.artists or '未知歌手'}）的文件，本次未下载，原文件未改动",
-                        account_id=account.id, platform=account.platform)
-                    return
-        except OSError:
-            pass
+            out_dir = getattr(downloader, "output_dir", None)
+            if out_dir is not None:
+                target_path = compute_target_path(out_dir, sub_dir, filename)
+                occupied = models.get_song_by_path(str(target_path))
+                if occupied is not None:
+                    same_record = (str(occupied.id) == str(sid)
+                                   and str(occupied.platform or "") == str(account.platform or ""))
+                    if not same_record and not same_track(
+                            occupied.name, occupied.artists, sname, artists):
+                        conflict_with = occupied
+        except Exception as e:
+            logger.debug("同名归属终检跳过，降级放行（交由下载器判定）: %s", e)
+        if conflict_with is not None:
+            self._mark_failed(
+                task_pk, sid, sname, artists, pl_id, pl_name,
+                f"同名文件冲突：目标已存在《{conflict_with.name or ''}》"
+                f"（{conflict_with.artists or '未知歌手'}）的文件，本次未下载，原文件未改动",
+                account_id=account.id, platform=account.platform)
+            return
 
         try:
             # 阶段 4/4：传输
             self._cur_stage = "transfer"
-            file_policy = Setting.get("existing_file_policy", "smart") or "smart"
-            outcome = downloader.download(
+            # 升级替换任务（replace_old_path 非空）强制不降档：目标位置已有同名
+            # 文件但音质无法识别时不得 adopt，否则任务"成功"却保留原文件、
+            # 旧文件随后还会被删除
+            try:
+                _t_row = models.get_task(task_pk)
+                require_quality = bool(
+                    (getattr(_t_row, "replace_old_path", "") or "").strip())
+            except Exception as e:
+                logger.debug("读取升级标记失败，按普通任务处理: %s", e)
+                require_quality = False
+            file_policy = str(Setting.get("existing_file_policy", "") or "").strip().lower()
+            if not file_policy:
+                # 迁移期兼容：策略从未设置时回退旧开关 overwrite_existing
+                file_policy = ("overwrite"
+                               if Setting.get("overwrite_existing", "false") == "true"
+                               else "smart")
+            outcome = self._call_download(
+                downloader,
                 url=url,
                 sub_dir=sub_dir,
                 filename=filename,
@@ -2430,6 +2506,7 @@ class TaskManager:
                 identity={"title": sname, "artists": artists, "album": album_name or ""},
                 file_policy=file_policy,
                 target_quality=str(actual_level or level or ""),
+                require_quality=require_quality,
             )
         except DownloadAborted as e:
             # 用户暂停/删除：正常控制流。不改任务状态、不计失败，
@@ -2636,7 +2713,9 @@ class TaskManager:
             elif old_p.stat().st_size != old_size:
                 hint = f"旧文件大小与记录不一致，未删除，请人工核对：{old_raw}"
             else:
-                other = models.get_song_by_path(str(old_p))
+                # deep=True：删除文件是破坏性操作，必须做全量归一化比较，
+                # 否则「同一文件不同写法」的引用会被漏判，旧文件被物理删除
+                other = models.get_song_by_path(str(old_p), deep=True)
                 if other is not None:
                     hint = f"旧文件仍被其他下载记录引用，未删除，请人工核对：{old_raw}"
                 else:

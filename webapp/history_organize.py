@@ -7,6 +7,7 @@ from pathlib import Path
 
 import models
 from core.history_organize import build_plan, is_within
+from core.paths import is_library_path
 from models import Setting, db_conn
 
 logger = logging.getLogger(__name__)
@@ -32,11 +33,29 @@ def _load_records() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _active_song_keys() -> set[tuple[str, str]]:
+    """在途/排队中的 (song_id, platform) 集合。
+
+    一次查询建集合，避免 build_plan 逐条调用 find_active_task 造成 N+1 查询。
+    """
+    statuses = tuple(models.ACTIVE_TASK_STATUSES)
+    if not statuses:
+        return set()
+    marks = ", ".join("?" * len(statuses))
+    with db_conn() as conn:
+        rows = conn.execute(
+            f"SELECT song_id, platform FROM download_tasks WHERE status IN ({marks})",
+            statuses,
+        ).fetchall()
+    return {(str(r["song_id"] or ""), str(r["platform"] or "")) for r in rows}
+
+
 def _plan(rename: bool, move: bool) -> dict:
     path_template = str(Setting.get("path_template", "{artist}") or "{artist}")
     filename_template = str(Setting.get("filename_template", "") or "")
     include_album = str(Setting.get("filename_include_album", "true")).lower() != "false"
     records = _load_records()
+    active = _active_song_keys()
     return build_plan(
         records, _output_dir(),
         path_template=path_template,
@@ -44,9 +63,8 @@ def _plan(rename: bool, move: bool) -> dict:
         include_album=include_album,
         rename=rename,
         move=move,
-        active_check=lambda rec: bool(
-            models.find_active_task(str(rec.get("id") or ""), str(rec.get("platform") or ""))
-        ),
+        active_check=lambda rec: (
+            str(rec.get("id") or ""), str(rec.get("platform") or "")) in active,
     )
 
 
@@ -77,9 +95,10 @@ def apply(rename: bool, move: bool, keys: list[str],
             _execute(item, base)
             results.append({"key": item["key"], "status": "done", "msg": "已整理"})
         except Exception as e:
+            # 失败不中断整批：继续处理其余已选项，否则前端只看到 done/failed
+            # 计数，会误以为全部处理完
             logger.exception("整理历史文件失败: %s", item.get("old_path"))
             results.append({"key": item["key"], "status": "failed", "msg": str(e)})
-            break
     return {
         "results": results,
         "done": sum(1 for r in results if r["status"] == "done"),
@@ -90,8 +109,9 @@ def apply(rename: bool, move: bool, keys: list[str],
 def _execute(item: dict, base: Path) -> None:
     old = Path(item["old_path"])
     new = Path(item["new_path"])
-    if not is_within(old, base) or not is_within(new, base):
-        raise RuntimeError("路径超出下载目录，已拒绝")
+    if not is_library_path(old, base) or not is_library_path(new, base):
+        # 回收站内的文件同样拒绝执行：不得把隔离待审文件搬回库目录
+        raise RuntimeError("路径超出下载目录或位于回收站，已拒绝")
     if str(old) == str(new):
         raise RuntimeError("目标路径与原路径相同")
     if not old.is_file():

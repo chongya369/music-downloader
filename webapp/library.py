@@ -11,12 +11,14 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
 import models
 from core import audio_identity as ai
 from core import audio_library
+from core.paths import is_library_path
 from models import Setting, db_conn
 
 logger = logging.getLogger(__name__)
@@ -67,17 +69,23 @@ def _song_index() -> dict[str, list[dict]]:
     return idx
 
 
-def _update_song_path(conn, old_path: str, new_path: str, new_size: int | None = None) -> int:
-    """把指向 old_path 的成功记录改指向 new_path（按归一化路径匹配）。"""
-    rows = conn.execute(
-        "SELECT id, platform, file_path, file_size FROM songs "
-        "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
-    ).fetchall()
+def _update_song_path(conn, old_path: str, new_path: str, new_size: int | None = None,
+                      index: dict | None = None) -> int:
+    """把指向 old_path 的成功记录改指向 new_path（按归一化路径匹配）。
+
+    index: 预构建的 ``_song_index()`` 结果；批量操作只建一次，避免逐文件全表扫
+    （O(N×M)）。传入时同步更新索引，保证同一批内后续匹配仍然正确。
+    """
     target = _norm(old_path)
+    if index is not None:
+        rows = list(index.get(target, []))
+    else:
+        rows = [r for r in conn.execute(
+            "SELECT id, platform, file_path, file_size FROM songs "
+            "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
+        ).fetchall() if _norm(r["file_path"]) == target]
     n = 0
     for r in rows:
-        if _norm(r["file_path"]) != target:
-            continue
         if new_size is None:
             conn.execute("UPDATE songs SET file_path = ? WHERE id = ? AND platform = ?",
                          (str(new_path), r["id"], r["platform"]))
@@ -85,6 +93,15 @@ def _update_song_path(conn, old_path: str, new_path: str, new_size: int | None =
             conn.execute("UPDATE songs SET file_path = ?, file_size = ? WHERE id = ? AND platform = ?",
                          (str(new_path), int(new_size), r["id"], r["platform"]))
         n += 1
+    if index is not None and n:
+        # 索引同步：这些记录已改指向新路径
+        new_key = _norm(new_path)
+        for r in rows:
+            r["file_path"] = str(new_path)
+            if new_size is not None:
+                r["file_size"] = int(new_size)
+        index.pop(target, None)
+        index.setdefault(new_key, []).extend(rows)
     return n
 
 
@@ -106,6 +123,51 @@ def _delete_song_rows(conn, paths: list[str]) -> int:
 # ----------------------------------------------------------------------
 # 扫描
 # ----------------------------------------------------------------------
+# ----------------------------------------------------------------------
+# 后台扫描（0.11.3）：大库下同步 os.walk + 全量 mutagen + SHA-1 会阻塞
+# Flask 工作线程，改为后台任务 + 状态轮询；scan() 保留供直接调用。
+# ----------------------------------------------------------------------
+_scan_lock = threading.Lock()
+_scan_state: dict = {
+    "status": "idle",        # idle / running / done / error
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "error": "",
+    "result": None,
+}
+
+
+def _run_scan() -> None:
+    try:
+        result = scan()
+    except Exception as e:      # noqa: BLE001 — 扫描失败一律落到状态里
+        logger.exception("音频库扫描失败: %s", e)
+        with _scan_lock:
+            _scan_state.update(status="error", error=str(e), finished_at=time.time())
+        return
+    with _scan_lock:
+        _scan_state.update(status="done", result=result, error="",
+                           finished_at=time.time())
+
+
+def start_scan() -> dict:
+    """启动后台扫描并立即返回状态（不阻塞请求线程）；已有扫描在跑时复用。"""
+    with _scan_lock:
+        if _scan_state["status"] == "running":
+            return {k: v for k, v in _scan_state.items() if k != "result"}
+        _scan_state.update(status="running", started_at=time.time(),
+                           finished_at=0.0, error="", result=None)
+    threading.Thread(target=_run_scan, name="library-scan", daemon=True).start()
+    with _scan_lock:
+        return {k: v for k, v in _scan_state.items() if k != "result"}
+
+
+def scan_status() -> dict:
+    """当前扫描状态；完成时带 result。"""
+    with _scan_lock:
+        return dict(_scan_state)
+
+
 def scan() -> dict:
     root = output_dir()
     result = audio_library.scan_directory(root)
@@ -162,9 +224,16 @@ def _new_recycle_dir() -> Path:
     return d
 
 
-def _move_to_recycle(p: Path) -> Path:
+def _move_to_recycle(p: Path, stamp_dir: Path | None = None) -> Path:
+    """把文件移入回收站；stamp_dir 由调用方传入时复用同一个时间戳目录。
+
+    一次隔离 N 个文件必须共用一个时间戳目录（与文档写的
+    ``<output_dir>/_recycle/<时间戳>/<原相对路径>`` 语义一致），
+    否则会生成 N 个目录。
+    """
     root = output_dir()
-    stamp_dir = _new_recycle_dir()
+    if stamp_dir is None:
+        stamp_dir = _new_recycle_dir()
     rel = p.resolve().relative_to(root.resolve())
     dest = stamp_dir / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -182,34 +251,40 @@ def quarantine(paths, keeper: str | None = None) -> dict:
     keep_path = None
     keep_size = None
     if keeper:
-        try:
-            kp = Path(str(keeper)).resolve()
-        except (OSError, ValueError):
-            kp = None
-        if kp and _is_within(kp, output_dir()) and kp.is_file() and kp.suffix.lower() in ai.AUDIO_EXTS:
-            keep_path = kp
-            keep_size = kp.stat().st_size
-        else:
-            return {"moved": [], "failed": failed + [{"path": str(keeper), "error": "保留文件无效，未执行"}],
-                    "records_updated": 0}
+        # 保留文件复用 _validate_files 的全部守卫（在下载目录内、不在回收站、
+        # 是可识别音频、确实存在），避免把记录指向回收站里的文件
+        k_ok, k_bad = _validate_files([keeper])
+        if not k_ok:
+            reason = k_bad[0]["error"] if k_bad else "保留文件无效"
+            return {"moved": [], "records_updated": 0,
+                    "failed": failed + [{"path": str(keeper),
+                                         "error": f"保留文件无效（{reason}），未执行"}]}
+        keep_path = k_ok[0]
+        keep_size = keep_path.stat().st_size
     moved = []
     records_updated = 0
+    stamp_dir = None          # 懒建：没有任何文件成功移动时不留空目录
+    index = _song_index() if files else None   # ③ 批量只建一次索引
     for p in files:
         if keep_path is not None and _norm(p) == _norm(keep_path):
             failed.append({"path": str(p), "error": "是保留文件本身，未移动"})
             continue
         try:
-            dest = _move_to_recycle(p)
+            if stamp_dir is None:
+                stamp_dir = _new_recycle_dir()
+            dest = _move_to_recycle(p, stamp_dir)
         except OSError as e:
             failed.append({"path": str(p), "error": f"移动失败：{e}"})
             continue
         moved.append({"from": str(p), "to": str(dest)})
         with db_conn(write=True) as conn:
             if keep_path is not None:
-                records_updated += _update_song_path(conn, str(p), str(keep_path), keep_size)
+                records_updated += _update_song_path(conn, str(p), str(keep_path),
+                                                     keep_size, index=index)
             else:
                 records_updated += _update_song_path(conn, str(p), str(dest),
-                                                     dest.stat().st_size if dest.exists() else None)
+                                                     dest.stat().st_size if dest.exists() else None,
+                                                     index=index)
     if keep_path is not None and moved:
         # 指向保留文件的记录音质/大小可能与实际文件不符（例如来自 mp3 记录），
         # 这里只改路径与大小，不动音质字段，避免猜测覆盖用户可见的历史信息
@@ -274,6 +349,7 @@ def restore(paths) -> dict:
     root = output_dir()
     restored = []
     failed = []
+    index = None
     for raw in paths or []:
         try:
             p = Path(str(raw)).resolve()
@@ -300,8 +376,10 @@ def restore(paths) -> dict:
             failed.append({"path": str(p), "error": f"还原失败：{e}"})
             continue
         restored.append({"from": str(p), "to": str(dest)})
+        if index is None:
+            index = _song_index()      # ③ 批量只建一次索引
         with db_conn(write=True) as conn:
-            _update_song_path(conn, str(p), str(dest), dest.stat().st_size)
+            _update_song_path(conn, str(p), str(dest), dest.stat().st_size, index=index)
     return {"restored": restored, "failed": failed}
 
 
@@ -364,10 +442,12 @@ def quality_report() -> dict:
         q = str(d.get("quality") or "")
         ok = bool(q) and ai.is_lossless(q)
         total += 1
-        st = by_platform.setdefault(platform, {
-            "total": 0, "lossless": 0, "lossy": 0,
-            "target_quality": _target_quality(platform),
-        })
+        # 不用 setdefault：默认值实参每次都会求值，_target_quality 每次开新 DB 连接
+        st = by_platform.get(platform)
+        if st is None:
+            st = {"total": 0, "lossless": 0, "lossy": 0,
+                  "target_quality": _target_quality(platform)}
+            by_platform[platform] = st
         st["total"] += 1
         if ok:
             lossless_n += 1
@@ -378,7 +458,8 @@ def quality_report() -> dict:
         exists = False
         if fp:
             try:
-                exists = Path(fp).is_file() and _is_within(Path(fp), root)
+                # 回收站内的文件不算「存在」：隔离待审的文件不应出现在可升级清单
+                exists = Path(fp).is_file() and is_library_path(Path(fp), root)
             except OSError:
                 exists = False
         tq = st["target_quality"]
@@ -408,7 +489,6 @@ def quality_report() -> dict:
         if p not in by_platform:
             by_platform[p] = {"total": 0, "lossless": 0, "lossy": 0,
                               "target_quality": _target_quality(p)}
-    lossless_n = sum(1 for r in rows if ai.is_lossless(r["quality"]))
     return {
         "summary": {
             "total": total,
@@ -436,7 +516,6 @@ def upgrade_songs(items: list[dict], tm, delete_old=None) -> dict:
         del_old = str(Setting.get("delete_old_on_upgrade", "true")).lower() == "true"
     else:
         del_old = bool(delete_old)
-    from task_manager import _enqueue_lock
     root = output_dir()
     seen: set[tuple[str, str]] = set()
     enqueued = 0
@@ -492,14 +571,10 @@ def upgrade_songs(items: list[dict], tm, delete_old=None) -> dict:
             replace_old_size=replace_size,
             replace_delete_old=1 if del_old else 0,
         )
-        with _enqueue_lock:
-            with db_conn(write=True) as conn:
-                if models.find_active_task(sid, platform, conn=conn):
-                    skipped.append({"id": sid, "platform": platform,
-                                    "reason": "已有进行中任务"})
-                    continue
-                pk = models.insert_task(conn, task)
-            tm._enqueue(pk)
+        pk = tm.create_task_and_enqueue(task, sid=sid, platform=platform)
+        if pk is None:
+            skipped.append({"id": sid, "platform": platform, "reason": "已有进行中任务"})
+            continue
         enqueued += 1
     logger.info("音质体检升级：入队 %d 首，跳过 %d 首（删除旧文件=%s）",
                 enqueued, len(skipped), del_old)

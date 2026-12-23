@@ -8,6 +8,21 @@
 - 协作式中断（用户暂停/删除任务）
 
 注意：下载去重改由数据库（models.Song）处理，本模块只负责文件下载本身。
+
+下载器协议（task_manager 与注入式替身共同依赖的显式契约）
+----------------------------------------------------------
+必需方法：
+- ``download(url, sub_dir, filename, expected_size=None, progress_callback=None,
+  abort_check=None, identity=None, file_policy="smart", target_quality="")``
+  返回 ``DownloadOutcome`` 或 None（失败时末次原因见 ``last_error``）。
+- ``target_path(sub_dir, filename) -> Path``：计算目标路径**并创建目录**
+  （有副作用）。只需路径、不允许产生目录副作用时**必须**改用模块级纯函数
+  ``compute_target_path(output_dir, sub_dir, filename)``。
+可选属性：``output_dir`` / ``overwrite`` / ``last_error``。
+
+调用方 ``TaskManager._call_download()`` 按 ``inspect.signature`` 探测实际签名
+并过滤未声明的关键字参数，因此只实现旧签名的替身仍可工作；但新增参数若属
+语义必需，必须同时升级替身。
 """
 
 import logging
@@ -163,6 +178,33 @@ def build_filename(artist: str, title: str, ext: str, album: str = "") -> str:
     return f"{name}.{(ext or 'mp3').lower()}"
 
 
+def compute_target_path(output_dir, sub_dir: str | None, filename: str) -> Path:
+    """计算目标文件路径（**纯函数**：只算不建目录，不触碰磁盘）。
+
+    与 ``Downloader.target_path`` 走同一套分段清洗与长度截断规则，两处结果
+    逐字节一致；区别仅在于本函数不创建任何目录。写入前的同名归属终检等
+    只读场景必须用它，避免判定为冲突后留下空目录残渣。
+
+    Args:
+        output_dir: 下载根目录
+        sub_dir: 子目录（支持模板渲染出的多级相对路径，按 / 拆段）
+        filename: 目标文件名
+    """
+    base = Path(output_dir)
+    if sub_dir:
+        # 空段与 ./.. 丢弃后再逐段 sanitize；单级 sub_dir 行为与逐字节一致
+        for raw_seg in str(sub_dir).split("/"):
+            raw_text = raw_seg.strip()
+            if not raw_text or raw_text in (".", ".."):
+                continue
+            seg = sanitize_filename(raw_seg)
+            if not seg or seg in (".", ".."):
+                continue
+            base = base / seg
+    # 路径长度保护：自动截断过长的文件名
+    return _fit_path(base / filename)
+
+
 class Downloader:
     """文件下载器，支持断点续传与重试"""
 
@@ -270,22 +312,16 @@ class Downloader:
         return resp
 
     def target_path(self, sub_dir: str | None, filename: str) -> Path:
-        base = self.output_dir
+        """计算目标路径并确保目录存在（compute_target_path 的薄封装）。
+
+        目录创建只发生在这里；只读场景（写入前终检等）请用模块级纯函数
+        ``compute_target_path``，避免留下空目录残渣。
+        """
+        path = compute_target_path(self.output_dir, sub_dir, filename)
         if sub_dir:
-            # 支持模板渲染出的多级相对子目录（按 / 拆段），空段与 ./.. 丢弃
-            # 后再逐段 sanitize；单级 sub_dir 行为与原先逐字节一致
-            for raw_seg in str(sub_dir).split("/"):
-                raw_text = raw_seg.strip()
-                if not raw_text or raw_text in (".", ".."):
-                    continue
-                seg = sanitize_filename(raw_seg)
-                if not seg or seg in (".", ".."):
-                    continue
-                base = base / seg
-                base.mkdir(parents=True, exist_ok=True)
-        path = base / filename
-        # 路径长度保护：自动截断过长的文件名
-        path = _fit_path(path)
+            # 仅在带子目录时建目录：与原实现一致（无 sub_dir 时不触碰
+            # output_dir，它已在 __init__ 中创建）
+            path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
     def download(
@@ -299,6 +335,7 @@ class Downloader:
         identity: dict | None = None,
         file_policy: str = "smart",
         target_quality: str = "",
+        require_quality: bool = False,
     ) -> DownloadOutcome | None:
         """下载文件到指定子目录，支持断点续传
 
@@ -323,7 +360,10 @@ class Downloader:
         try:
             target = self.target_path(sub_dir, filename)
 
-            if target.exists() and not self.overwrite:
+            # existing_file_policy 为唯一权威：旧开关 overwrite_existing 不再
+            # 外层短路（否则 stop / smart 会被静默旁路成"直接覆盖"）。它只在
+            # 调用方未提供曲目身份（无 identity）时保留旧行为。
+            if target.exists():
                 action = "legacy"
                 check = None
                 if identity is not None:
@@ -336,8 +376,12 @@ class Downloader:
                         policy=file_policy or "smart",
                         expected_size=expected_size,
                         album=str(identity.get("album") or ""),
+                        require_quality=require_quality,
                     )
                     action = check["action"]
+                elif self.overwrite:
+                    # 无身份信息 + 旧开关要求覆盖：沿用旧行为直接重下
+                    action = "legacy_overwrite"
                 if action == "adopt":
                     logger.info("目标已存在同一首歌，跳过下载并沿用: %s（%s）",
                                 target.relative_to(self.output_dir), check["reason"])
@@ -357,6 +401,7 @@ class Downloader:
                 elif action == "legacy":
                     # 无曲目身份信息（非任务调用方）：保持旧行为——大小相符
                     # 视为已存在跳过，大小不符才重新下载
+                    # （action == "legacy_overwrite" 不匹配任何分支：直接重下）
                     if expected_size and abs(target.stat().st_size - expected_size) > 1024:
                         logger.warning("文件已存在但大小不符，重新下载: %s", target.name)
                     else:

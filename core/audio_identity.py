@@ -11,14 +11,16 @@
 
 from __future__ import annotations
 
-import os
+import logging
 import re
 from pathlib import Path
 
 from core import import_list
 
-# 无损与等效无损档位（与 import_list.LOSSLESS_QUALITIES 对齐，并补入
-# 网易云特有的等效无损档，避免把它们误判成有损而触发重复升级）
+logger = logging.getLogger(__name__)
+
+# 无损与等效无损档位（含网易云特有的等效无损档，避免把它们误判成有损而
+# 触发重复升级）。全仓唯一权威定义：其他模块一律从这里导入。
 LOSSLESS_QUALITY_KEYS = frozenset({
     "lossless", "hires", "jymaster", "jyeffect", "dolby", "vivid", "sky",
 })
@@ -58,8 +60,27 @@ AUDIO_EXTS = frozenset({
 _LOSSLESS_EXTS = frozenset({".flac", ".wav", ".ape", ".aiff", ".aif", ".alac", ".wv", ".dsf", ".dff"})
 _LOSSY_EXTS = frozenset({".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".mka"})
 
-# 文件读写失败时 mutagen 可能抛出的异常类型不止一种，统一按「读不出」处理
-_PROBE_ERRORS = Exception
+# 无损编码名（mutagen info.codec）：扩展名无法区分 .m4a 里的 ALAC 与 AAC、
+# .mka 里的 FLAC 与有损编码，故有 codec 时优先按编码判定，扩展名只作兜底。
+_LOSSLESS_CODECS = frozenset({
+    "alac", "flac", "wavpack", "wv", "ape", "monkeysaudio", "tta", "tak",
+    "shorten", "pcm", "lpcm", "aiff", "dsd", "dsf", "dff",
+})
+
+# 读取音频信息时可预期的异常类型：文件读写/解析类 + mutagen 自身异常基类。
+# 未知异常不静默吞掉——先记 debug 再按「读不出」兜底（见各 except 兜底分支）。
+_PROBE_ERRORS: tuple = (OSError, ValueError, TypeError, LookupError, AttributeError)
+
+
+def _probe_error_types() -> tuple:
+    """已知可预期的读取异常；mutagen 可用时补上其异常基类。"""
+    types = list(_PROBE_ERRORS)
+    try:
+        import mutagen
+        types.append(mutagen.MutagenError)
+    except Exception:
+        pass
+    return tuple(types)
 
 
 def quality_rank(quality) -> int:
@@ -78,10 +99,16 @@ def quality_label(quality) -> str:
 
 
 def infer_quality(ext: str, bitrate: int | None = None,
-                  sample_rate: int | None = None, bits: int | None = None) -> str:
+                  sample_rate: int | None = None, bits: int | None = None,
+                  codec: str = "") -> str:
     """由文件格式 / 码率 / 采样率推断音质档位（沿用平台档位命名）。
 
     bitrate 允许传入 bps（>10000 时自动折算为 kbps）。无法判断返回空串。
+
+    codec 非空且命中无损编码（alac / flac 等）时优先按编码判定——扩展名
+    无法区分 .m4a 里的 ALAC 与 AAC、.mka 里的 FLAC 与有损编码；只用扩展名
+    会把已有的无损文件判成有损，进而被 classify_existing 判为「覆盖重下」，
+    用新下载覆盖用户的无损文件。
     """
     ext = (ext or "").lower()
     if ext and not ext.startswith("."):
@@ -91,6 +118,10 @@ def infer_quality(ext: str, bitrate: int | None = None,
         br = br // 1000
     sr = int(sample_rate or 0)
     bt = int(bits or 0)
+    if str(codec or "").strip().lower() in _LOSSLESS_CODECS:
+        if sr >= 88200 or (sr >= 48000 and bt >= 24):
+            return "hires"
+        return "lossless"
     if ext in _LOSSLESS_EXTS:
         if sr >= 88200 or (sr >= 48000 and bt >= 24):
             return "hires"
@@ -109,7 +140,10 @@ def infer_quality(ext: str, bitrate: int | None = None,
 def _extract_tag(mf, key: str) -> str:
     try:
         val = mf.get(key)
-    except _PROBE_ERRORS:
+    except _probe_error_types():
+        return ""
+    except Exception as e:      # 兜底：未知异常记 debug 后按「读不出」处理
+        logger.debug("读取标签 %s 失败（未知异常）: %s", key, e)
         return ""
     if isinstance(val, (list, tuple)):
         val = val[0] if val else ""
@@ -149,6 +183,7 @@ def probe_file(path) -> dict:
         "quality_rank": 0,
         "source": "",
         "tags_ok": False,
+        "codec": "",
     }
     try:
         st = p.stat()
@@ -162,7 +197,10 @@ def probe_file(path) -> dict:
     try:
         import mutagen
         mf = mutagen.File(str(p), easy=True)
-    except _PROBE_ERRORS:
+    except _probe_error_types():
+        mf = None
+    except Exception as e:      # 兜底：未知异常记 debug 后按「读不出」处理
+        logger.debug("mutagen 打开文件失败（未知异常）: %s", e)
         mf = None
     if mf is not None:
         try:
@@ -170,8 +208,11 @@ def probe_file(path) -> dict:
             info["bitrate"] = int(getattr(mf.info, "bitrate", 0) or 0)
             info["sample_rate"] = int(getattr(mf.info, "sample_rate", 0) or 0)
             info["bits"] = int(getattr(mf.info, "bits", 0) or 0)
-        except _PROBE_ERRORS:
+            info["codec"] = str(getattr(mf.info, "codec", "") or "").strip().lower()
+        except _probe_error_types():
             pass
+        except Exception as e:      # 兜底：未知异常记 debug 后按「读不出」处理
+            logger.debug("读取音频参数失败（未知异常）: %s", e)
         info["title"] = _extract_tag(mf, "title")
         info["artist"] = _extract_tag(mf, "artist")
         info["album"] = _extract_tag(mf, "album")
@@ -185,7 +226,8 @@ def probe_file(path) -> dict:
             info["artist"] = a
             info["source"] = "filename"
     info["quality"] = infer_quality(
-        info["ext"], info["bitrate"], info["sample_rate"], info["bits"])
+        info["ext"], info["bitrate"], info["sample_rate"], info["bits"],
+        info.get("codec") or "")
     info["quality_rank"] = quality_rank(info["quality"])
     return info
 
@@ -197,22 +239,40 @@ def track_signature(title, artist) -> tuple[str, frozenset[str], frozenset[str]]
     return base, tags, artists
 
 
+def group_key_or_none(title, artist):
+    """曲目身份签名；**无法确认归属时返回 None**。
+
+    判定与 ``same_track`` 完全一致：歌名主干为空、或歌手集合为空即视为
+    无法确认（双方都缺歌手也不能顺势判为同曲——否则只剩 {title} 命中、
+    无标签的同名文件会被误判为同一首）。音频库版本分组与同曲判定共用
+    本函数，杜绝两处口径分叉。
+
+    Returns:
+        (base, tags, artists) 三元组，或 None。
+    """
+    base, tags, artists = track_signature(title, artist)
+    if not base or not artists:
+        return None
+    return base, tags, artists
+
+
 def same_track(title_a, artist_a, title_b, artist_b) -> bool:
     """是否同一首歌：歌名主干一致、版本标记一致、歌手有交集。
 
     现场版与录音室版、伴奏与正式版版本标记不同，视为不同版本，避免把
     同名不同版本当成同一首而跳过或覆盖。
     """
-    base_a, tags_a, art_a = track_signature(title_a, artist_a)
-    base_b, tags_b, art_b = track_signature(title_b, artist_b)
-    if not base_a or not base_b or base_a != base_b:
+    # 歌手归属：任一方缺失即无法确认是否同一首（包括双方都缺失），由
+    # group_key_or_none 统一拦下，与音频库版本分组共用同一判定
+    sig_a = group_key_or_none(title_a, artist_a)
+    sig_b = group_key_or_none(title_b, artist_b)
+    if sig_a is None or sig_b is None:
+        return False
+    base_a, tags_a, art_a = sig_a
+    base_b, tags_b, art_b = sig_b
+    if base_a != base_b:
         return False
     if tags_a != tags_b:
-        return False
-    # 歌手归属：任一方缺失即无法确认是否同一首（包括双方都缺失——此时空集合
-    # 相等，不能顺势判为同曲；否则只剩 {title} 命中、无标签的同名文件会被
-    # 误判为「已下载」而跳过，或把其他歌覆盖掉）
-    if not art_a or not art_b:
         return False
     if not (art_a & art_b):
         return False
@@ -230,7 +290,7 @@ def _strip_album_suffix(title: str, album: str) -> str:
     m = re.match(r"^(.+?)\s*\[([^\[\]]+)\]\s*$", title)
     if not m:
         return title
-    if import_list._core(m.group(2)) != import_list._core(album):
+    if import_list.core_text(m.group(2)) != import_list.core_text(album):
         return title
     return m.group(1).strip()
 
@@ -238,7 +298,7 @@ def _strip_album_suffix(title: str, album: str) -> str:
 def classify_existing(path, *, title: str, artists: str = "",
                       target_quality: str = "", policy: str = "smart",
                       expected_size: int | None = None, probe=None,
-                      album: str = "") -> dict:
+                      album: str = "", require_quality: bool = False) -> dict:
     """目标路径已有同名文件时的判定。
 
     policy:
@@ -247,6 +307,10 @@ def classify_existing(path, *, title: str, artists: str = "",
         → conflict（停下，不下载也不改动原文件）。
       overwrite    —— 一律 overwrite（用户明确选择覆盖）。
       stop         —— 一律 conflict（停下等待人工处理）。
+
+    require_quality: True 时，音质无法识别的同名同曲文件一律返回 conflict
+      而非 adopt——升级替换任务用它保证「拿不到目标音质就不算成功」，
+      避免任务成功后旧文件被删除而实际保留的仍是原文件。
 
     返回 dict：action / reason / same / quality / quality_rank / readable。
     """
@@ -286,6 +350,15 @@ def classify_existing(path, *, title: str, artists: str = "",
         res["same"] = True
         ex_rank = res["quality_rank"]
         target_rank = quality_rank(target_quality)
+        if require_quality and not ex_rank:
+            # 升级替换任务强制不降档：已有文件音质无法识别时不得 adopt
+            # （否则任务"成功"却保留原文件，旧文件随后还会被删除）
+            res.update(
+                action="conflict",
+                reason="升级任务要求确认音质：目标位置已有同名文件但音质无法识别，"
+                       "已停下，未下载也未改动原文件",
+            )
+            return res
         if ex_rank and target_rank and ex_rank < target_rank:
             res.update(
                 action="overwrite",

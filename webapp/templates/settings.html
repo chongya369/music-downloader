@@ -270,7 +270,6 @@
                         <div class="alert alert-warning py-1 px-2 small mt-2 d-none" id="filename-template-warning">
                             当前模板未包含 <code>{album}</code>，同歌手同名的不同版本（录音室 / Live / 伴奏）可能重名，已存在的文件会被跳过。建议保留 <code>{album}</code>。
                         </div>
-                        <div class="mt-2 small" id="filename-template-preview"></div>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">网易云音质</label>
@@ -337,7 +336,7 @@
                     <div class="col-md-6">
                         <div class="form-check">
                             <input type="checkbox" class="form-check-input" name="overwrite_existing" value="true">
-                            <label class="form-check-label">同名文件已存在时覆盖重新下载（旧开关；勾选后等同下方「一律覆盖重下」）</label>
+                            <label class="form-check-label">同名文件已存在时覆盖重新下载（旧开关；仅在下方策略未设置时生效。勾选后必须把策略改为「一律覆盖重下」，否则保存会被拒绝）</label>
                         </div>
                         <div class="form-check mt-2">
                             <input type="checkbox" class="form-check-input" name="delete_old_on_upgrade" value="true">

@@ -21,6 +21,15 @@ class FakeTM:
     def _enqueue(self, pk, priority=None):
         self.enqueued.append(pk)
 
+    def create_task_and_enqueue(self, task, *, sid, platform):
+        """与 TaskManager 同名公开方法等价（校验在途 + 落库 + 记录入队）。"""
+        with models.db_conn(write=True) as conn:
+            if models.find_active_task(sid, platform, conn=conn):
+                return None
+            pk = models.insert_task(conn, task)
+        self._enqueue(pk)
+        return pk
+
 
 def cand(sid, name, artists, album="", platform="qq", fee=0):
     return {"id": sid, "name": name, "artists": artists, "album": album,

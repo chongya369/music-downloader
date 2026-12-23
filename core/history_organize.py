@@ -20,6 +20,7 @@ from pathlib import Path
 from core.downloader import build_filename, sanitize_filename
 from core.filename_template import render as render_filename_template
 from core.path_template import render as render_path_template
+from core.paths import is_library_path
 
 RESULT_LABELS = {
     "ok": "可整理",
@@ -147,8 +148,10 @@ def build_plan(records: list[dict], base, *, path_template: str,
         disk_size = None
         if len(norm_targets) > 1:
             result, detail = "conflict", "同一文件的几条下载记录算出的目标不一致"
-        elif not is_within(old_path, base) or not is_within(target, base):
-            result, detail = "outside_output", "路径不在下载目录内"
+        elif (not is_library_path(old_path, base)
+              or not is_library_path(target, base)):
+            # 回收站子树同样标 outside_output：隔离待审的文件不得被搬回库目录
+            result, detail = "outside_output", "路径不在下载目录内（或位于回收站）"
         elif not fs_exists(old_path):
             result, detail = "missing", "记录指向的文件不存在"
         else:

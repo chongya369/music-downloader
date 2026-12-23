@@ -22,6 +22,7 @@ from pathlib import Path
 import import_store as store
 import models
 from core import audio_identity, import_list
+from core.paths import is_library_path
 from models import DownloadTask, db_conn
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ _MAX_CONSECUTIVE_FAILED = 3
 # 导入清单规模上限：防超大文件/超长粘贴拖垮解析与页面
 MAX_IMPORT_ROWS = 5000
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
+# 批量 IN 查询的分批大小（SQLite 变量数上限约 999）
+_IN_BATCH = 500
 
 # 列表筛选标签与判定（按派生处理状态过滤）
 VIEW_FILTERS = ("all", "needs_confirm", "todo", "ready", "active",
@@ -47,17 +50,36 @@ _STATUS_PRIORITY = {
     "lossy": 6, "skipped": 7, "not_found": 8, "pending": 9,
 }
 _SKIP_ALLOWED = ("needs_confirm", "matched", "not_found")
-_ACTIVE_TASK = ("pending", "downloading", "paused")
+
+
+_LINK_HOSTS = (
+    ("netease", ("music.163.com", "163cn.tv", "163.com")),
+    ("qq", ("y.qq.com", "qq.com")),
+    ("kugou", ("kugou.com",)),
+)
 
 
 def detect_link_platform(link: str) -> str | None:
-    s = str(link or "").lower()
-    if "music.163" in s or "163cn.tv" in s or "163.com" in s:
-        return "netease"
-    if "y.qq.com" in s or "qq.com" in s:
-        return "qq"
-    if "kugou.com" in s:
-        return "kugou"
+    """识别歌单链接所属平台。
+
+    按 urlparse 的 hostname 做白名单匹配（与 parse_kugou_share 的 SSRF 约束
+    对齐）：子串匹配会把 ``evil.com/?x=qq.com`` 误判为 QQ 歌单链接并向上游
+    发起请求。
+    """
+    from urllib.parse import urlparse
+    text = str(link or "").strip()
+    if not text:
+        return None
+    try:
+        host = (urlparse(text if "://" in text else "//" + text).hostname or "").lower()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    for platform, domains in _LINK_HOSTS:
+        for d in domains:
+            if host == d or host.endswith("." + d):
+                return platform
     return None
 
 
@@ -79,6 +101,23 @@ def _norm_path(p: str) -> str:
         return os.path.normcase(os.path.abspath(str(p)))
     except (OSError, ValueError):
         return str(p)
+
+
+def _build_path_index() -> dict[str, list[tuple[str, str]]]:
+    """成功记录按归一化路径的索引：norm_path -> [(id, platform)]。
+
+    批量删除批次时只建一次，避免逐条全表扫 songs（O(N×M)）。
+    """
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, platform, file_path FROM songs "
+            "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
+        ).fetchall()
+    idx: dict[str, list[tuple[str, str]]] = {}
+    for r in rows:
+        idx.setdefault(_norm_path(r["file_path"]), []).append(
+            (str(r["id"]), str(r["platform"] or "")))
+    return idx
 
 
 class ImportManager:
@@ -120,6 +159,15 @@ class ImportManager:
     def resume_batch(self, batch_id: int) -> None:
         self._paused.discard(batch_id)
         store.update_batch(batch_id, status="pending", error_msg="")
+        self._ensure_worker()
+
+    def start(self) -> None:
+        """进程启动时调用：续跑 pending/matching 批次（NAS 重启后断点续跑）。
+
+        与 announcement_service 的差异：匹配线程按需唤醒即可，但重启后若不
+        主动拉起，遗留的 pending 批次会一直停在「待匹配」，与模块 docstring
+        「NAS 重启或手动暂停后可从断点续跑」不符。
+        """
         self._ensure_worker()
 
     def _ensure_worker(self) -> None:
@@ -182,31 +230,46 @@ class ImportManager:
         store.update_batch(batch_id, status="matching", error_msg="")
         platform = batch.get("platform") or "qq"
         consecutive_failed = 0
+        # recount 批量落库：每 20 条一次，循环末尾/退出前兜底一次，
+        # 避免 5000 条批次产生上万次写连接
+        dirty = {"n": 0}
+
+        def _recount(force: bool = False) -> None:
+            dirty["n"] += 1
+            if force or dirty["n"] >= 20:
+                store.recount_batch(batch_id)
+                dirty["n"] = 0
+
         # 外层循环：处理期间若有条目被「恢复」回 pending（或晚到写入），
         # 再扫一遍；全部条目都不再 pending 才标记批次完成
         while True:
             if self._is_paused(batch_id):
+                _recount(force=True)
                 return
-            pending = [it for it in store.list_items(batch_id)
-                       if it.get("status") == "pending"]
-            if not pending:
+            # 只取待处理条目 id：完整行随后逐条 get_item 重读，避免每轮全量
+            # 读 + 逐行解码 JSON 列
+            pending_ids = store.list_pending_ids(batch_id)
+            if not pending_ids:
                 break
-            for item in pending:
+            _recount(force=True)      # 每轮开始前把上一轮累计计数落库
+            for item_id in pending_ids:
                 if self._is_paused(batch_id):
+                    _recount(force=True)
                     return
-                # 条目可能已被页面操作（跳过/改选），处理前重读当前状态
-                fresh = store.get_item(int(item["id"])) or item
-                if fresh.get("status") != "pending":
+                # 条目可能已被页面操作（跳过/改选/删除），处理前重读当前状态
+                fresh = store.get_item(int(item_id))
+                if not fresh or fresh.get("status") != "pending":
                     continue
                 keyword = import_list.build_search_keyword(fresh)
                 if not keyword:
                     store.update_item(fresh["id"], status="not_found", reason="清单缺少歌名")
-                    store.recount_batch(batch_id)
+                    _recount()
                     continue
                 result = None
                 last_err = ""
                 for attempt in range(_MAX_ATTEMPTS):
                     if self._is_paused(batch_id):
+                        _recount(force=True)
                         return
                     try:
                         candidates = self._paced_search(platform, keyword)
@@ -232,8 +295,9 @@ class ImportManager:
                         candidates_json="[]", selected_json="",
                         error_msg=f"搜索失败：{last_err}"[:300],
                     )
-                    store.recount_batch(batch_id)
+                    _recount()
                     if consecutive_failed >= _MAX_CONSECUTIVE_FAILED:
+                        _recount(force=True)
                         store.update_batch(
                             batch_id, status="paused",
                             error_msg=(f"连续 {consecutive_failed} 首搜索失败，已自动暂停："
@@ -253,7 +317,7 @@ class ImportManager:
                     error_msg="",
                     prev_status="",
                 )
-                store.recount_batch(batch_id)
+                _recount()
         if not self._is_paused(batch_id):
             store.update_batch(batch_id, status="completed")
         store.recount_batch(batch_id)
@@ -271,7 +335,7 @@ class ImportManager:
             return self._search_fn(platform, keyword) or []
         if platform not in SEARCH_PLATFORMS:
             raise ValueError(f"不支持的平台: {platform}")
-        client = self._get_tm()._get_client_default(platform)
+        client = self._get_tm().get_default_client(platform)
         res = client.search_songs(keyword, limit=10) or {}
         out = []
         for it in res.get("items") or []:
@@ -314,7 +378,7 @@ class ImportManager:
                 pid = parse_kugou_playlist_id(link)
         if pid is None:
             raise ValueError("无法解析歌单 ID，请检查链接是否完整")
-        client = self._get_tm()._get_client_default(src)
+        client = self._get_tm().get_default_client(src)
         detail = client.get_playlist_detail(int(pid)) or {}
         tracks = detail.get("tracks") or []
         rows = []
@@ -587,32 +651,94 @@ class ImportManager:
     # ------------------------------------------------------------------
     # 列表：筛选 / 搜索 / 排序 / 分页 + 下载结果派生
     # ------------------------------------------------------------------
-    def _bulk_maps(self):
-        """一次取出任务、成功歌曲与在途任务索引，避免逐条查库。"""
+    def _bulk_maps(self, items=None):
+        """一次取出任务、成功歌曲与在途任务索引，避免逐条查库。
+
+        传入 items 时按 task_pk 与 song_id 分批 IN 查询，不再全表加载
+        （download_tasks 随历史无限增长、songs 也持续变大，全表扫描会随库
+        变大明显劣化）。items 为 None 时保留整库加载（兼容旧调用方）。
+        """
         tasks: dict[int, dict] = {}
         songs: dict[tuple[str, str], dict] = {}
         active: dict[tuple[str, str], str] = {}
+        if items is None:
+            with db_conn() as conn:
+                for r in conn.execute(
+                    "SELECT pk, platform, song_id, status, progress, error_msg, updated_at "
+                    "FROM download_tasks"
+                ).fetchall():
+                    d = dict(r)
+                    tasks[int(d["pk"])] = d
+                    if d["status"] in models.ACTIVE_TASK_STATUSES:
+                        active[(str(d["platform"] or ""), str(d["song_id"] or ""))] = d["status"]
+                for r in conn.execute(
+                    "SELECT id, platform, name, artists, quality, file_path, file_size "
+                    "FROM songs WHERE status = 'success'"
+                ).fetchall():
+                    d = dict(r)
+                    songs[(str(d["platform"] or ""), str(d["id"]))] = d
+            return tasks, songs, active
+
+        pks: set[int] = set()
+        sids: set[str] = set()
+        for it in items:
+            pk = it.get("task_pk")
+            if pk:
+                try:
+                    pks.add(int(pk))
+                except (TypeError, ValueError):
+                    pass
+            sel = it.get("selected") or {}
+            sid = str(sel.get("id") or "")
+            if sid:
+                sids.add(sid)
+
         with db_conn() as conn:
-            for r in conn.execute(
-                "SELECT pk, platform, song_id, status, progress, error_msg, updated_at "
-                "FROM download_tasks"
-            ).fetchall():
-                d = dict(r)
-                tasks[int(d["pk"])] = d
-                if d["status"] in _ACTIVE_TASK:
-                    active[(str(d["platform"] or ""), str(d["song_id"] or ""))] = d["status"]
-            for r in conn.execute(
-                "SELECT id, platform, name, artists, quality, file_path, file_size "
-                "FROM songs WHERE status = 'success'"
-            ).fetchall():
-                d = dict(r)
-                songs[(str(d["platform"] or ""), str(d["id"]))] = d
+            pk_list = sorted(pks)
+            for i in range(0, len(pk_list), _IN_BATCH):
+                chunk = pk_list[i:i + _IN_BATCH]
+                marks = ", ".join("?" * len(chunk))
+                for r in conn.execute(
+                    "SELECT pk, platform, song_id, status, progress, error_msg, updated_at "
+                    f"FROM download_tasks WHERE pk IN ({marks})", chunk
+                ).fetchall():
+                    d = dict(r)
+                    tasks[int(d["pk"])] = d
+                    sid = str(d["song_id"] or "")
+                    if sid:
+                        sids.add(sid)      # 任务侧 song_id 也要覆盖（汇总按任务取歌曲）
+
+            sid_list = sorted(sids)
+            active_statuses = tuple(models.ACTIVE_TASK_STATUSES)
+            if sid_list and active_statuses:
+                # 在途判定必须按 song_id 查全表：其他批次/升级任务的在途状态
+                # 不在本次 items 的 task_pk 里
+                smarks = ", ".join("?" * len(active_statuses))
+                for i in range(0, len(sid_list), _IN_BATCH):
+                    chunk = sid_list[i:i + _IN_BATCH]
+                    marks = ", ".join("?" * len(chunk))
+                    for r in conn.execute(
+                        "SELECT platform, song_id, status FROM download_tasks "
+                        f"WHERE status IN ({smarks}) AND song_id IN ({marks})",
+                        [*active_statuses, *chunk],
+                    ).fetchall():
+                        active[(str(r["platform"] or ""), str(r["song_id"] or ""))] = r["status"]
+
+            for i in range(0, len(sid_list), _IN_BATCH):
+                chunk = sid_list[i:i + _IN_BATCH]
+                marks = ", ".join("?" * len(chunk))
+                for r in conn.execute(
+                    "SELECT id, platform, name, artists, quality, file_path, file_size "
+                    f"FROM songs WHERE status = 'success' AND id IN ({marks})", chunk
+                ).fetchall():
+                    d = dict(r)
+                    songs[(str(d["platform"] or ""), str(d["id"]))] = d
         return tasks, songs, active
 
     def enrich_items(self, batch: dict, items: list[dict],
                      maps=None) -> list[dict]:
         """给条目附加下载结果、库中已有、升级待确认与派生视图状态。"""
-        tasks, songs, active = maps or self._bulk_maps()
+        tasks, songs, active = maps or self._bulk_maps(items)
         batch_platform = batch.get("platform") or "qq"
         level_cache: dict[str, str] = {}
 
@@ -709,7 +835,14 @@ class ImportManager:
             elif it["status"] == "skipped":
                 it["view_status"] = "skipped"
             elif it["status"] == "enqueued":
-                it["view_status"] = "active"
+                if it.get("task_pk") and task is None:
+                    # task_pk 指向的任务已被删除：与 batch_summary 口径统一为
+                    # record_missing（此前永久显示「下载中」却无任务可操作）
+                    it["view_status"] = "record_missing"
+                    if not it["error_text"]:
+                        it["error_text"] = "对应下载任务已不存在，可重新入队"
+                else:
+                    it["view_status"] = "active"
             else:
                 it["view_status"] = "pending"
             if it["view_status"] in ("skipped", "not_found") and it.get("error_msg") \
@@ -731,7 +864,8 @@ class ImportManager:
         if view == "active":
             return vs == "active"
         if view == "downloaded":
-            return vs in ("downloaded", "existing", "lossy")
+            # lossy 只归 todo：同时命中两个标签会让计数与实际条目数对不上
+            return vs in ("downloaded", "existing")
         if view == "skipped":
             return it.get("status") == "skipped" or vs == "skipped"
         if view == "not_found":
@@ -999,7 +1133,6 @@ class ImportManager:
             upgrade = "later"
         del_old = self._delete_old_pref(delete_old)
         tm = self._get_tm()
-        from task_manager import _enqueue_lock
 
         enqueued = 0
         skipped = 0
@@ -1067,13 +1200,14 @@ class ImportManager:
                 replace_old_size=replace_size,
                 replace_delete_old=replace_delete_old,
             )
-            with _enqueue_lock:
-                with db_conn(write=True) as conn:
-                    if models.find_active_task(sid, platform, conn=conn):
-                        skipped += 1
-                        continue
-                    new_pk = models.insert_task(conn, task)
-                tm._enqueue(new_pk)
+            new_pk = tm.create_task_and_enqueue(task, sid=sid, platform=platform)
+            if new_pk is None:
+                # 锁内命中：必须写条目状态（与锁外分支一致），否则条目仍为
+                # matched，用户可重复点入队，计数与实际不符
+                skipped += 1
+                store.update_item(item["id"], status="skipped", prev_status="matched",
+                                  error_msg="已有进行中任务，已跳过")
+                continue
             store.update_item(item["id"], status="enqueued", task_pk=new_pk,
                               error_msg="", prev_status="")
             enqueued += 1
@@ -1081,23 +1215,32 @@ class ImportManager:
         return {"enqueued": enqueued, "skipped": skipped, "upgrade_pending": upgrade_pending}
 
     @staticmethod
-    def _song_referenced_elsewhere(song, task_pk: int) -> bool:
+    def _song_referenced_elsewhere(song, task_pk: int, path_index=None) -> bool:
         """该成功记录对应的文件是否仍被其他成功记录/其他已完成任务引用。
 
         同一条歌曲记录可能被多个批次的任务下载过（task 各异、song 相同），
         也可能不同平台记录共用同一文件路径；此时删一个批次不能动文件与记录。
+
+        path_index: 预构建的 ``_build_path_index()`` 结果；传入时不再全表扫
+        songs（批量删除只建一次索引）。
         """
+        mine = (str(song.id), str(song.platform or ""))
+        target = _norm_path(song.file_path)
         with db_conn() as conn:
-            rows = conn.execute(
-                "SELECT id, platform, file_path FROM songs "
-                "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
-            ).fetchall()
-            mine = (str(song.id), str(song.platform or ""))
-            target = _norm_path(song.file_path)
-            for r in rows:
-                if (str(r["id"]), str(r["platform"] or "")) == mine:
-                    continue
-                if _norm_path(r["file_path"]) == target:
+            if path_index is None:
+                rows = conn.execute(
+                    "SELECT id, platform, file_path FROM songs "
+                    "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
+                ).fetchall()
+                for r in rows:
+                    if (str(r["id"]), str(r["platform"] or "")) == mine:
+                        continue
+                    if _norm_path(r["file_path"]) == target:
+                        return True
+            else:
+                for rid, rplatform in path_index.get(target, ()):
+                    if (str(rid), str(rplatform or "")) == mine:
+                        continue
                     return True
             # 只数现存导入批次仍在引用的已完成任务；下载历史的旧任务行会
             # 长期保留，不能拿来判断「还有别处在用」，否则删过一次批次后
@@ -1119,7 +1262,9 @@ class ImportManager:
         files_deleted = 0
         records_deleted = 0
         files_kept = 0
+        path_index = None
         if delete_files:
+            path_index = _build_path_index()     # ③ 批量只建一次索引
             raw_out = str(models.Setting.get("output_dir", "downloads") or "downloads")
             root = Path(__file__).resolve().parent.parent
             out_dir = Path(raw_out)
@@ -1145,10 +1290,11 @@ class ImportManager:
                 except (OSError, ValueError):
                     files_kept += 1
                     continue
-                if not _is_relative_to(fp_res, out_dir) or not fp_res.is_file():
+                # 回收站内的文件不删：隔离待审的文件由用户在音频库页面处理
+                if not is_library_path(fp_res, out_dir) or not fp_res.is_file():
                     files_kept += 1
                     continue
-                if self._song_referenced_elsewhere(song, int(pk)):
+                if self._song_referenced_elsewhere(song, int(pk), path_index):
                     # 其他批次/下载记录还指向同一文件：保留文件与记录
                     files_kept += 1
                     continue
@@ -1160,7 +1306,21 @@ class ImportManager:
                 files_deleted += 1
                 with db_conn(write=True) as conn:
                     models.delete_song(conn, song.id, song.platform)
+                    # 级联清理：记录已删，残留的 done 任务行会让历史页仍显示该
+                    # 任务，且其他批次的 batch_stats LEFT JOIN songs 会得到
+                    # quality=None 被计入 missing
+                    stale_pks = [int(r["pk"]) for r in conn.execute(
+                        "SELECT pk FROM download_tasks WHERE song_id = ? AND platform = ? "
+                        "AND status = 'done'",
+                        (str(song.id), str(song.platform or "")),
+                    ).fetchall()]
+                    for stale_pk in stale_pks:
+                        models.delete_task(conn, stale_pk)
                 records_deleted += 1
+                # 索引同步：这条记录已删，后续条目不得再把它当「其他引用」
+                key = _norm_path(song.file_path)
+                path_index[key] = [x for x in path_index.get(key, [])
+                                   if x != (str(song.id), str(song.platform or ""))]
         store.delete_batch(batch_id)
         return {"files_deleted": files_deleted, "records_deleted": records_deleted,
                 "files_kept": files_kept}
@@ -1171,7 +1331,7 @@ class ImportManager:
         if not batch:
             raise ValueError("批次不存在")
         items = store.list_items(batch_id)
-        tasks, songs, _active = self._bulk_maps()
+        tasks, songs, _active = self._bulk_maps(items)
         out = []
         counts: dict[str, int] = {}
         for it in items:

@@ -23,6 +23,7 @@
 
 from datetime import datetime
 import logging
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -713,8 +714,8 @@ _SONG_COLS = ("id", "platform", "name", "artists", "album", "duration_ms",
               "downloaded_at", "status", "error_msg", "source_name", "account_id")
 _TASK_COLS = ("pk", "platform", "song_id", "song_name", "artists", "playlist_id",
               "playlist_name", "status", "progress", "error_msg", "account_id",
-    "fee", "priority", "replace_old_path", "replace_old_size", "replace_delete_old",
-    "created_at", "updated_at")
+              "fee", "priority", "replace_old_path", "replace_old_size",
+              "replace_delete_old", "created_at", "updated_at")
 _USER_COLS = ("id", "username", "password_hash", "is_admin", "enabled",
               "created_at", "last_login_at", "must_change_password", "fnos_uid")
 
@@ -1052,14 +1053,56 @@ def get_success_song(sid: str, platform: str) -> Song | None:
     return _row_to(Song, row) if row else None
 
 
-def get_song_by_path(file_path: str) -> Song | None:
-    """按保存路径取成功记录（同名文件归属判定用；路径比较由调用方归一）。"""
+def _norm_path_key(path) -> str:
+    """路径比较键：绝对路径 + 平台大小写归一 + 剥离 Windows 长路径前缀。"""
+    text = str(path)
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    try:
+        return os.path.normcase(os.path.abspath(text))
+    except (OSError, ValueError):
+        return os.path.normcase(text)
+
+
+def get_song_by_path(file_path: str, *, deep: bool = False) -> Song | None:
+    """按保存路径取成功记录（同名文件归属判定用）。
+
+    路径比较做归一化，避免「同一文件不同写法」漏判引用：
+    1. 精确匹配（快路径）；
+    2. SQL 侧大小写 + 分隔符归一匹配（Windows 大小写、正反斜杠差异）；
+    3. ``deep=True`` 时再退回 Python 侧全表归一化比较（覆盖 ``..`` 相对段、
+       Windows 长路径前缀等 SQL 无法归一的情形）。
+
+    **删除文件等破坏性操作必须传 deep=True**——否则可能漏判仍被其他记录
+    引用的文件，把它物理删掉而让另一条 songs 记录永久悬空。
+    """
+    raw = str(file_path)
     with db_conn() as conn:
         row = conn.execute(
             f'SELECT {_select_list(_SONG_COLS)} FROM songs '
             "WHERE file_path = ? AND status = 'success' LIMIT 1",
-            (str(file_path),),
+            (raw,),
         ).fetchone()
+        if row is None and os.name == "nt":
+            # SQL 侧大小写 + 分隔符归一只在 Windows 做：POSIX 下大小写不同的路径
+            # 是两个不同文件，按同一条匹配会造成误判（终检误报同名冲突）。
+            # POSIX 走下面的 deep 全表归一化（abspath 折叠 ./.. 与多余分隔符）。
+            row = conn.execute(
+                f'SELECT {_select_list(_SONG_COLS)} FROM songs '
+                "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != '' "
+                "AND LOWER(REPLACE(file_path, '/', '\\')) = LOWER(REPLACE(?, '/', '\\')) "
+                "LIMIT 1",
+                (raw,),
+            ).fetchone()
+        if row is None and deep:
+            target = _norm_path_key(raw)
+            for r in conn.execute(
+                f'SELECT {_select_list(_SONG_COLS)} FROM songs '
+                "WHERE status = 'success' AND file_path IS NOT NULL AND file_path != ''"
+            ).fetchall():
+                if _norm_path_key(r["file_path"]) == target:
+                    row = r
+                    break
     return _row_to(Song, row) if row else None
 
 

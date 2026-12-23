@@ -135,6 +135,22 @@ def list_items(batch_id: int) -> list[dict]:
     return [_decode_item(r) for r in rows]
 
 
+def list_pending_ids(batch_id: int) -> list[int]:
+    """只取待匹配条目的 id（不读 JSON 列），供后台匹配循环每轮扫描用。
+
+    匹配循环随后会逐条 ``get_item`` 重读完整行；此处若用 ``list_items`` 会
+    每轮全量读 + 逐行解码 candidates_json / selected_json，5000 条批次时
+    额外产生 5000×(1+N) 次 JSON 解析。
+    """
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id FROM import_items WHERE batch_id = ? AND status = 'pending' "
+            "ORDER BY seq, id",
+            (batch_id,),
+        ).fetchall()
+    return [int(r["id"]) for r in rows]
+
+
 def get_item(item_id: int) -> dict | None:
     with db_conn() as conn:
         row = conn.execute("SELECT * FROM import_items WHERE id = ?", (item_id,)).fetchone()
@@ -186,14 +202,23 @@ def batch_stats(batch_ids: list[int]) -> dict[int, dict]:
     }
     if not batch_ids:
         return out
+    # 必须按 batch_id 过滤：否则 LEFT JOIN 会扫全表
+    # import_items × download_tasks × songs 后再在 Python 里按批次筛
+    rows = []
+    ids = [int(b) for b in batch_ids]
     with db_conn() as conn:
-        rows = conn.execute(
-            "SELECT i.batch_id, i.status AS item_status, t.status AS task_status, "
-            "s.quality AS quality FROM import_items i "
-            "LEFT JOIN download_tasks t ON t.pk = i.task_pk "
-            "LEFT JOIN songs s ON s.id = t.song_id AND s.platform = t.platform "
-            " AND s.status = 'success'"
-        ).fetchall()
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ", ".join("?" * len(chunk))
+            rows.extend(conn.execute(
+                "SELECT i.batch_id, i.status AS item_status, t.status AS task_status, "
+                "s.quality AS quality FROM import_items i "
+                "LEFT JOIN download_tasks t ON t.pk = i.task_pk "
+                "LEFT JOIN songs s ON s.id = t.song_id AND s.platform = t.platform "
+                " AND s.status = 'success' "
+                f"WHERE i.batch_id IN ({marks})",
+                chunk,
+            ).fetchall())
     for r in rows:
         bid = int(r["batch_id"])
         st = out.get(bid)
@@ -213,7 +238,7 @@ def batch_stats(batch_ids: list[int]) -> dict[int, dict]:
                 st["lossy"] += 1
         elif tst == "failed":
             st["failed"] += 1
-        elif tst in ("pending", "downloading", "paused"):
+        elif tst in models.ACTIVE_TASK_STATUSES:
             st["active"] += 1
     return out
 

@@ -85,6 +85,29 @@ class ClassifyTest(unittest.TestCase):
             probe=probe("晴天", "周杰伦", "", 0))
         self.assertEqual(res["action"], "adopt")
 
+    def test_require_quality_blocks_unknown_quality_adopt(self):
+        """升级替换任务（require_quality=True）：音质不可识别不得 adopt。
+
+        否则任务判成功、按空音质入库、旧文件随后被删除——用户以为升到了无损，
+        实际保留的仍是原来那份。
+        """
+        res = ai.classify_existing(
+            "x.flac", title="晴天", artists="周杰伦", target_quality="lossless",
+            probe=probe("晴天", "周杰伦", "", 0), require_quality=True)
+        self.assertEqual(res["action"], "conflict")
+        self.assertIn("音质无法识别", res["reason"])
+
+    def test_require_quality_still_allows_known_quality(self):
+        # 音质可识别时不受影响：已达目标 → adopt，低于目标 → overwrite
+        res = ai.classify_existing(
+            "x.flac", title="晴天", artists="周杰伦", target_quality="lossless",
+            probe=probe("晴天", "周杰伦", "lossless", 4), require_quality=True)
+        self.assertEqual(res["action"], "adopt")
+        res2 = ai.classify_existing(
+            "x.flac", title="晴天", artists="周杰伦", target_quality="lossless",
+            probe=probe("晴天", "周杰伦", "exhigh", 3), require_quality=True)
+        self.assertEqual(res2["action"], "overwrite")
+
     def test_different_track_is_conflict(self):
         res = ai.classify_existing(
             "x.flac", title="晴天", artists="周杰伦", target_quality="lossless",

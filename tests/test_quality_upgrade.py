@@ -20,6 +20,15 @@ class FakeTM:
     def _enqueue(self, pk, priority=None):
         self.enqueued.append(pk)
 
+    def create_task_and_enqueue(self, task, *, sid, platform):
+        """与 TaskManager 同名公开方法等价（校验在途 + 落库 + 记录入队）。"""
+        with models.db_conn(write=True) as conn:
+            if models.find_active_task(sid, platform, conn=conn):
+                return None
+            pk = models.insert_task(conn, task)
+        self._enqueue(pk)
+        return pk
+
 
 class QualityUpgradeTest(unittest.TestCase):
     def setUp(self):
@@ -129,6 +138,63 @@ class QualityUpgradeTest(unittest.TestCase):
     def test_upgrade_empty_selection_rejected(self):
         with self.assertRaises(ValueError):
             lib.upgrade_songs([], self.tm)
+
+
+class ReplaceOldFileCleanupTest(unittest.TestCase):
+    """升级替换删除旧文件前的引用检查：必须按归一化路径判定。
+
+    同一文件用不同写法（多一层 "." 段）写入另一条记录时，旧文件仍被引用，
+    绝不能被物理删除——否则另一条 songs 记录永久悬空。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self.tmp.name)
+        models.init_db(None, str(self.tmpdir / "test.db"))
+        self.out = (self.tmpdir / "downloads").resolve()
+        self.out.mkdir(parents=True, exist_ok=True)
+        models.Setting.set("output_dir", str(self.out))
+        import task_manager as TM_MOD
+        self.tm = TM_MOD.TaskManager()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _task(self, old_path, old_size):
+        t = models.DownloadTask(platform="qq", song_id="s1", song_name="歌",
+                                artists="歌手", status="done")
+        t.replace_old_path = str(old_path)
+        t.replace_old_size = int(old_size)
+        t.replace_delete_old = 1
+        with models.db_conn(write=True) as conn:
+            return models.insert_task(conn, t)
+
+    def test_other_record_with_different_spelling_blocks_delete(self):
+        old = self.out / "old.mp3"
+        old.write_bytes(b"x" * 100)
+        new = self.out / "new.flac"
+        new.write_bytes(b"y" * 200)
+        # 同一文件的另一种写法：pathlib 会折叠 "." 段，必须用原始字符串构造
+        odd = str(self.out) + "/./old.mp3"
+        with models.db_conn(write=True) as conn:
+            conn.execute(
+                "INSERT INTO songs (id, platform, name, artists, quality, file_path, "
+                "file_size, status) VALUES (?, 'qq', '歌', '歌手', 'exhigh', ?, 100, 'success')",
+                ("other", odd),
+            )
+        pk = self._task(old, 100)
+        self.tm._cleanup_replaced_old_file(pk, str(new))
+        self.assertTrue(old.exists(), "旧文件仍被其他记录引用，不得删除")
+        self.assertIn("仍被其他下载记录引用", models.get_task(pk).error_msg or "")
+
+    def test_unreferenced_old_file_is_deleted(self):
+        old = self.out / "old.mp3"
+        old.write_bytes(b"x" * 100)
+        new = self.out / "new.flac"
+        new.write_bytes(b"y" * 200)
+        pk = self._task(old, 100)
+        self.tm._cleanup_replaced_old_file(pk, str(new))
+        self.assertFalse(old.exists(), "无其他引用时应删除旧文件")
 
 
 if __name__ == "__main__":

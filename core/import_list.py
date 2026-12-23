@@ -22,9 +22,6 @@ from io import StringIO
 
 MAX_CANDIDATES = 5
 
-# 下载音质档里可视为「无损」的取值（songs.quality 实际落盘档位）
-LOSSLESS_QUALITIES = frozenset({"lossless", "hires", "jymaster"})
-
 _HEADER_ALIASES = {
     "title": {"歌名", "歌曲", "曲名", "标题", "歌曲名", "title", "name", "song"},
     "artist": {"歌手", "艺术家", "演唱者", "歌手名", "artist", "artists", "singer"},
@@ -34,6 +31,25 @@ _HEADER_ALIASES = {
 _POSITIONAL = ("title", "artist", "album", "duration")
 
 _BRACKET_RE = re.compile(r"[\(（\[【]([^\)）\]】]*)[\)）\]】]")
+
+# 版本标记白名单：只有命中关键词且长度受限的括号内容才算「版本标记」。
+# 说明性括号（如「电视剧《XX》主题曲」）保留在主干里——否则同曲的两种写法
+# 会被判成不同版本，下载频繁报「同名文件冲突」，音频库也不把它们归为一组。
+_VERSION_KEYWORDS = (
+    "live", "remix", "伴奏", "instrumental", "inst", "demo", "acoustic",
+    "cover", "remaster", "feat", "ft.", "edit", "mix", "version", "现场",
+    "翻唱", "原版", "剧场", "ost", "theme", "explicit", "clean", "radio",
+    "extended", "unplugged", "piano", "karaoke", "tv size", "solo",
+)
+_VERSION_MAX_LEN = 24
+
+
+def _is_version_tag(inner: str) -> bool:
+    text = str(inner or "").strip()
+    if not text or len(text) > _VERSION_MAX_LEN:
+        return False
+    low = text.lower()
+    return any(k in low for k in _VERSION_KEYWORDS)
 _ARTIST_SPLIT_RE = re.compile(r"\s*(?:/|&|、|;|；|,|，|\bfeat\.?\b|\bft\.?\b)\s*", re.IGNORECASE)
 _PUNCT_RE = re.compile(r"[\s\-–—_·.,，。'\"!?！？]")
 
@@ -117,6 +133,14 @@ def _looks_like_header(line: str) -> bool:
     return len(_header_mapping(cells)) >= 2
 
 
+def _cell(cells, mapping, field: str) -> str:
+    """按表头映射取单元格（提到循环外，避免每行重建一次闭包）。"""
+    idx = mapping.get(field)
+    if idx is None or idx >= len(cells):
+        return ""
+    return cells[idx]
+
+
 def parse_csv(text: str) -> list[dict]:
     """解析 CSV：自动识别逗号/制表符/分号分隔与有无表头，空行与缺歌名行跳过。"""
     content = str(text or "").lstrip("\ufeff")
@@ -141,12 +165,8 @@ def parse_csv(text: str) -> list[dict]:
             if len(mapping) >= 2 and "title" in mapping:
                 continue
             mapping = {field: idx for idx, field in enumerate(_POSITIONAL)}
-        def _get(field: str) -> str:
-            idx = mapping.get(field)
-            if idx is None or idx >= len(cells):
-                return ""
-            return cells[idx]
-        row = _clean_row(_get("title"), _get("artist"), _get("album"), _get("duration"))
+        row = _clean_row(_cell(cells, mapping, "title"), _cell(cells, mapping, "artist"),
+                         _cell(cells, mapping, "album"), _cell(cells, mapping, "duration"))
         if row["title"]:
             rows.append(row)
     return rows
@@ -270,15 +290,25 @@ def _core(value) -> str:
     return _PUNCT_RE.sub("", normalize_text(value))
 
 
+def core_text(value) -> str:
+    """公开入口：文本主干归一（跨模块调用请用本函数，_core 为内部实现）。"""
+    return _core(value)
+
+
 def split_version(name: str) -> tuple[str, frozenset[str]]:
-    """拆出歌名主干与括号内版本标记（live / 伴奏 / remix 等）。"""
+    """拆出歌名主干与括号内版本标记（live / 伴奏 / remix 等）。
+
+    只把命中版本白名单且长度受限的括号内容当版本标记；说明性括号原样保留在
+    主干里（见 _VERSION_KEYWORDS 注释）。
+    """
     tags: list[str] = []
 
     def _take(m):
         inner = normalize_text(m.group(1))
-        if inner:
+        if inner and _is_version_tag(inner):
             tags.append(inner)
-        return " "
+            return " "
+        return m.group(0)
 
     base = _BRACKET_RE.sub(_take, str(name or ""))
     return _core(base), frozenset(tags)
