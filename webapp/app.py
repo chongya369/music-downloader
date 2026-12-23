@@ -429,6 +429,15 @@ def main() -> None:
                           or k in ("output_dir", "overwrite_existing",
                                    "filename_include_album",
                                    "path_template", "filename_template")}
+    ncm_bridge = bridge.get_bridge(auto_start=auto_start, port=ncm_api_port)
+    # atexit 注册必须写在 main() 内（此时单例已用真实 auto_start 创建）；
+    # 若放模块顶层会在 import 时以默认 auto_start=True 先建单例，忽略用户配置
+    atexit.register(ncm_bridge.stop)
+    qq_bridge_inst = qq_bridge.get_bridge(auto_start=qq_auto_start, port=qq_api_port)
+    atexit.register(qq_bridge_inst.stop)
+    kugou_bridge_inst = kugou_bridge.get_bridge(auto_start=kugou_auto_start, port=kugou_api_port)
+    atexit.register(kugou_bridge_inst.stop)
+    apple_bridge_inst = apple_bridge.get_bridge(auto_start=apple_auto_start, port=apple_api_port)
     apple_bridge_inst.set_settings(apple_settings, timeout_seconds=apple_timeout)
     atexit.register(apple_bridge_inst.stop)
     apple_manager.set_bridge(apple_bridge_inst)

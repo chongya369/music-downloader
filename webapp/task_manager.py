@@ -58,6 +58,14 @@ from core.filename_template import (
     variables as filename_template_vars,
 )
 from core.paths import resolve_output_dir as _paths_resolve_output_dir
+from core.providers.netease import NeteaseProvider
+from core.providers import get_provider
+from core.apple.playlist_adapter import ApplePlaylistAdapter
+from core.apple.media_library_adapter import (
+    AppleLibraryPlaylistAdapter,
+    is_library_playlist_id,
+)
+from failure_reasons import (
     ReasonCode,
     TERMINAL_REASONS,
     classify_fetch,
