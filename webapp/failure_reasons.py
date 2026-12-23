@@ -91,6 +91,10 @@ class ReasonCode:
     APPLE_ITEM_FAILED = "apple.item_failed"
     APPLE_MOVE_FAILED = "apple.move_failed"
     APPLE_PENDING_FAILED = "apple.pending_failed"
+    APPLE_STORE_NOT_ACTIVATED = "apple.store_not_activated"
+    APPLE_AUTH_REJECTED = "apple.auth_rejected"
+    APPLE_LOGIN_EXPIRED = "apple.login_expired"
+    APPLE_TWOFA_REJECTED = "apple.twofa_rejected"
 
     # ---- 兜底 ----
     INTERNAL_UNEXPECTED = "internal.unexpected"
@@ -190,6 +194,14 @@ REASON_TEXT: dict[str, str] = {
         "文件搬运未完成（{msg}）｜请检查下载目录权限与磁盘空间",
     ReasonCode.APPLE_PENDING_FAILED:
         "Apple 侧解析未完成（{msg}）｜可重试或更换链接",
+    ReasonCode.APPLE_STORE_NOT_ACTIVATED:
+        "此 Apple ID 尚未在 App Store 激活（上游码 5001）｜请先用该账号登录一次 App Store 或 Apple Music 后重试",
+    ReasonCode.APPLE_AUTH_REJECTED:
+        "Apple ID 认证未通过（{code}）｜请核对密码，或在 Apple 设备上确认账号状态后重试",
+    ReasonCode.APPLE_LOGIN_EXPIRED:
+        "Apple 登录会话已失效或需重新认证｜请重新登录该 Apple ID 并完成两步验证",
+    ReasonCode.APPLE_TWOFA_REJECTED:
+        "两步验证码不正确或已过期｜请核对后重新输入；连续不通过请重新登录",
     # ---------------- 兜底 ----------------
     ReasonCode.INTERNAL_UNEXPECTED:
         "任务处理中断（阶段={stage}，类型={type}）｜请反馈该信息",
@@ -361,6 +373,41 @@ def classify_transfer(err: Exception | None) -> tuple[str, dict]:
         return (ReasonCode.TRANSFER_LOCAL_IO,
                 {"errno": getattr(err, "errno", None), "strerror": strerror})
     return ReasonCode.TRANSFER_UNEXPECTED, {"type": type(err).__name__}
+
+
+# ----------------------------------------------------------------------
+# Apple 认证 / 登录态分类
+# ----------------------------------------------------------------------
+_APPLE_FAILURE_CODE_RE = re.compile(r"failure\s+(\d+)", re.IGNORECASE)
+# AMDL 登录态同族错误码（二进制 OpenAPI 注释：Apple rejected the stored session
+# or requires fresh authentication）
+_APPLE_LOGIN_STATE_CODES = frozenset({"login_not_found", "session_expired", "reauth_required"})
+_APPLE_TWOFA_RE = re.compile(r"two[-_ ]?step|verification code", re.IGNORECASE)
+
+
+def classify_apple_auth(code: str, message: str, *, twofa: bool = False):
+    """AMDL 认证/登录态错误 → (reason_code, detail)；未命中返回 None。
+
+    仅按错误码与 message 判定，刻意不依赖 HTTP 状态码（登录态错误的实际状态码
+    可能是 404 或 401）；其余错误保持 AppleManager 现有映射不变。
+    twofa=True 时（仅 2FA 路由传入）才启用验证码错误分支。
+    """
+    c = str(code or "").strip().lower()
+    msg = str(message or "")
+    if c in _APPLE_LOGIN_STATE_CODES:
+        return ReasonCode.APPLE_LOGIN_EXPIRED, {}
+    if c == "authentication_failed":
+        m = _APPLE_FAILURE_CODE_RE.search(msg)
+        num = m.group(1) if m else ""
+        if num == "5001" or "not yet been used with the itunes store" in msg.lower():
+            return ReasonCode.APPLE_STORE_NOT_ACTIVATED, {}
+        if twofa and _APPLE_TWOFA_RE.search(msg):
+            return ReasonCode.APPLE_TWOFA_REJECTED, {}
+        detail = {"code": f"上游码 {num}" if num else "上游未返回错误码"}
+        return ReasonCode.APPLE_AUTH_REJECTED, detail
+    if twofa and _APPLE_TWOFA_RE.search(msg):
+        return ReasonCode.APPLE_TWOFA_REJECTED, {}
+    return None
 
 
 # ----------------------------------------------------------------------

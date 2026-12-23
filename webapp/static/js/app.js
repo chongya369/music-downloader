@@ -68,7 +68,9 @@ async function api(url, options = {}) {
             return new Promise(() => {});
         }
         if (data.code !== 0) {
-            throw new Error(data.msg || "请求失败");
+            const err = new Error(data.msg || "请求失败");
+            err.data = data;      // 供调用方读取 reason_code 等附加字段
+            throw err;
         }
         return data;
     } catch (e) {

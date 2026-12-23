@@ -25,7 +25,7 @@ from core.apple.client import AmdlClient, AmdlError
 from core.apple.bridge import (AmdlBridge, build_config_patch, resolve_cache_dir,
                                _resolve_output_dir)
 from core.apple.mover import MoveError, move_to_deen
-from failure_reasons import ReasonCode, render
+from failure_reasons import ReasonCode, classify_apple_auth, render
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,12 @@ def _to_int(v, default=0) -> int:
         return int(v)
     except (TypeError, ValueError):
         return default
+
+
+def _apple_timeout() -> int:
+    """读取 apple_timeout_seconds 并限制在 1–60 秒（无法解析取默认 20）。"""
+    raw = _apple_settings().get("apple_timeout_seconds")
+    return max(1, min(60, _to_int(raw, 20)))
 
 
 class AppleManager:
@@ -92,7 +98,7 @@ class AppleManager:
 
     def _client(self) -> AmdlClient:
         settings = _apple_settings()
-        timeout = _to_int(settings.get("apple_timeout_seconds"), 20) or 20
+        timeout = _apple_timeout()
         br = self._bridge_obj()
         if not br._is_alive() or not br.base_url:
             try:
@@ -107,15 +113,14 @@ class AppleManager:
         """公开的客户端获取入口（路由层预览/歌单校验使用）。"""
         return self._client()
 
-    def error_message(self, exc: AmdlError) -> str:
+    def error_message(self, exc: AmdlError, *, twofa: bool = False) -> str:
         """AmdlError → 用户可见文案（复用 apple.* 原因模板）。"""
-        code = self._code_for_error(exc)
-        detail = exc.message if code in (
-            ReasonCode.APPLE_UNREACHABLE, ReasonCode.APPLE_REGION_MISMATCH,
-            ReasonCode.APPLE_UPSTREAM_ERROR, ReasonCode.APPLE_ITEM_FAILED,
-            ReasonCode.APPLE_MOVE_FAILED, ReasonCode.APPLE_PENDING_FAILED,
-        ) else ""
-        return render(code, {"msg": detail} if detail else {})
+        code = self._code_for_error(exc, twofa=twofa)
+        return render(code, self._error_detail(exc, code, twofa=twofa))
+
+    def error_reason(self, exc: AmdlError, *, twofa: bool = False) -> str:
+        """AmdlError → reason_code（路由在失败响应中带出 reason_code）。"""
+        return self._code_for_error(exc, twofa=twofa)
 
     def start(self) -> None:
         if self._started:
@@ -167,8 +172,7 @@ class AppleManager:
         if not bst.get("running") or not bst.get("base_url"):
             return data
         try:
-            client = AmdlClient(bst["base_url"],
-                                timeout=_to_int(settings.get("apple_timeout_seconds"), 20) or 20)
+            client = AmdlClient(bst["base_url"], timeout=_apple_timeout())
             h = client.health()
             data["healthy"] = h.get("status") == "ok"
             try:
@@ -278,7 +282,7 @@ class AppleManager:
     def _ready_client(self) -> AmdlClient | None:
         """仅当 AMDL 已在运行时返回客户端（不触发惰性启动；对账降级用）。"""
         settings = _apple_settings()
-        timeout = _to_int(settings.get("apple_timeout_seconds"), 20) or 20
+        timeout = _apple_timeout()
         br = self._bridge_obj()
         if not br._is_alive() or not br.base_url:
             return None
@@ -554,7 +558,7 @@ class AppleManager:
             client = self._client()
         except AmdlError as e:
             code = self._code_for_error(e)
-            self._fail_job(job, code, e.message)
+            self._fail_job(job, code, self._error_detail(e, code))
             return
         try:
             resp = client.create_downloads([url],
@@ -568,7 +572,7 @@ class AppleManager:
             if code in (ReasonCode.APPLE_QUEUE_FULL, ReasonCode.APPLE_RATE_LIMITED):
                 self._schedule_retry(job, code, e.message, e.retry_after)
                 return
-            self._fail_job(job, code, e.message)
+            self._fail_job(job, code, self._error_detail(e, code))
             return
         results = resp.get("results") if isinstance(resp, dict) else None
         if not isinstance(results, list) or not results:
@@ -645,7 +649,10 @@ class AppleManager:
         self._fail_job(job, ReasonCode.APPLE_UPSTREAM_ERROR, status or "unknown")
 
     @staticmethod
-    def _code_for_error(e: AmdlError) -> str:
+    def _code_for_error(e: AmdlError, *, twofa: bool = False) -> str:
+        hit = classify_apple_auth(e.code, e.message, twofa=twofa)
+        if hit is not None:
+            return hit[0]
         c = e.code
         if c in ("connection_error", "unreachable"):
             return ReasonCode.APPLE_UNREACHABLE
@@ -669,6 +676,20 @@ class AppleManager:
         if c in ("move_failed",):
             return ReasonCode.APPLE_MOVE_FAILED
         return ReasonCode.APPLE_UPSTREAM_ERROR
+
+    @staticmethod
+    def _error_detail(e: AmdlError, code: str, *, twofa: bool = False) -> dict:
+        """原因码对应的模板细节：认证类用分类器 detail，{msg} 类传 message。"""
+        hit = classify_apple_auth(e.code, e.message, twofa=twofa)
+        if hit is not None and hit[0] == code:
+            return dict(hit[1] or {})
+        if code in (
+            ReasonCode.APPLE_UNREACHABLE, ReasonCode.APPLE_REGION_MISMATCH,
+            ReasonCode.APPLE_UPSTREAM_ERROR, ReasonCode.APPLE_ITEM_FAILED,
+            ReasonCode.APPLE_MOVE_FAILED, ReasonCode.APPLE_PENDING_FAILED,
+        ):
+            return {"msg": e.message}
+        return {}
 
     # ------------------------------------------------------------------
     # 轮询
@@ -1075,10 +1096,16 @@ class AppleManager:
                 break
             cur = cur.parent
 
-    def _fail_job(self, job: dict, code: str, detail: str = "") -> None:
+    def _fail_job(self, job: dict, code: str, detail="") -> None:
         pk = int(job["task_pk"])
         self._forget_pending(pk)
-        reason = render(code, {"msg": detail} if detail else {})
+        if isinstance(detail, dict):
+            detail = dict(detail)
+        elif detail:
+            detail = {"msg": detail}
+        else:
+            detail = {}
+        reason = render(code, detail)
         kind = self._norm_kind(job.get("resource_kind"))
         rid = str(job.get("resource_id") or "") or None
         with models.db_conn(write=True) as conn:

@@ -1551,6 +1551,7 @@ _NUMERIC_SETTINGS = {
     "default_playlist_limit":   (1, 9999),
     "hourly_limit_per_account": (0, 10000),
     "sync_jitter":              (0, 3600),
+    "apple_timeout_seconds":    (1, 60),
 }
 
 # 音质档位设置项（档位值沿用网易云语义）与合法值域
@@ -1939,7 +1940,9 @@ def apple_login():
     try:
         res = am.login(username, password)
     except AmdlError as e:
-        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        logger.warning("Apple 登录被拒: code=%s status=%s msg=%s",
+                       e.code, e.status, _apple_log_safe(e.message))
+        return jsonify(_apple_err_payload(am, e))
     except Exception as e:
         logger.warning("Apple 登录代理未完成: %s", type(e).__name__)
         return jsonify({"code": 1, "msg": f"登录请求未完成: {e}"})
@@ -1966,7 +1969,9 @@ def apple_twofa():
     try:
         res = am.twofa(login_id, code)
     except AmdlError as e:
-        return jsonify({"code": 1, "msg": _apple_err_msg(am, e)})
+        logger.warning("Apple 两步验证被拒: code=%s status=%s msg=%s",
+                       e.code, e.status, _apple_log_safe(e.message))
+        return jsonify(_apple_err_payload(am, e, twofa=True))
     except Exception as e:
         logger.warning("Apple 两步验证未完成: %s", type(e).__name__)
         return jsonify({"code": 1, "msg": f"验证请求未完成: {e}"})
@@ -3173,13 +3178,34 @@ def _apple_storefront():
     return raw or None
 
 
-def _apple_err_msg(am, e: AmdlError) -> str:
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+
+def _apple_log_safe(text: str, limit: int = 300) -> str:
+    """日志用：邮箱掩码后截断（不记录用户名、密码、验证码）。"""
+    return _EMAIL_RE.sub("***", str(text or ""))[:limit]
+
+
+def _apple_err_msg(am, e: AmdlError, *, twofa: bool = False) -> str:
     try:
         if am is not None:
+            if twofa:
+                return am.error_message(e, twofa=True)
             return am.error_message(e)
     except Exception:
         pass
     return f"Apple 服务请求未完成: {e.message or e.code}"
+
+
+def _apple_err_payload(am, e: AmdlError, *, twofa: bool = False) -> dict:
+    """登录/2FA 失败响应：文案 + 原因码（供前端按原因决定是否复位表单）。"""
+    reason = ""
+    try:
+        reason = am.error_reason(e, twofa=twofa) if am is not None else ""
+    except Exception:
+        reason = ""
+    return {"code": 1, "msg": _apple_err_msg(am, e, twofa=twofa),
+            "reason_code": str(reason or "")}
 
 
 def _update_apple_account(acc, data: dict):

@@ -1014,6 +1014,9 @@ async function syncAppleAccountsAfterLogin() {
     }
 }
 
+// 会话已被 AMDL 销毁、继续提交必然 login_not_found 的原因码
+const APPLE_2FA_RESET_REASONS = new Set(["apple.login_expired", "apple.auth_rejected", "apple.store_not_activated"]);
+
 // Apple 账号添加：/api/apple/login →（needs_2fa）/api/apple/2fa → /api/apple/accounts/sync
 async function addAppleAccount() {
     const twofaRow = document.getElementById("add-apple-2fa-row");
@@ -1027,10 +1030,20 @@ async function addAppleAccount() {
             resetAppleAddForm();
             return;
         }
-        await api("/api/apple/2fa", {
-            method: "POST",
-            body: JSON.stringify({ login_id: _appleLoginId, two_step_code: code }),
-        });
+        try {
+            await api("/api/apple/2fa", {
+                method: "POST",
+                body: JSON.stringify({ login_id: _appleLoginId, two_step_code: code }),
+                timeout: 70000,
+            });
+        } catch (e) {
+            if (APPLE_2FA_RESET_REASONS.has(e.data && e.data.reason_code)) {
+                resetAppleAddForm();       // 清 _appleLoginId / 密码 / 验证码，隐藏 2FA 行
+                showToast(e.message, "登录失败");
+                return;
+            }
+            throw e;                        // 验证码错误、超时等：保留表单，交外层统一提示
+        }
         _appleLoginId = "";
         const syncMsg = await syncAppleAccountsAfterLogin();
         showToast(syncMsg, "登录成功");
@@ -1089,7 +1102,7 @@ document.getElementById("btn-add-account").addEventListener("click", async funct
             loadAccounts();
         }
     } catch (e) {
-        showToast(e.message, "添加失败");
+        showToast(e.message, platform === APPLE_PLATFORM ? "登录失败" : "添加失败");
     } finally {
         btn.disabled = false;
         btn.textContent = document.getElementById("add-platform").value === APPLE_PLATFORM
