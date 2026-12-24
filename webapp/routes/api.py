@@ -1252,6 +1252,8 @@ def _check_output_dir_writable(output_dir: str) -> str:
     改为实际创建目录并写入/读回探针文件，结果与 worker 运行时一致。
     清理探针失败不作为权限判定依据（Windows 下杀毒/索引器瞬时占用会
     导致删除报错，不应误拦保存）。
+    与 core.paths.probe_writable（启动自愈使用）为独立实现，语义须长期
+    保持一致（docstring 互标 + 一致性用例）。
 
     Returns:
         空串表示通过；否则返回用户可见错误提示

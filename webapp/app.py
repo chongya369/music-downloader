@@ -70,6 +70,7 @@ from routes.api import api_bp
 from announcement import CACHE_FILENAME, get_service as get_announcement_service
 from routes.views import views_bp
 from version import get_version
+from output_dir_sync import sync_startup_output_dir
 
 # 客户端版本号（从项目根目录 VERSION 文件读取，统一管理）
 __version__ = get_version()
@@ -234,6 +235,20 @@ migrate_old_db(_ROOT, DB_PATH)
 
 init_db(app, str(DB_PATH))
 logger.info("数据库文件: %s", DB_PATH)
+
+# 启动自愈（0.11.4）：output_dir 指向的配置目录不可用时回退默认目录并写库
+# 留档（output_dir_previous）；网关模式下默认 raw 也在此规整为数据卷绝对路径。
+# 必须放在下方旧首启段之前：旧段只写库不建目录，若先执行会让自愈读到不存在
+# 的绝对路径而白等复核。自愈任何失败都不得阻断启动。
+try:
+    with app.app_context():
+        _sync = sync_startup_output_dir(base_dir=_ROOT)
+        if _sync.get("changed"):
+            logger.info("启动时已写回 output_dir: %s -> %s", _sync["old"], _sync["new"])
+        elif _sync.get("error"):
+            logger.error("下载目录自愈未完成（不阻断启动）: %s", _sync["error"])
+except Exception as e:
+    logger.error("下载目录自愈异常（不阻断启动）: %s: %s", type(e).__name__, e)
 
 # 网关模式首启：把默认下载目录固定为持久化数据卷下的绝对路径
 # （APP_DATA_DIR 由生命周期脚本注入为 TRIM_PKGVAR/data；init_db 会预写

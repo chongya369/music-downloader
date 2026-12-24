@@ -207,6 +207,7 @@ def run_pyinstaller(py: str) -> None:
         "version",
         "db_migrate",
         "announcement",
+        "output_dir_sync",
         "routes",
         "routes.api",
         "routes.views",
@@ -301,6 +302,7 @@ def builtin_api_dir() -> Path:
 REQUIRED_PYZ_MODULES = (
     "models", "task_manager", "failure_reasons", "auth", "version", "db_migrate",
     "routes", "routes.api", "routes.views", "core", "announcement",
+    "output_dir_sync",
     "apple_manager", "core.apple", "core.apple.client", "core.apple.bridge",
     "core.apple.mover", "core.apple.playlist_adapter",
 )

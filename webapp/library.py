@@ -18,21 +18,18 @@ from pathlib import Path
 import models
 from core import audio_identity as ai
 from core import audio_library
-from core.paths import is_library_path
+from core.paths import is_library_path, resolve_output_dir, runtime_root
 from models import Setting, db_conn
 
 logger = logging.getLogger(__name__)
 
-_ROOT = Path(__file__).resolve().parent.parent
 RECYCLE_DIRNAME = audio_library.RECYCLE_DIRNAME
 
 
 def output_dir() -> Path:
-    raw = str(Setting.get("output_dir", "downloads") or "downloads")
-    p = Path(raw)
-    if not p.is_absolute():
-        p = _ROOT / raw
-    return p.resolve()
+    """有效下载目录（统一解析器；只读场景不建目录，口径=仅有效目录）。"""
+    raw = Setting.get("output_dir", "downloads")
+    return resolve_output_dir(raw, runtime_root(), create_default=False).path
 
 
 def recycle_dir() -> Path:

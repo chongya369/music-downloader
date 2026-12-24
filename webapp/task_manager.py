@@ -60,6 +60,7 @@ from core.filename_template import (
     variables as filename_template_vars,
 )
 from core.paths import resolve_output_dir as _paths_resolve_output_dir
+from core.paths import runtime_root
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
 from core.apple.playlist_adapter import ApplePlaylistAdapter
@@ -2694,11 +2695,10 @@ class TaskManager:
         old_size = int(getattr(task, "replace_old_size", 0) or 0)
         hint = ""
         try:
-            raw_out = str(Setting.get("output_dir", "downloads") or "downloads")
-            out_dir = Path(raw_out)
-            if not out_dir.is_absolute():
-                out_dir = _ROOT / raw_out
-            out_dir = out_dir.resolve()
+            raw_out = Setting.get("output_dir", "downloads")
+            # 破坏性边界：仅有效目录单根（迁移后旧目录记录跳过不删）
+            out_dir = _paths_resolve_output_dir(
+                raw_out, runtime_root(), create_default=False).path
             old_p = Path(old_raw)
             old_res = old_p.resolve()
             new_res = Path(new_path).resolve()

@@ -22,7 +22,7 @@ from pathlib import Path
 import import_store as store
 import models
 from core import audio_identity, import_list
-from core.paths import is_library_path
+from core.paths import is_library_path, resolve_output_dir, runtime_root
 from models import DownloadTask, db_conn
 
 logger = logging.getLogger(__name__)
@@ -1265,15 +1265,10 @@ class ImportManager:
         path_index = None
         if delete_files:
             path_index = _build_path_index()     # ③ 批量只建一次索引
-            raw_out = str(models.Setting.get("output_dir", "downloads") or "downloads")
-            root = Path(__file__).resolve().parent.parent
-            out_dir = Path(raw_out)
-            if not out_dir.is_absolute():
-                out_dir = root / raw_out
-            try:
-                out_dir = out_dir.resolve()
-            except OSError:
-                pass
+            raw_out = models.Setting.get("output_dir", "downloads")
+            # 只读边界：统一解析器 + 仅有效目录（不建目录，口径同音频库/历史整理）
+            out_dir = resolve_output_dir(
+                raw_out, runtime_root(), create_default=False).path
             for it in store.list_items(batch_id):
                 pk = it.get("task_pk")
                 if not pk:
