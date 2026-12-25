@@ -7,10 +7,13 @@
 
 import argparse
 import atexit
+import errno
 import logging
 import os
 import sys
 import threading
+import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,56 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger("webapp")
+
+# 启动可观测性（0.11.5）：模块级初始化起点、网关 socket 就绪标志、看门狗。
+# 看门狗只在 main() 内启动（不在 import 期，避免测试导入时产生定时线程）
+_BOOT_T0 = time.monotonic()
+_SERVE_READY = threading.Event()
+_WATCHDOG_ENV = "DEEN_STARTUP_WATCHDOG_SECONDS"
+_WATCHDOG_DEFAULT_TIMEOUT = 45.0
+
+
+def _boot_elapsed() -> float:
+    """自本模块模块级初始化起的累计耗时（秒），用于启动阶段耗时日志。"""
+    return time.monotonic() - _BOOT_T0
+
+
+def _dump_all_thread_stacks() -> None:
+    """看门狗诊断：把当前所有线程的栈帧逐条写入日志（只读诊断，不改状态）。"""
+    frames = sys._current_frames()
+    for t in threading.enumerate():
+        frame = frames.get(t.ident)
+        if frame is None:
+            continue
+        stack = "".join(traceback.format_stack(frame, limit=12)).rstrip()
+        logger.error("看门狗线程栈: thread=%s daemon=%s\n%s", t.name, t.daemon, stack)
+
+
+def _start_startup_watchdog() -> None:
+    """启动看门狗（daemon）：_SERVE_READY 超时未置位 → 转储全部线程栈后退出。
+
+    阈值取环境变量 DEEN_STARTUP_WATCHDOG_SECONDS，默认 45 秒（早于 fnOS
+    生命周期脚本的等待窗口，保证栈先落盘）；非法值回退默认，<=0 表示关闭。
+    只转储不退出进程：超时收尾仍由 fnOS 生命周期脚本负责。
+    """
+    raw = os.environ.get(_WATCHDOG_ENV, "")
+    try:
+        timeout = float(raw) if raw.strip() else _WATCHDOG_DEFAULT_TIMEOUT
+    except ValueError:
+        logger.warning("%s=%r 非法，看门狗使用默认 %.0fs",
+                       _WATCHDOG_ENV, raw, _WATCHDOG_DEFAULT_TIMEOUT)
+        timeout = _WATCHDOG_DEFAULT_TIMEOUT
+    if timeout <= 0:
+        return
+
+    def _watch() -> None:
+        if _SERVE_READY.wait(timeout):
+            return
+        logger.error("启动看门狗: 已过 %.0f 秒仍未进入 serve()"
+                     "（或网关 socket 未就绪），转储全部线程栈", timeout)
+        _dump_all_thread_stacks()
+
+    threading.Thread(target=_watch, name="startup-watchdog", daemon=True).start()
 
 
 def _parse_data_dir_arg(argv=None):
@@ -235,6 +288,7 @@ migrate_old_db(_ROOT, DB_PATH)
 
 init_db(app, str(DB_PATH))
 logger.info("数据库文件: %s", DB_PATH)
+logger.info("启动阶段: 数据库初始化完成，累计 %.2fs", _boot_elapsed())
 
 # 启动自愈（0.11.4）：output_dir 指向的配置目录不可用时回退默认目录并写库
 # 留档（output_dir_previous）；网关模式下默认 raw 也在此规整为数据卷绝对路径。
@@ -297,6 +351,7 @@ app.config["IMPORT_MANAGER"] = import_manager
 # import 阶段不起线程、不读网络（测试友好）
 announcement_service = get_announcement_service()
 announcement_service.configure(DB_PATH.parent / CACHE_FILENAME)
+logger.info("启动阶段: 模块级初始化完成，累计 %.2fs", _boot_elapsed())
 
 
 @app.after_request
@@ -365,29 +420,66 @@ class PrefixMiddleware:
         return self.app(environ, start_response)
 
 
+def _log_socket_setup_error(exc: OSError, socket_file: Path, phase: str) -> None:
+    """网关 socket 准备/绑定失败的中文诊断（分支 A：多为安装目录不可写）。"""
+    parent = socket_file.parent
+    try:
+        st = parent.stat()
+        owner = f"uid={st.st_uid} mode={oct(st.st_mode & 0o7777)}"
+    except OSError:
+        owner = "（父目录无法 stat，可能不存在）"
+    uid = getattr(os, "getuid", lambda: -1)()
+    if exc.errno == errno.EADDRINUSE:
+        hint = "常见原因: 该 socket 路径已被其他进程占用（残留实例），请检查进程列表"
+    elif exc.errno in (errno.EACCES, errno.EPERM):
+        hint = ("常见原因: 安装目录对当前运行用户不可写（网关 socket 位于 $TRIM_APPDEST 下）。"
+                "处置: 停止应用后以 root 执行 chown -R <运行用户>:<运行用户组> <安装目录>，"
+                "并确认安装目录对运行用户可写（chmod u+rwx <安装目录>）后重试")
+    else:
+        hint = "请检查网关 socket 路径所在目录的状态与权限"
+    logger.error(
+        "网关 socket %s失败: %s；path=%s；当前 uid=%s；父目录属主/权限=%s；%s",
+        phase, exc, socket_file, uid, owner, hint,
+    )
+
+
 def serve(app, gateway_socket, gateway_prefix, host, port) -> None:
     """监听入口：网关模式走 Unix Socket，否则保持原有 TCP 行为（兼容本地/Windows）"""
     if not gateway_socket:
+        _SERVE_READY.set()                     # TCP 模式无网关 socket 判定
         app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
         return
     from werkzeug.serving import make_server
     # 确保 Socket 父目录存在，并清理陈旧的残留 socket（防绑定失败）
-    parent = Path(gateway_socket).parent
-    parent.mkdir(parents=True, exist_ok=True)
     socket_file = Path(gateway_socket)
-    if socket_file.exists():
-        socket_file.unlink()
+    try:
+        socket_file.parent.mkdir(parents=True, exist_ok=True)
+        if socket_file.exists():
+            socket_file.unlink()
+    except OSError as e:
+        _log_socket_setup_error(e, socket_file, "准备")
+        raise
     # 包一层前缀中间件（非网关模式无此层）
     wrapped = PrefixMiddleware(app, gateway_prefix) if gateway_prefix else app
     # 注意：host 参数必须带 unix:// 前缀——Werkzeug 的
     # select_address_family() 只识别以 "unix://" 开头的 host，
     # 裸绝对路径会被当作 IPv4 主机名解析，启动直接失败
-    srv = make_server(f"unix://{gateway_socket}", 0, wrapped, threaded=True)
+    try:
+        srv = make_server(f"unix://{gateway_socket}", 0, wrapped, threaded=True)
+    except OSError as e:
+        _log_socket_setup_error(e, socket_file, "绑定")
+        raise
+    # socket 已 bind：结束看门狗计时并记录就绪耗时
+    _SERVE_READY.set()
+    logger.info("启动阶段: 网关 socket 就绪，累计 %.2fs", _boot_elapsed())
     # Socket 权限 0o660（飞牛网关同组访问）；失败再放宽 0o666
     try:
         socket_file.chmod(0o660)
     except OSError:
-        pass
+        try:
+            socket_file.chmod(0o666)
+        except OSError as e:
+            logger.warning("网关 socket 权限设置失败（保持默认权限）: %s", e)
     logger.info("统一网关模式: socket=%s prefix=%s", gateway_socket, gateway_prefix)
     srv.serve_forever()
 
@@ -413,6 +505,7 @@ def _start_api_bridges(bridges: list[tuple[str, Any]]) -> None:
 
 
 def main() -> None:
+    _start_startup_watchdog()
     host, port = _read_web_bind()
     # Setting.get 需在 app context 内调用；读出后显式传入，
     # get_bridge 自身不碰数据库
@@ -477,12 +570,17 @@ def main() -> None:
         # 的 PDEATHSIG / Win 作业对象兜底回收
         daemon=True,
     ).start()
+    logger.info("启动阶段: API 桥接后台线程已启动，累计 %.2fs", _boot_elapsed())
     logger.info("API 服务转后台启动，Web 服务先行就绪")
     task_manager.start()
+    logger.info("启动阶段: task_manager 启动完成，累计 %.2fs", _boot_elapsed())
     apple_manager.start()
+    logger.info("启动阶段: apple_manager 启动完成，累计 %.2fs", _boot_elapsed())
     announcement_service.start()   # 首抓延迟 20s，之后每 12 小时一次
+    logger.info("启动阶段: announcement 启动完成，累计 %.2fs", _boot_elapsed())
     # 续跑遗留的 pending/matching 导入批次（进程重启后断点续跑）
     import_manager.start()
+    logger.info("启动阶段: import_manager 启动完成，累计 %.2fs", _boot_elapsed())
     logger.info("=" * 50)
     logger.info("Deen音乐下载器 Web 服务启动 (v%s)", __version__)
     if GATEWAY_SOCKET:
@@ -490,6 +588,7 @@ def main() -> None:
     else:
         logger.info("访问地址: http://localhost:%d", port)
     logger.info("=" * 50)
+    logger.info("启动阶段: 进入 serve()，累计 %.2fs", _boot_elapsed())
     try:
         serve(app, GATEWAY_SOCKET, GATEWAY_PREFIX, host, port)
     finally:

@@ -18,6 +18,9 @@ LOG_FILE="${TRIM_PKGVAR}/deen-music-downloader.log"
 SOCKET_FILE="${TRIM_APPDEST}/deen-music-downloader.sock"
 GATEWAY_PREFIX="/app/deen-music-downloader"
 DATA_DIR="${TRIM_PKGVAR}/data"
+# 网关 socket 等待窗口（秒）：onefile 解压 + Flask 初始化 + 安装目录只读设备
+# 上更慢；原有 60s 对慢设备偏紧，放宽到 120s（0.11.5）
+WAIT_TIMEOUT=120
 
 is_running() {
   [ -f "$PID_FILE" ] || return 1
@@ -61,6 +64,16 @@ start_app() {
     return 1
   fi
 
+  # 安装目录前置自检（分支 A）：网关 socket 建在 $TRIM_APPDEST 下，目录不可写
+  # 时无需空等超时窗口，直接写出明确原因（秒级失败，便于按提示修复属主/权限）
+  if [ ! -w "$TRIM_APPDEST" ]; then
+    _owner=$(ls -ldn "$TRIM_APPDEST" 2>/dev/null | awk '{print $3":"$4" "$1}')
+    _run_user="${TRIM_USERNAME:-musicdl_user}"
+    _run_group="${TRIM_GROUPNAME:-musicdl_group}"
+    echo "安装目录不可写: $TRIM_APPDEST (${_owner:-属主未知})；网关 socket 无法创建。请以 root 执行: chown -R ${_run_user}:${_run_group} $TRIM_APPDEST 并确认可写后重试" > "$TRIM_TEMP_LOGFILE"
+    return 1
+  fi
+
   truncate_log
   mkdir -p "$TRIM_PKGVAR" "$DATA_DIR"
   # 固定进程工作目录：output_dir 等相对路径设置按 CWD 解析（见方案 6.4）
@@ -80,20 +93,27 @@ start_app() {
   pid=$!
   echo "$pid" > "$PID_FILE"
 
-  # 等待 socket 出现（最多 ~60s；onefile 解压 + Flask 初始化，
+  # 等待 socket 出现（最多 ${WAIT_TIMEOUT}s；onefile 解压 + Flask 初始化，
   # API 子进程改后台异步启动，不再阻塞 socket 出现），失败则报错回滚
   i=0
-  while [ "$i" -lt 60 ]; do
+  while [ "$i" -lt "$WAIT_TIMEOUT" ]; do
     if [ -S "$SOCKET_FILE" ]; then
       return 0
     fi
-    # 进程中途死亡：提前失败，避免白等满 60s
+    # 进程中途死亡：提前失败，避免白等满 ${WAIT_TIMEOUT}s
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
     sleep 1
     i=$((i + 1))
   done
+  # 失败归因（必须在 kill 之前判定）：进程仍存活=窗口内 socket 未出现；
+  # 已不存在=进程提前退出（日志里应见栈/报错）
+  if kill -0 "$pid" 2>/dev/null; then
+    _fail_reason="timeout: ${WAIT_TIMEOUT}s 内网关 socket 未出现，进程仍存活"
+  else
+    _fail_reason="exited: 启动进程提前退出"
+  fi
   # 超时/中途死亡路径：先杀掉已启动的进程再清理，防止孤儿进程与
   # 下次 start 的双实例争抢（PID 文件删除后 is_running 不再识别它）
   kill "$pid" 2>/dev/null || true
@@ -104,6 +124,9 @@ start_app() {
   done
   kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
   rm -f "$PID_FILE" "$SOCKET_FILE"
+  # 失败标记落应用日志（fnOS 弹窗只显示 TRIM_TEMP_LOGFILE 的固定首句，
+  # 排查时从日志尾部可见归因）
+  printf '[lifecycle] start 失败: %s; socket=%s; pid=%s\n' "$_fail_reason" "$SOCKET_FILE" "$pid" >> "$LOG_FILE"
   echo "Service failed to start. Check log: $LOG_FILE" > "$TRIM_TEMP_LOGFILE"
   return 1
 }
